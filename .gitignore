@@ -1,0 +1,66 @@
+# ── Environment ─────────────────────────────────────────────────────────────
+.env
+# Every copy of it too: a backup like `.env.before-x` holds the same secrets.
+.env.*
+!.env.example
+*.local
+
+# ── Secrets that could land in the tree ─────────────────────────────────────
+kubeconfig
+*.kubeconfig
+.kube/
+service-account-*.json
+*-sa-key.json
+application_default_credentials.json
+*.pem
+*.key
+*.p12
+# crates.io credentials belong in ~/.cargo. `.cargo/config.toml` is tracked:
+# it holds the `cargo xtask` alias.
+.cargo/credentials.toml
+.cargo/credentials
+
+# ── Agent and tooling state ─────────────────────────────────────────────────
+# What coding agents leave behind: settings, sessions, caches, local notes.
+# AGENTS.md is the repo's and stays tracked.
+.claude/
+CLAUDE.local.md
+.agents/
+.codex/
+.gemini/
+.cursor/
+.windsurf/
+.continue/
+.aider*
+.copilot/
+
+# ── Rust ────────────────────────────────────────────────────────────────────
+# Cargo.lock is committed for reproducible builds. Browser-test screenshots
+# land in target/e2e.
+target/
+*.rs.bk
+
+# ── Local ───────────────────────────────────────────────────────────────────
+# The maintainer's own notes, never repo docs.
+scratch/
+*.log
+# Root-anchored: a bare `logs/` would also hide a source folder named logs.
+/logs/
+*.pid
+docker-compose.override.yml
+
+# ── Editor / OS ─────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+.zed/
+.fleet/
+*.swp
+*.swo
+*~
+*.orig
+*.rej
+*.bak
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: telmoni
+description: The Telmoni workspace server and its PostgreSQL migration job
+type: application
+version: 0.1.0
+appVersion: "0.0.0"
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/telmoni/telmoni-server
+sources:
+  - https://github.com/telmoni/telmoni-server
+keywords:
+  - telmoni

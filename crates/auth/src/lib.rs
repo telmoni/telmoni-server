@@ -1,0 +1,177 @@
+//! Who you are and what you belong to: the sign-in flow, sessions, workspaces
+//! and their members.
+
+pub mod seam;
+pub mod service;
+pub mod session;
+mod store;
+
+pub use seam::{Billing, BillingStatus, Entitlements, Limits, NoLimits, Plan};
+pub use service::{Auth, audit, scoped_on};
+pub use store::{database_error, gone, login_is_bound, schema_is_current};
+
+#[cfg(feature = "test-support")]
+pub mod test_support {
+    use std::time::Duration;
+
+    use telmoni_types::{PersonId, Role, WorkspaceId};
+
+    /// The service over `pool` with nothing a deployment adds: no sign-in
+    /// provider and no limits.
+    pub fn auth(pool: &sqlx::PgPool) -> crate::Auth {
+        crate::Auth::new(pool.clone(), None, std::sync::Arc::new(crate::NoLimits))
+    }
+
+    /// A list's limit that cuts nothing.
+    pub const ALL: i64 = i64::MAX;
+
+    /// Someone named `label`, signed in with the verified address
+    /// `label@example.com` that founding and invitations need.
+    pub async fn person(pool: &sqlx::PgPool, label: &str) -> PersonId {
+        let id = PersonId::generate();
+        sqlx::query("INSERT INTO persons (id, issuer, subject, name, email, email_verified) VALUES ($1, 'test', $2, $2, $2 || '@example.com', true)")
+            .bind(id.0).bind(label).execute(pool).await.expect("a test person");
+        id
+    }
+
+    /// A live session of `person`'s for an hour, kept by its token's `hash`.
+    pub async fn session(pool: &sqlx::PgPool, hash: &[u8], person: PersonId) {
+        sqlx::query("INSERT INTO sessions (token_hash, person_id, expires_at) VALUES ($1, $2, now() + interval '1 hour')")
+            .bind(hash).bind(person.0).execute(pool).await.expect("a test session");
+    }
+
+    /// Ada owns "Lab"; Grace joins as admin and Linus as member, by invitation.
+    pub async fn lab(
+        pool: &sqlx::PgPool,
+    ) -> (crate::Auth, WorkspaceId, PersonId, PersonId, PersonId) {
+        let a = auth(pool);
+        let (ada, grace, linus) = (
+            person(pool, "ada").await,
+            person(pool, "grace").await,
+            person(pool, "linus").await,
+        );
+        let workspace = a.create_workspace(ada, "Lab").await.unwrap();
+        for (who, role) in [(grace, Role::Admin), (linus, Role::Member)] {
+            let invitation = a
+                .create_invite(ada, workspace.id, role, None)
+                .await
+                .unwrap();
+            a.accept_invite(who, &invitation).await.unwrap();
+        }
+        (a, workspace.id, ada, grace, linus)
+    }
+
+    /// `person` in `workspace` as `role`, let in past the policies.
+    pub async fn join(pool: &sqlx::PgPool, workspace: WorkspaceId, person: PersonId, role: Role) {
+        let mut db = pool.acquire().await.expect("a test connection");
+        crate::store::add_member(&mut db, workspace, person, role)
+            .await
+            .expect("a test membership");
+    }
+
+    /// What deleting `person`'s account takes them typing: each workspace
+    /// they own, by its phrase.
+    pub async fn deletion_phrases(
+        auth: &crate::Auth,
+        person: PersonId,
+    ) -> std::collections::HashMap<WorkspaceId, String> {
+        auth.owned_workspaces(person)
+            .await
+            .expect("the owned workspaces")
+            .into_iter()
+            .map(|workspace| {
+                (
+                    workspace.id,
+                    crate::service::deletion_phrase(&workspace.name),
+                )
+            })
+            .collect()
+    }
+
+    /// Limits that leave the audit log out of the plan.
+    pub struct NoAuditLog;
+
+    #[async_trait::async_trait]
+    impl crate::Entitlements for NoAuditLog {
+        async fn audit_log_not_included(
+            &self,
+            _workspace: WorkspaceId,
+        ) -> Result<Option<String>, telmoni_types::Error> {
+            Ok(Some("Not on this plan.".into()))
+        }
+    }
+
+    /// The lock on what `person` founds and sends, held until `db`'s
+    /// transaction ends.
+    pub async fn lock_person(db: &mut sqlx::PgConnection, person: PersonId) {
+        crate::store::lock_person(db, person)
+            .await
+            .expect("the person's test lock");
+    }
+
+    /// `pool`'s database, each connection defaulting to REPEATABLE READ; room
+    /// for the concurrent callers a race test starts.
+    pub fn repeatable_pool(pool: &sqlx::PgPool) -> sqlx::PgPool {
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with((*pool.connect_options()).clone())
+    }
+
+    /// Wait for a transaction blocked by the test's own connection.
+    pub async fn blocked_on_lock(pool: &sqlx::PgPool, holder: &mut sqlx::PgConnection) {
+        blocked_waiters(pool, holder, 1).await;
+    }
+
+    /// All competing calls must have reached the barrier before its holder releases them.
+    pub async fn blocked_waiters(pool: &sqlx::PgPool, holder: &mut sqlx::PgConnection, count: i64) {
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(holder)
+            .await
+            .expect("the lock holder's pid");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "WITH RECURSIVE blocked(pid) AS (
+                        SELECT $1::int UNION
+                        SELECT a.pid FROM pg_stat_activity a JOIN blocked b
+                          ON b.pid = ANY(pg_blocking_pids(a.pid))
+                        WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
+                     )
+                     SELECT count(*) - 1 >= $2 FROM blocked",
+                )
+                .bind(blocker)
+                .bind(count)
+                .fetch_one(pool)
+                .await
+                .expect("pg_stat_activity");
+                if waiting {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the expected callers did not reach the held lock");
+    }
+}
+
+/// This crate's tables (`migrations/`), embedded at compile time.
+fn migrator() -> sqlx::migrate::Migrator {
+    sqlx::migrate!("./migrations")
+}
+
+/// Apply this crate's tables as their owner. Safe to repeat: sqlx records
+/// what ran and takes a lock, so two runs together queue.
+pub async fn migrate<'a>(
+    owner: impl sqlx::Acquire<'a, Database = sqlx::Postgres>,
+) -> Result<(), sqlx::migrate::MigrateError> {
+    migrator().run(owner).await
+}

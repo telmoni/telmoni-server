@@ -1,0 +1,93 @@
+# cargo-deny configuration
+# https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+# Fail on any unignored security advisory. Add entries to `ignore` ONLY for an
+# advisory that is (a) NOT an exploitable vulnerability, (b) in a TRANSITIVE dep
+# we don't pull directly, with (c) no available fix short of a major upstream
+# bump — and always with the reason + removal condition inline.
+#
+# An entry that stops matching any crate is a warning cargo-deny prints — read
+# it as the removal condition having been met.
+ignore = [
+    # OpenID Connect 4.1 requires rsa 0.9. Telmoni uses provider public keys
+    # to verify ID tokens. The timing advisory affects private-key operations.
+    # Revisit before using a private RSA key; remove when sign-in uses rsa >=0.10.
+    "RUSTSEC-2023-0071",
+    # oauth2 and openidconnect expose types from the unmaintained chrono crate.
+    # Remove this exception when the sign-in dependencies drop chrono.
+    "RUSTSEC-2026-0543",
+]
+
+[bans]
+# Warn on duplicate versions of the same crate — multiple versions of a dep
+# usually indicate a missed dedup opportunity across the crates.
+#
+# Each duplicate the tree cannot shed yet is skipped below, its older version
+# named with what holds it. A duplicate not listed warns, and so does a skip
+# that stops matching: the cue to drop it. The graph is every platform's, so
+# duplicates only one platform compiles are here too.
+multiple-versions = "warn"
+skip = [
+    # Sign-in and cookie use sha2 0.10 and its RustCrypto dependencies.
+    # These crates, SQLx and Topcoat use sha2 0.11.
+    "block-buffer:0.10", "cpufeatures:0.2", "crypto-common:0.1", "digest:0.10",
+    "hmac:0.12", "sha2:0.10",
+    # Topcoat's tungstenite 0.29 uses rand 0.9. These crates use 0.10.
+    # Authentication and cookie still use 0.8, so that duplicate still warns.
+    # Ring, oauth2, rand_core 0.6 and topcoat-cookie need getrandom 0.2.
+    "getrandom:0.2", "getrandom:0.3", "rand:0.9", "rand_core:0.9",
+    # These crates use base64 0.23. SQLx, sign-in, cookie and Topcoat need 0.22.
+    "base64:0.22",
+    # sqlx-core and hashlink need hashbrown 0.16; indexmap needs 0.17.
+    "hashbrown:0.16",
+    # serde, thiserror 2, tokio, async-trait and Topcoat use syn 3 in their
+    # macros. SQLx, tracing, thiserror 1, zerocopy, curve25519-dalek and
+    # Windows macros still need syn 2.
+    "syn:2",
+    # Ring needs windows-sys 0.52 on Windows; getrandom 0.3 needs r-efi 5 on UEFI.
+    "r-efi:5", "windows-sys:0.52",
+]
+# Deny wildcard dependencies (e.g. foo = "*") — they break reproducibility.
+# Local `path` dependencies carry no version by design; they resolve to
+# this repo's checkout, so reproducibility isn't at stake for them.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[licenses]
+# Confidence threshold below which a detected license is treated as unknown.
+confidence-threshold = 0.8
+
+# This repository's crates are unpublished (`publish = false`) and carry the
+# repository's Apache-2.0 (`LICENSE`), so their own checks are skipped.
+private = { ignore = true }
+
+# Approved SPDX identifiers. Add here when a new dep introduces a new license
+# that has been reviewed and approved.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # quoted_printable, under lettre (invitation mail): BSD Zero Clause, no
+    # conditions at all; reviewed 2026-11-13.
+    "0BSD",
+    # webpki-roots — the Mozilla CA bundle the rustls stack embeds. A
+    # permissive data license (attribution + share-alike for the *data*);
+    # reviewed 2026-07-08.
+    "CDLA-Permissive-2.0",
+]
+
+[sources]
+# Deny crates from unknown registries or arbitrary git sources.
+unknown-registry = "deny"
+unknown-git      = "deny"
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
+# Empty, and it must stay that way without a decision. `cargo xtask check`
+# passes --all-features on purpose: an OPTIONAL git dependency resolves out of
+# a default-feature graph, so a plain `cargo deny check` would report "sources
+# ok" while checking nothing about it. Keep the flag.
+allow-git        = []

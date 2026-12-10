@@ -1,0 +1,276 @@
+//! `/settings/privacy`: every browser and CLI the person is signed in on, to
+//! sign out of, and deleting their account.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use telmoni_auth::service::deletion_phrase;
+use telmoni_types::{WorkspaceId, dto::SessionHolder};
+use topcoat::{
+    Result,
+    context::Cx,
+    metadata::Metadata,
+    router::{
+        content::Form,
+        error::{SeeOther, see_other},
+        page, route,
+    },
+    session,
+    view::{View, class, view},
+};
+
+use crate::{
+    components::{
+        BADGE, DANGER, ELLIPSIS, INPUT, ago, browser_name, cli_name, confirm, page_header,
+        section_card, table_card, utc_time,
+    },
+    guard::{auth, form_error, page_error, require_me, signed_out, this_session},
+    links,
+    notice::{flash, form_notice, typed},
+};
+
+/// Who is in a workspace the reader owns, the reader being one of them.
+fn who_is_in(members: i64) -> String {
+    match members - 1 {
+        ..=0 => "only you".to_owned(),
+        1 => "you and 1 other member".to_owned(),
+        others => format!("you and {others} other members"),
+    }
+}
+
+#[page(with(Metadata::new().title("Privacy · Settings · Telmoni")))]
+pub async fn page(cx: &Cx) -> Result<impl View> {
+    let me = require_me(cx).await?;
+    let current = this_session(cx).await?;
+    let sessions = auth(cx)
+        .sessions(me.id, current)
+        .await
+        .map_err(page_error)?;
+    let owned = auth(cx).owned_workspaces(me.id).await.map_err(page_error)?;
+    let heading = "px-gutter py-2 font-medium";
+    let cell = "px-gutter py-gutter align-middle";
+    Ok(view! {
+        page_header(title: "Privacy")
+        form_notice()
+        <section class="flex flex-col gap-gutter">
+            <div class="flex flex-wrap items-center justify-between gap-gutter">
+                <h2 class="text-base font-medium">"Where you're signed in"</h2>
+                confirm(
+                    label: "Sign out of all devices",
+                    question: "Sign out everywhere, this browser included? Each will need to sign in again.",
+                    <input type="hidden" name="intent" value="end_all">
+                )
+            </div>
+            table_card(
+                <thead
+                    class="border-b border-border text-left text-xs text-muted-foreground"
+                >
+                    <tr>
+                        <th class=(heading)>"Device"</th>
+                        <th class=(heading)>"Location"</th>
+                        <th class=(heading)>"Signed in"</th>
+                        <th class=(heading)>"Last active"</th>
+                        <th class=(heading)><span class="sr-only">"Actions"</span></th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-border">
+                    #[key(s.id.to_string())]
+                    for s in &sessions {
+                        let id = s.id.to_string();
+                        let here = s.holder == SessionHolder::ThisBrowser;
+                        <tr>
+                            <td class=(cell)>
+                                match s.holder {
+                                    SessionHolder::Cli => {
+                                        (cli_name(s.user_agent.as_deref()).unwrap_or_else(
+                                            || "Telmoni CLI".to_owned(),
+                                        ))
+                                    }
+                                    _ => {
+                                        (browser_name(s.user_agent.as_deref()))
+                                    }
+                                }
+                                if here {
+                                    <span class=(class!(BADGE, "ml-2"))>"Current"</span>
+                                }
+                            </td>
+                            <td class=(cell)>
+                                (s.location.as_deref().unwrap_or("—"))
+                            </td>
+                            <td class=(class!(cell, "whitespace-nowrap"))>
+                                utc_time(at: &s.signed_in_at)
+                            </td>
+                            <td class=(class!(cell, "whitespace-nowrap"))>
+                                (ago(s.idle_seconds))
+                            </td>
+                            <td class=(class!(cell, "text-right"))>
+                                if here {
+                                    confirm(
+                                        label: "Sign out",
+                                        glyph: Some(ELLIPSIS),
+                                        action: Some(links::logout(cx)),
+                                        question: "Sign out of this browser?"
+                                    )
+                                } else {
+                                    confirm(
+                                        label: "Sign out",
+                                        glyph: Some(ELLIPSIS),
+                                        question: if s.holder == SessionHolder::Cli {
+                                            "Sign the CLI out? It will need to sign in again."
+                                        } else {
+                                            "Sign this browser out? It will need to sign in again."
+                                        },
+                                        <input type="hidden" name="intent" value="end">
+                                        <input type="hidden" name="session" value=(&id)>
+                                    )
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            )
+        </section>
+        section_card(
+            title: "Delete your account",
+            danger: true,
+            description: "Your memberships, sessions and settings go with it, and it cannot be undone.",
+            <form method="post" class="flex flex-col gap-gutter">
+                <input type="hidden" name="intent" value="delete">
+                if owned.is_empty() {
+                    <input
+                        type="text"
+                        name="confirm"
+                        value=(typed(cx, "confirm").unwrap_or_default())
+                        required=""
+                        autocomplete="off"
+                        placeholder="delete"
+                        aria-label="Type delete to confirm"
+                        class=(class!(INPUT, "sm:max-w-xs"))
+                    >
+                } else {
+                    <p class="text-sm">
+                        "You own these workspaces, so they are deleted too: their invitations and audit log go with them, and their other members lose access. To confirm, type delete and each one's name, as it is shown."
+                    </p>
+                    #[key(o.id.to_string())]
+                    for o in &owned {
+                        let field = format!("confirm-{}", o.id);
+                        let phrase = deletion_phrase(&o.name);
+                        <label class="flex flex-col gap-1 text-sm">
+                            <span
+                                class="flex flex-wrap items-baseline justify-between gap-gutter"
+                            >
+                                <span>
+                                    "Type "
+                                    <code>
+                                        "delete "
+                                        <bdi>(&o.name)</bdi>
+                                    </code>
+                                </span>
+                                <span class="text-xs text-muted-foreground">
+                                    (who_is_in(o.members))
+                                </span>
+                            </span>
+                            <input
+                                type="text"
+                                name=(&field)
+                                value=(typed(cx, &field).unwrap_or_default())
+                                required=""
+                                autocomplete="off"
+                                data-phrase=(&phrase)
+                                class=(class!(INPUT, "sm:max-w-md"))
+                            >
+                        </label>
+                    }
+                }
+                <div>
+                    <button type="submit" class=(DANGER)>"Delete account"</button>
+                </div>
+            </form>
+        )
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "intent", rename_all = "snake_case")]
+enum Change {
+    End {
+        session: String,
+    },
+    EndAll,
+    /// `confirm`, or `confirm-<workspace id>` for each one owned.
+    Delete {
+        #[serde(flatten)]
+        typed: HashMap<String, String>,
+    },
+}
+
+#[route(POST)]
+async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
+    let me = require_me(cx).await?;
+    let current = this_session(cx).await?;
+    let auth = auth(cx);
+    match change {
+        Change::End { session } => {
+            let refused = |e| form_error(cx, e, &[]);
+            let session = session.parse().map_err(refused)?;
+            auth.end_session(me.id, session, current)
+                .await
+                .map_err(refused)?;
+            flash(cx, "That Telmoni session ended.");
+        }
+        Change::EndAll => {
+            let ended = auth
+                .end_all_sessions(me.id, current)
+                .await
+                .map_err(|e| form_error(cx, e, &[]))?;
+            session::stop(cx).await?;
+            if let Some(reason) = &ended.unconfirmed {
+                flash(cx, reason);
+            }
+            // Signed out as Sign out does: through the provider's sign-out.
+            return Ok(signed_out(cx, ended.provider_session));
+        }
+        Change::Delete { typed } => {
+            let refill: Vec<(&str, &str)> = typed
+                .iter()
+                .map(|(field, text)| (field.as_str(), text.as_str()))
+                .collect();
+            let refused = |e| form_error(cx, e, &refill);
+            let plain = typed.get("confirm").map_or("", String::as_str);
+            let phrases: HashMap<WorkspaceId, String> = typed
+                .iter()
+                .filter_map(|(field, text)| {
+                    let id = field.strip_prefix("confirm-")?.parse().ok()?;
+                    Some((id, text.clone()))
+                })
+                .collect();
+            let provider_logout = auth
+                .account_logout_url(me.id, current, &links::home_absolute(cx))
+                .await
+                .map_err(refused)?;
+            auth.delete_account(me.id, plain, &phrases)
+                .await
+                .map_err(refused)?;
+            // The account is gone; so is this browser's cookie.
+            session::stop(cx).await?;
+            flash(cx, "Your account was deleted.");
+            return Ok(see_other(
+                provider_logout.unwrap_or_else(|| links::home(cx)),
+            ));
+        }
+    }
+    Ok(see_other(links::settings_privacy(cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::who_is_in;
+
+    /// The owner is counted in `members`, and never named as one of "others".
+    #[test]
+    fn a_workspace_is_described_by_who_else_is_in_it() {
+        assert_eq!(who_is_in(1), "only you");
+        assert_eq!(who_is_in(2), "you and 1 other member");
+        assert_eq!(who_is_in(4), "you and 3 other members");
+    }
+}

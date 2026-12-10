@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <title>{{ issuer }}</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <script>
+      // Telmoni's theme and corner switches, from the app's cookies: Dex runs
+      // on another port of the same host, and cookies ignore ports. Before
+      // the stylesheets, so the page never paints in the wrong theme.
+      (function () {
+        var saved = {};
+        document.cookie.split("; ").forEach(function (pair) {
+          var at = pair.indexOf("=");
+          saved[pair.slice(0, at)] = pair.slice(at + 1);
+        });
+        var root = document.documentElement.classList;
+        if (saved.telmoni_theme === "light" || saved.telmoni_theme === "dark") root.add(saved.telmoni_theme);
+        if (saved.telmoni_corners === "sharp") root.add("theme-sharp");
+      })();
+    </script>
+    <link href="{{ url .ReqPath "static/main.css" }}" rel="stylesheet">
+    <link href="{{ url .ReqPath "theme/styles.css" }}" rel="stylesheet">
+    <link rel="icon" href="{{ url .ReqPath "theme/favicon.png" }}">
+  </head>
+
+  <body class="theme-body">
+    <div class="theme-navbar">
+      <div class="theme-navbar__logo-wrap">
+        <img class="theme-navbar__logo" src="{{ url .ReqPath logo }}">
+      </div>
+    </div>
+
+    <div class="dex-container">

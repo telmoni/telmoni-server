@@ -1,0 +1,55 @@
+# The local services. Driven by `cargo xtask db` / `db stop`.
+name: telmoni-server
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17
+    container_name: telmoni-server-postgres
+    environment:
+      POSTGRES_USER: telmoni
+      POSTGRES_PASSWORD: telmoni_dev
+      POSTGRES_DB: telmoni
+    command: ["postgres", "-c", "max_connections=300"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telmoni -d telmoni"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # An OpenID Connect provider to sign in through (dev/dex.yaml): the issuer is
+  # http://127.0.0.1:5556/dex, and Ada and Grace sign in with `password`.
+  dex:
+    image: ghcr.io/dexidp/dex:v2.46.1
+    container_name: telmoni-server-dex
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    ports:
+      - "127.0.0.1:5556:5556"
+    volumes:
+      - ./dev/dex.yaml:/etc/dex/config.yaml:ro
+      - ./dev/dex-theme:/srv/dex/web/themes/telmoni:ro
+      # Dex's own header, plus the script that follows the app's switches.
+      - ./dev/dex-templates/header.html:/srv/dex/web/templates/header.html:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5556/dex/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Catches the mail the app sends (invitations): SMTP on 1025, a web inbox
+  # on http://127.0.0.1:8025.
+  mailpit:
+    image: axllent/mailpit:v1.27.11
+    container_name: telmoni-server-mailpit
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
+volumes:
+  postgres_data:
+    name: telmoni-server-postgres-data

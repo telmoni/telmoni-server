@@ -1,0 +1,31 @@
+[package]
+name = "telmoni-web-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The web app's router tests, in their own crate: they bundle their own
+# executable's assets with `topcoat-asset`, and Topcoat's macros change the
+# paths they generate in any crate that depends on `topcoat-asset` directly,
+# so that dependency must stay out of `telmoni-web`.
+
+[dev-dependencies]
+async-trait.workspace = true
+http.workspace = true
+sqlx.workspace = true
+telmoni-agent.workspace = true
+telmoni-auth = { workspace = true, features = ["test-support"] }
+telmoni-auth-provider.workspace = true
+telmoni-log = { workspace = true, features = ["test-support"] }
+telmoni-mail.workspace = true
+telmoni-types.workspace = true
+telmoni-web.workspace = true
+tokio.workspace = true
+topcoat.workspace = true
+topcoat-asset = { workspace = true, features = ["bundler"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

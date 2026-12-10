@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "telmoni.fullname" . }}-server
+  labels:
+    {{- include "telmoni.labels" (dict "root" . "component" "server") | nindent 4 }}
+data:
+  PUBLIC_URL: {{ required "config.publicUrl: the HTTPS address people visit" .Values.config.publicUrl | quote }}
+  TELMONI_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  TELMONI_LOG_FORMAT: json
+  TRUSTED_PROXY_HOPS: {{ .Values.config.trustedProxyHops | quote }}
+  {{- range $name, $value := .Values.server.env }}
+  {{- if has $name (list "PUBLIC_URL" "TELMONI_LOG_LEVEL" "TELMONI_LOG_FORMAT" "TRUSTED_PROXY_HOPS" "HOST" "PORT") }}
+  {{- fail (printf "server.env.%s: the chart sets this one, from config or by itself" $name) }}
+  {{- end }}
+  {{- if eq $name "DATABASE_URL" }}
+  {{- fail "server.env.DATABASE_URL: the owner's login belongs to the migrator's Secret alone" }}
+  {{- end }}
+  {{ $name }}: {{ $value | toString | quote }}
+  {{- end }}

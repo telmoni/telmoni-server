@@ -1,0 +1,788 @@
+@import "tailwindcss" source(none);
+@source "../src/**/*.rs";
+
+/* The tokens the splash shell uses, the paper theme, the sharp-corner theme
+   and the base styles. */
+
+/* `dark:` utilities, in the dark theme chosen or the system's (no theme
+   class, and the browser prefers dark), as the tokens below are. */
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not(.light), :root:not(.light) *) {
+      @slot;
+    }
+  }
+}
+
+:root,
+.theme-paper,
+.theme-console {
+  --foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
+  --popover-foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
+  --primary: light-dark(oklch(0.2 0 0), oklch(0.92 0 0));
+  --button-secondary: light-dark(var(--sidebar), var(--secondary));
+  --button-fill: var(--button-secondary);
+  --button-border: transparent;
+  --action: light-dark(oklch(0.51 0.2 260), oklch(0.56 0.19 260));
+  --secondary-foreground: light-dark(oklch(0.3 0.005 260), oklch(0.93 0.003 250));
+}
+
+:root,
+.theme-console {
+  --action-foreground: oklch(0.99 0 0);
+  --destructive-foreground: oklch(0.99 0 0);
+}
+
+/* The theme is the root's colour scheme: `.light` or `.dark` when chosen,
+   the browser's own otherwise. Each colour is written once, light then dark
+   (`light-dark()`), and resolves where it is used by that element's scheme. */
+:root {
+  color-scheme: light dark;
+
+  --control-size: 2rem;
+  --radius: 0.875rem;
+  /* Shared with the docs sidebar and its scroll fades. */
+  --public-shell: 1600px;
+  --public-rail: 13rem;
+  --public-header: 3.75rem;
+  --sidebar: light-dark(oklch(0.98 0.004 260), oklch(0.145 0.007 260));
+
+  --background: light-dark(oklch(0.9762 0.0011 286), oklch(0.1448 0.0033 285));
+  --card: light-dark(oklch(1 0 0), oklch(0.2352 0.0045 285));
+  --popover: light-dark(oklch(1 0 0), oklch(0.2352 0.0045 285));
+  --menu: light-dark(oklch(0.991 0 0), oklch(0.2352 0.0045 285));
+  --menu-shadow:
+    0 1px 2px light-dark(rgb(0 0 0 / 0.04), rgb(0 0 0 / 0.3)),
+    0 8px 24px light-dark(rgb(0 0 0 / 0.08), rgb(0 0 0 / 0.5));
+
+  --secondary: light-dark(oklch(0.955 0.002 286), oklch(0.262 0.004 285));
+  --muted: light-dark(oklch(0.955 0.002 286), oklch(0.262 0.004 285));
+  --muted-foreground: light-dark(oklch(0.44 0.008 260), oklch(0.7 0.006 250));
+  --accent: light-dark(oklch(0.94 0.002 286), oklch(0.29 0.004 285));
+  --destructive: light-dark(oklch(0.55 0.22 25), oklch(0.65 0.22 25));
+
+  --border: light-dark(oklch(0.912 0.002 286), oklch(0.278 0.004 285));
+  --input: light-dark(oklch(0.9 0.004 250), oklch(0.278 0.004 285));
+
+  /* The logo's unit square, #F2A93B, one amber in every theme. */
+  --brand-unit: oklch(0.787 0.147 73);
+}
+
+:root.light {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+/* The public pages: a slightly cooler paper, and a charcoal night. */
+.theme-paper {
+  --background: light-dark(oklch(0.985 0.002 250), oklch(0.22 0.002 260));
+  --card: light-dark(oklch(1 0 0), oklch(0.275 0.005 260));
+  --popover: light-dark(oklch(1 0 0), oklch(0.275 0.005 260));
+  --secondary: light-dark(oklch(0.958 0.003 250), oklch(0.31 0.005 260));
+  --muted: light-dark(oklch(0.958 0.003 250), oklch(0.31 0.005 260));
+  --muted-foreground: light-dark(oklch(0.44 0.008 260), oklch(0.7 0.006 250));
+  --accent: light-dark(oklch(0.945 0.004 250), oklch(0.34 0.005 260));
+  --destructive: light-dark(oklch(0.55 0.21 27), oklch(0.68 0.2 27));
+  --border: light-dark(oklch(0.9 0.004 250), oklch(0.35 0.005 260));
+  --input: light-dark(oklch(0.9 0.004 250), oklch(0.35 0.005 260));
+
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+/* The console's neutrals lean to the action's blue. */
+.theme-console {
+  --background: light-dark(oklch(1 0 0), oklch(0.215 0.007 260));
+  --card: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
+  --popover: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
+  --menu: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
+  --secondary: light-dark(oklch(0.96 0.005 260), oklch(0.315 0.009 260));
+  --muted: light-dark(oklch(0.96 0.005 260), oklch(0.315 0.009 260));
+  --muted-foreground: light-dark(oklch(0.44 0.01 260), oklch(0.7 0.012 260));
+  --accent: light-dark(oklch(0.95 0.008 260), oklch(0.335 0.011 260));
+  --destructive: light-dark(oklch(0.55 0.21 27), oklch(0.68 0.2 27));
+  --border: light-dark(oklch(0.915 0.006 260), oklch(0.345 0.009 260));
+  --input: light-dark(oklch(0.9 0.008 260), oklch(0.345 0.009 260));
+
+  /* The rail, the header and the cards (`CARD`): a step off the page in either scheme. */
+  --sidebar: light-dark(oklch(0.98 0.004 260), oklch(0.265 0.008 260));
+  --sidebar-accent: light-dark(oklch(0.93 0.01 260), oklch(0.325 0.011 260));
+  --sidebar-accent-foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
+  --sidebar-border: light-dark(oklch(0.905 0.006 260), oklch(0.315 0.009 260));
+  --drawer-shadow: 8px 0 24px -8px light-dark(rgb(0 0 0 / 0.08), rgb(0 0 0 / 0.5));
+
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-button-secondary: var(--button-secondary);
+  --color-button-border: var(--button-border);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-menu: var(--menu);
+  --shadow-menu: var(--menu-shadow);
+  --color-primary: var(--primary);
+  --color-action: var(--action);
+  --color-action-foreground: var(--action-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-brand-unit: var(--brand-unit);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --shadow-drawer: var(--drawer-shadow);
+
+  /* One radius, six steps: every card, button and input spends one. */
+  --radius-xs: calc(var(--radius) - 6px);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --radius-menu: 0.75rem;
+
+  /* A side panel's arrival: in from a little to the right, fading up. */
+  --animate-panel-in: panel-in 200ms ease-out;
+  @keyframes panel-in {
+    from {
+      opacity: 0;
+      translate: 1rem 0;
+    }
+  }
+
+  /* Cards, controls and page sections share one spacing value. */
+  --spacing-gutter: 0.75rem;
+  --spacing-page: var(--spacing-gutter);
+  --spacing-control: var(--control-size);
+  /* Every icon's size (`size-icon`): 16px, beside 14px text. */
+  --spacing-icon: 1rem;
+  /* The console's frame: the header holds a control a gutter from each edge
+     over a hairline; the rail open, and closed to its icons. */
+  --spacing-console-header: calc(var(--control-size) + 2 * var(--spacing-gutter) + 1px);
+  --spacing-sidebar: 15.75rem;
+  --spacing-sidebar-collapsed: calc(2 * var(--spacing-page) + var(--control-size) + 1px);
+
+  /* Inter and Geist Mono, bundled with the app (`components.rs`); system
+     faces as the fallback. */
+  --font-sans:
+    "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    sans-serif;
+  --font-mono:
+    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@utility button-fill {
+  color: var(--foreground);
+  background-color: var(--button-fill);
+
+  @media (hover: hover) {
+    &:not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--button-fill) 90%, currentColor);
+    }
+  }
+}
+
+/* On a card or a menu a button is the surface's own colour inside a
+   hairline, so it shows in either theme. Hovered, it takes a tenth of its
+   text colour: darker in the light theme, lighter in the dark. */
+.card,
+.menu {
+  --button-fill: transparent;
+  --button-secondary: transparent;
+  --button-border: var(--input);
+}
+
+/* The sharp corner theme. A utility override, not a token override: no single
+   `--radius` zeroes all six steps, and `rounded-menu` / `rounded-full` are
+   literals. Unlayered, so it beats Tailwind's `@layer utilities`. The attribute
+   selector covers a component added tomorrow. */
+.theme-sharp [class*="rounded"] {
+  border-radius: 0;
+}
+.theme-sharp ::-webkit-scrollbar-thumb,
+.theme-sharp ::-webkit-scrollbar {
+  border-radius: 0;
+}
+/* The browser's `auto` focus outline rounds its own corners; a solid one
+   follows the corners. */
+.theme-sharp *:focus-visible {
+  outline-style: solid;
+  outline-width: 2px;
+}
+
+/* The console's menus: native popovers, opened by the button they hang
+   under (`popovertarget`), which is their anchor. `menu-end` hangs one from
+   the button's right edge. The browser's popover box (centred, padded,
+   bordered in its own colours) gives way to the menu's classes. */
+[popover].menu {
+  inset: auto;
+  margin: 0;
+  max-block-size: min(32rem, calc(100svh - var(--spacing-console-header) - 2 * var(--spacing-gutter)));
+  max-inline-size: calc(100vw - 2 * var(--spacing-gutter));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-block: 0.25rem;
+  position-area: block-end span-inline-end;
+  position-try-fallbacks: flip-inline;
+  /* The header's gutter below the button, so the menu starts at its rule. */
+  margin-block-start: calc(var(--spacing-gutter) + 1px);
+}
+[popover].menu.menu-end {
+  position-area: block-end span-inline-start;
+}
+/* A browser without anchoring hangs it under the header instead. */
+@supports not (position-area: block-end) {
+  [popover].menu {
+    position: fixed;
+    top: var(--spacing-console-header);
+    left: var(--spacing-page);
+    margin: 0;
+  }
+  [popover].menu.menu-end {
+    left: auto;
+    right: var(--spacing-page);
+  }
+}
+
+/* A submenu (the account menu's Appearance, which its `[data-submenu]` row
+   opens, console.js): against the account menu on the side with room, with
+   no gap and their bottoms level; under it where neither side has room, as
+   on a phone. Anchored to the menu by name, however the submenu opened. */
+#account-menu {
+  anchor-name: --account-menu;
+}
+#appearance-menu {
+  position-anchor: --account-menu;
+}
+[popover].menu.submenu {
+  position-area: inline-start span-block-start;
+  position-try-fallbacks: flip-inline, --submenu-below;
+  margin: 0;
+}
+@position-try --submenu-below {
+  position-area: block-end span-inline-start;
+  margin: 0;
+}
+/* Without anchoring: against the account menu, 14rem wide (`w-56`), at its top. */
+@supports not (position-area: block-end) {
+  [popover].menu.submenu {
+    top: var(--spacing-console-header);
+    left: auto;
+    right: calc(var(--spacing-page) + 14rem);
+    margin: 0;
+  }
+}
+
+/* A <select> in the menus' own terms, where the browser lets a page draw one
+   (`appearance: base-select`, Chrome): its list is the menu box, its rows the
+   menu rows. Elsewhere it stays the browser's own, and works the same. */
+@supports (appearance: base-select) {
+  .select-menu {
+    appearance: base-select;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--spacing-gutter);
+    cursor: pointer;
+  }
+  /* Lucide's chevron-down and check, as masks, so they take the text colour. */
+  .select-menu::picker-icon,
+  .select-menu option::checkmark {
+    content: "";
+    width: 1rem;
+    height: 1rem;
+    background: currentColor;
+    mask: center / contain no-repeat;
+  }
+  .select-menu::picker-icon {
+    color: var(--muted-foreground);
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    transition: rotate 150ms;
+  }
+  .select-menu:open::picker-icon {
+    rotate: 180deg;
+  }
+  .select-menu::picker(select) {
+    appearance: base-select;
+    margin-block: 0.25rem;
+    padding: 0.25rem;
+    border: 0;
+    border-radius: var(--radius-menu);
+    background: var(--menu);
+    color: var(--popover-foreground);
+    box-shadow: var(--menu-shadow);
+  }
+  .select-menu option {
+    display: flex;
+    align-items: center;
+    gap: var(--spacing-gutter);
+    height: var(--control-size);
+    padding-inline: var(--spacing-gutter);
+    border-radius: calc(infinity * 1px);
+    font-size: 0.875rem;
+    cursor: pointer;
+  }
+  .select-menu option:hover,
+  .select-menu option:focus-visible {
+    background: color-mix(in oklab, var(--accent) 50%, transparent);
+  }
+  .select-menu option::checkmark {
+    order: 1;
+    margin-inline-start: auto;
+    color: var(--primary);
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
+  }
+  /* The list and its rows have no classes for the sharp theme to find. */
+  .theme-sharp .select-menu::picker(select),
+  .theme-sharp .select-menu option {
+    border-radius: 0;
+  }
+}
+
+/* Search and the shortcuts list: popovers in the middle, near the top. */
+[popover].search-panel {
+  inset: auto;
+  top: 12vh;
+  left: 50%;
+  translate: -50% 0;
+  margin: 0;
+  padding: 0;
+}
+[popover].search-panel#shortcuts {
+  padding: var(--spacing-gutter);
+}
+
+/* The session warning waits out its delay unseen, then shows. */
+@keyframes session-warning {
+  to {
+    visibility: visible;
+  }
+}
+.session-warning {
+  visibility: hidden;
+  animation: session-warning 0s forwards;
+}
+
+/* A toast: in, held for a few seconds, out. Without motion it still goes. */
+@keyframes toast {
+  from {
+    opacity: 0;
+    translate: 0 0.5rem;
+  }
+  8%,
+  85% {
+    opacity: 1;
+    translate: 0 0;
+  }
+  to {
+    opacity: 0;
+    visibility: hidden;
+  }
+}
+.toast {
+  animation: toast 5s ease-out forwards;
+}
+
+/* The assistant's window (`components.rs`): at the right under the header
+   until it is moved (console.js keeps where it was left), a gutter in from
+   every edge at full size, and the whole of a small screen. Moving between
+   the two glides; a drag (`data-held`) follows the pointer exactly. */
+#assistant {
+  --assistant-width: min(30rem, calc(100vw - 2 * var(--spacing-gutter)));
+  left: calc(100vw - var(--spacing-gutter) - var(--assistant-width));
+  top: calc(var(--spacing-console-header) + var(--spacing-gutter));
+  width: var(--assistant-width);
+  height: min(
+    45rem,
+    calc(100svh - var(--spacing-console-header) - 2 * var(--spacing-gutter))
+  );
+  transition-property: left, top, width, height;
+  transition-duration: 200ms;
+  transition-timing-function: ease-out;
+}
+#assistant[data-mode="full"] {
+  left: var(--spacing-gutter);
+  top: var(--spacing-gutter);
+  width: calc(100vw - 2 * var(--spacing-gutter));
+  height: calc(100svh - 2 * var(--spacing-gutter));
+}
+#assistant[data-held] {
+  transition: none;
+}
+/* The composer's box is the field: the ring goes round all of it, so the
+   field inside draws none, in the sharp theme too. */
+#assistant [data-assistant-input]:focus-visible {
+  outline: none;
+}
+/* Floating, and whole on a small screen: console.js writes these two media
+   queries the same (`FLOATS`, `WHOLE`). */
+@media (min-width: 640px) and (min-height: 480px) {
+  #assistant:not([data-mode="full"]) [data-assistant-bar] {
+    cursor: grab;
+    touch-action: none;
+  }
+  #assistant[data-held] [data-assistant-bar] {
+    cursor: grabbing;
+  }
+}
+@media (max-width: 639.98px), (max-height: 479.98px) {
+  #assistant,
+  #assistant[data-mode="full"] {
+    left: 0;
+    top: 0;
+    width: 100vw;
+    height: 100svh;
+  }
+  #assistant-window {
+    border-width: 0;
+    border-radius: 0;
+  }
+  [data-assistant-size],
+  [data-assistant-edge] {
+    display: none;
+  }
+}
+
+/* The assistant before its first words: three dots, turning. */
+.assistant-thinking {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  animation: assistant-turn 2.5s infinite cubic-bezier(0.4, 0, 0.2, 1);
+}
+.assistant-thinking > span {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -2px 0 0 -2px;
+  border-radius: 50%;
+  background-color: var(--foreground);
+  animation: 2.5s infinite cubic-bezier(0.4, 0, 0.2, 1);
+}
+.assistant-thinking > span:nth-child(1) {
+  translate: -6px 0;
+  animation-name: assistant-dot-1;
+}
+.assistant-thinking > span:nth-child(2) {
+  animation-name: assistant-dot-2;
+}
+.assistant-thinking > span:nth-child(3) {
+  translate: 6px 0;
+  animation-name: assistant-dot-3;
+}
+@keyframes assistant-turn {
+  from {
+    rotate: 0deg;
+  }
+  50% {
+    rotate: 180deg;
+  }
+  to {
+    rotate: 360deg;
+  }
+}
+@keyframes assistant-dot-1 {
+  0%,
+  20%,
+  to {
+    translate: -6px 0;
+  }
+  40%,
+  60% {
+    translate: -5.2px 3px;
+  }
+}
+@keyframes assistant-dot-2 {
+  0%,
+  20%,
+  to {
+    translate: 0 0;
+  }
+  40%,
+  60% {
+    translate: 0 -6px;
+  }
+}
+@keyframes assistant-dot-3 {
+  0%,
+  20%,
+  to {
+    translate: 6px 0;
+  }
+  40%,
+  60% {
+    translate: 5.2px 3px;
+  }
+}
+
+/* A theme or corners switch lands in one frame (console.js): a control's
+   own colour transition would trail the rest of the page. */
+:root[data-switching],
+:root[data-switching] *,
+:root[data-switching] *::before,
+:root[data-switching] *::after {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-panel-in {
+    animation: none;
+  }
+  .toast {
+    animation-timing-function: steps(1, end);
+  }
+  #assistant {
+    transition: none;
+  }
+  .assistant-thinking,
+  .assistant-thinking > span {
+    animation: none;
+  }
+}
+
+/* The docs' prose: headings, lists, tables and code, in the site's type. */
+.docs h2 {
+  margin-top: 1rem;
+  font-size: 1rem;
+  font-weight: 500;
+}
+.docs ul,
+.docs ol {
+  display: grid;
+  gap: 0.25rem;
+  padding-left: 1.25rem;
+}
+.docs ul {
+  list-style: disc;
+}
+.docs ol {
+  list-style: decimal;
+}
+.docs a {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.docs code,
+.docs kbd {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+.docs kbd {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0 0.25rem;
+}
+.docs pre {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem 0.75rem;
+}
+.docs table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.docs th,
+.docs td {
+  border-top: 1px solid var(--border);
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  text-align: left;
+  vertical-align: top;
+}
+.docs th {
+  color: var(--muted-foreground);
+  font-weight: 400;
+}
+
+.chat-stage {
+  padding: clamp(1rem, 3vw, 2.5rem);
+  background-color: color-mix(in oklab, var(--brand-unit) 34%, var(--background));
+  background-image: radial-gradient(color-mix(in oklab, var(--foreground) 15%, transparent) 0.75px, transparent 0.85px);
+  background-size: 6px 6px;
+}
+
+.chat-steps label:has(:checked) {
+  background-color: var(--accent);
+  font-weight: 500;
+}
+.chat-steps label:has(:focus-visible) {
+  outline: 2px solid var(--foreground);
+  outline-offset: 2px;
+}
+.chat-steps label:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+/* Keeping the three steps in one grid cell holds the page still as the reader switches. */
+.chat-step {
+  grid-area: 1 / 1;
+  display: grid;
+  align-content: start;
+  gap: 0.85rem;
+  visibility: hidden;
+  overflow-wrap: anywhere;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+.chat-example:has(#chat-fix:checked) #fix-example,
+.chat-example:has(#chat-handoff:checked) #handoff-example,
+.chat-example:has(#chat-resume:checked) #resume-example {
+  visibility: visible;
+}
+.chat-brief {
+  border-inline-start: 3px solid var(--brand-unit);
+  padding-inline-start: 0.75rem;
+}
+@media (forced-colors: active) {
+  .chat-steps label:has(:checked) {
+    text-decoration: underline double;
+  }
+}
+
+/* A classic scrollbar takes a strip out of the public header and footer.
+   Keep the native thumb in forced colors. */
+@media (forced-colors: none) {
+  html:has(.site-shell) {
+    scrollbar-width: none;
+  }
+  html:has(.site-shell)::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* A scroller with no scrollbar, in the docs and the console's menus alike:
+   an edge with more beyond it fades (console.js marks which), and a row
+   reached by keyboard stops clear of the fade. The docs page scrolls the
+   same way, its fades drawn by the shell. */
+html:has(.docs-shell),
+.scroll-fade {
+  scrollbar-width: none;
+  scrollbar-gutter: auto;
+}
+
+html:has(.docs-shell)::-webkit-scrollbar,
+.scroll-fade::-webkit-scrollbar {
+  display: none;
+}
+
+.scroll-fade {
+  --fade-top: 0px;
+  --fade-bottom: 0px;
+  scroll-padding-block: 1.5rem;
+  mask-image: linear-gradient(to bottom, transparent, black var(--fade-top), black calc(100% - var(--fade-bottom)), transparent);
+}
+
+.scroll-fade[data-scroll-before] { --fade-top: 1.5rem; }
+.scroll-fade[data-scroll-after] { --fade-bottom: 1.5rem; }
+
+.docs-shell::before,
+.docs-shell::after {
+  content: "";
+  position: fixed;
+  inset-inline: 0;
+  height: 1.5rem;
+  z-index: 30;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.docs-shell::before {
+  top: var(--public-header);
+  background: linear-gradient(to bottom, var(--background), transparent);
+}
+
+.docs-shell::after {
+  bottom: 0;
+  background: linear-gradient(to top, var(--background), transparent);
+}
+
+.docs-shell[data-scroll-before]::before,
+.docs-shell[data-scroll-after]::after {
+  opacity: 1;
+}
+
+@media (min-width: 64rem) {
+  .docs-shell::before,
+  .docs-shell::after {
+    left: max(var(--public-rail), calc((100vw - var(--public-shell)) / 2 + var(--public-rail)));
+  }
+}
+
+.console-content {
+  container-type: inline-size;
+}
+
+.console-scroll {
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+
+/* Count the scrollbar inside the page inset, so both edges match the header. */
+#console-main {
+  padding-inline-end: max(0px, calc(var(--spacing-page) - (100cqi - 100%)));
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    scrollbar-gutter: stable;
+    overscroll-behavior: none;
+  }
+  /* The public site fills the viewport and the console scrolls inside its frame. */
+  html:has(.site-shell, .theme-console) {
+    scrollbar-gutter: auto;
+  }
+  html:has(.theme-paper) {
+    scroll-padding-block-start: var(--public-header);
+  }
+  html:has(.theme-console) {
+    overflow: hidden;
+  }
+  body {
+    @apply bg-background text-foreground text-sm flex flex-col;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  button:enabled {
+    cursor: pointer;
+  }
+  kbd {
+    font-family: var(--font-sans);
+  }
+  :focus-visible {
+    outline-color: var(--action);
+  }
+  h1, h2, h3, h4, h5, h6, a, p {
+    @apply m-0 p-0;
+  }
+  h1, h2, h3 {
+    @apply font-normal;
+  }
+  a {
+    @apply text-inherit no-underline;
+  }
+}

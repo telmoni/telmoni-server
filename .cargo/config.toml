@@ -1,0 +1,8 @@
+# The only alias: it is what makes `cargo xtask <task>` run the xtask crate.
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# Rendering whole console pages in debug builds can exhaust the test thread's
+# default stack.
+[env]
+RUST_MIN_STACK = "8388608"

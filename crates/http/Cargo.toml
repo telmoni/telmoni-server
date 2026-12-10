@@ -1,0 +1,18 @@
+[package]
+name = "telmoni-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The one client policy for the calls the server makes: sign-in and the
+# assistant's models. It makes no calls itself.
+
+[dependencies]
+hyper-rustls.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+
+[lints]
+workspace = true

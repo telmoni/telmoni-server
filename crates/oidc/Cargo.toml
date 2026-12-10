@@ -1,0 +1,29 @@
+[package]
+name = "telmoni-oidc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+openidconnect.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+telmoni-auth-provider.workspace = true
+telmoni-http.workspace = true
+telmoni-types.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+telmoni-http-fake.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+telmoni-log = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,38 @@
+[package]
+name = "telmoni-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The web app on Topcoat: routes and pages rendered on the server, no wasm.
+# A library, so the core's binary and an embedder serve the same app with
+# their own parts.
+
+[dependencies]
+anyhow.workspace = true
+dotenvy.workspace = true
+serde.workspace = true
+serde_urlencoded.workspace = true
+telmoni-agent.workspace = true
+telmoni-auth.workspace = true
+telmoni-log.workspace = true
+telmoni-mail.workspace = true
+telmoni-server.workspace = true
+telmoni-auth-provider.workspace = true
+telmoni-types.workspace = true
+tokio.workspace = true
+topcoat.workspace = true
+tracing.workspace = true
+url = "2"
+
+[build-dependencies]
+# `workspace = true` cannot turn default features off.
+topcoat = { version = "0.12.1", default-features = false, features = ["tailwind", "icon-iconify"] }
+
+[dev-dependencies]
+telmoni-log = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

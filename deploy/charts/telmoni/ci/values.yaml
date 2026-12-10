@@ -1,0 +1,39 @@
+# What the checks render the chart with: the values it requires, which ship
+# empty, and every optional part turned on.
+image:
+  repository: registry.example.com/telmoni/telmoni-server
+  tag: check
+
+config:
+  publicUrl: https://telmoni.example.com
+  trustedProxyHops: 2
+
+server:
+  existingSecret: server-secrets
+  env:
+    OIDC_ISSUER: https://id.example.com
+    OIDC_CLIENT_ID: telmoni
+    OIDC_REDIRECT_URL: https://telmoni.example.com/auth/callback
+
+migrator:
+  existingSecret: migrator-secrets
+
+autoscaling:
+  enabled: true
+
+podDisruptionBudget:
+  enabled: true
+
+networkPolicy:
+  database:
+    cidrs:
+      - 10.0.0.0/24
+
+gateway:
+  enabled: true
+  className: example
+  hostnames:
+    - telmoni.example.com
+  tls:
+    certificateRefs:
+      - name: telmoni-tls

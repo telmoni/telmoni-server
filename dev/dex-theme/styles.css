@@ -1,0 +1,212 @@
+/* Dex dressed as Telmoni: the public "paper" tokens, one radius, hairline
+   borders, the control height and the type from crates/web/style/main.css.
+   Keep the two in step. Dex's templates stay stock (the e2e scenarios fill
+   #login, #password and #submit-login), so this is styling only.
+
+   The theme and corners follow the app's switches: dev/dex-templates/
+   header.html reads the app's cookies and puts the same classes on the root
+   (`light` / `dark`, `theme-sharp`). With no choice saved it follows the
+   browser's light or dark preference, with rounded corners. */
+
+/* The theme is the root's colour scheme, as in the app: `.light` or `.dark`
+   when chosen, the browser's own otherwise. Each colour is written once,
+   light then dark. */
+:root {
+  color-scheme: light dark;
+  --radius: 0.875rem;
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-menu: 0.75rem;
+  --control: 2rem;
+
+  --background: light-dark(oklch(0.985 0.002 250), oklch(0.22 0.002 260));
+  --foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
+  --card: light-dark(oklch(1 0 0), oklch(0.275 0.005 260));
+  --muted-foreground: light-dark(oklch(0.44 0.008 260), oklch(0.7 0.006 250));
+  --border: light-dark(oklch(0.9 0.004 250), oklch(0.35 0.005 260));
+  --input: light-dark(oklch(0.9 0.004 250), oklch(0.35 0.005 260));
+  --action: light-dark(oklch(0.51 0.2 260), oklch(0.56 0.19 260));
+  --link: light-dark(oklch(0.52 0.19 260), oklch(0.74 0.13 260));
+  --destructive: light-dark(oklch(0.55 0.21 27), oklch(0.68 0.2 27));
+}
+
+:root.light {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+/* An image has no light-dark(): the dark logo, chosen or the browser's. */
+.dark .theme-navbar__logo {
+  content: url(logo-dark.png);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) .theme-navbar__logo {
+    content: url(logo-dark.png);
+  }
+}
+
+/* Sharp corners, as the app's `.theme-sharp`. */
+.theme-sharp *,
+.theme-sharp *::before,
+.theme-sharp *::after {
+  border-radius: 0 !important;
+}
+
+.theme-body {
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  /* Dex's palette for its home page. */
+  --dex-fg: var(--foreground);
+  --dex-fg-muted: var(--muted-foreground);
+  --dex-border: var(--border);
+  --dex-accent: var(--link);
+}
+
+.dex-container {
+  color: var(--foreground);
+  max-width: 400px;
+}
+
+.theme-navbar {
+  background-color: var(--background);
+  border-bottom: 1px solid var(--border);
+  height: 52px;
+  padding: 0 12px;
+}
+
+.theme-navbar__logo-wrap {
+  display: inline-block;
+  height: 100%;
+  padding: 15px 0;
+}
+
+.theme-navbar__logo {
+  height: 100%;
+  max-height: 22px;
+}
+
+/* The card colour and a hairline, not the app's card fill (`--sidebar`):
+   in the light theme that is the paper's own shade. */
+.theme-panel {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-menu);
+  padding: 24px;
+  text-align: left;
+}
+
+.theme-heading {
+  font-size: 20px;
+  font-weight: 400;
+  margin: 0 0 4px;
+}
+
+.theme-form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 16px 0;
+}
+
+.theme-form-label {
+  color: var(--muted-foreground);
+  font-size: 14px;
+  width: auto;
+}
+
+.theme-form-input {
+  background-color: var(--card);
+  border: 1px solid var(--input);
+  border-radius: calc(infinity * 1px);
+  color: var(--foreground);
+  font: inherit;
+  height: var(--control);
+  padding: 0 12px;
+  width: 100%;
+}
+
+.theme-form-input::placeholder {
+  color: var(--muted-foreground);
+}
+
+.theme-form-input:focus,
+.theme-form-input:active {
+  border-color: var(--input);
+  box-shadow: none;
+  outline: 2px solid var(--action);
+  outline-offset: 0;
+}
+
+.dex-btn {
+  border-radius: calc(infinity * 1px);
+  font-size: 14px;
+}
+
+.dex-btn:focus-visible {
+  outline: 2px solid var(--action);
+}
+
+.dex-btn:active {
+  transform: none;
+}
+
+/* Every button here is on the card, so it is drawn as the app draws one on
+   a card: the card's colour inside a hairline, and a tenth of the text
+   colour when hovered. */
+.theme-btn--primary,
+.theme-btn--success,
+.theme-btn-provider {
+  background-color: transparent;
+  border: 1px solid var(--input);
+  color: var(--foreground);
+  width: 100%;
+  transition: background-color 0.15s ease;
+}
+
+.theme-btn--primary,
+.theme-btn--success {
+  font-weight: 500;
+}
+
+.theme-btn--primary {
+  height: var(--control);
+  min-width: 0;
+  padding: 0 16px;
+}
+
+.theme-btn--primary:hover,
+.theme-btn--success:hover,
+.theme-btn-provider:hover {
+  background-color: color-mix(in oklab, currentColor 10%, transparent);
+  color: var(--foreground);
+}
+
+.theme-remember-me {
+  margin: 4px 0;
+  width: auto;
+}
+
+.dex-error-box {
+  background-color: transparent;
+  border: 1px solid var(--destructive);
+  border-radius: var(--radius-md);
+  color: var(--destructive);
+  margin: 16px 0;
+  max-width: none;
+}
+
+.dex-subtle-text,
+.dex-list {
+  color: var(--muted-foreground);
+}
+
+.theme-link-back {
+  margin-top: 12px;
+  text-align: center;
+}

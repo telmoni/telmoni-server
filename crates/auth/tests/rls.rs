@@ -1,0 +1,1162 @@
+//! Row-level security, tested around the Rust code: raw SQL as `telmoni_app`,
+//! as if a handler forgot its check. Each of these must be refused by the
+//! database itself.
+
+use sqlx::{PgPool, Postgres, Transaction};
+use telmoni_auth::test_support::{auth, blocked_on_lock, join, lock_person, person, session};
+use telmoni_types::{Error, PersonId, Role, TokenHash, WorkspaceId};
+
+/// A transaction as the app acting for `person` (or for nobody), as the
+/// service opens every one.
+async fn acting_as(pool: &PgPool, person: Option<PersonId>) -> Transaction<'static, Postgres> {
+    auth(pool).scoped(person).await.unwrap()
+}
+
+async fn count(tx: &mut Transaction<'_, Postgres>, table: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+}
+
+async fn affected(tx: &mut Transaction<'_, Postgres>, sql: &str) -> Result<u64, sqlx::Error> {
+    // A savepoint, so a refused statement does not abort the whole test transaction.
+    sqlx::query("SAVEPOINT s").execute(&mut **tx).await.unwrap();
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&mut **tx)
+        .await
+        .map(|r| r.rows_affected());
+    if result.is_err() {
+        sqlx::query("ROLLBACK TO SAVEPOINT s")
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+    }
+    result
+}
+
+/// Ada owns "Lab"; Grace is its admin and Linus a member. Mallory belongs
+/// to nothing.
+struct World {
+    workspace: WorkspaceId,
+    ada: PersonId,
+    grace: PersonId,
+    linus: PersonId,
+    mallory: PersonId,
+}
+
+async fn world(pool: &PgPool) -> World {
+    let auth = auth(pool);
+    let ada = person(pool, "ada").await;
+    let workspace = auth.create_workspace(ada, "Lab").await.unwrap();
+    let (grace, linus, mallory) = (
+        person(pool, "grace").await,
+        person(pool, "linus").await,
+        person(pool, "mallory").await,
+    );
+    join(pool, workspace.id, grace, Role::Admin).await;
+    join(pool, workspace.id, linus, Role::Member).await;
+    World {
+        workspace: workspace.id,
+        ada,
+        grace,
+        linus,
+        mallory,
+    }
+}
+
+/// Lab holding one open invitation, Ada's doing.
+async fn held_by_lab(pool: &PgPool, w: &World) {
+    auth(pool)
+        .create_invite(
+            w.ada,
+            w.workspace,
+            Role::Member,
+            Some("invited@example.com"),
+        )
+        .await
+        .unwrap();
+}
+
+/// Two CLI sign-ins waiting on an answer: `BCDFGHJK` and `CDFGHJKL`.
+async fn two_device_requests(pool: &PgPool) {
+    sqlx::query(
+        "INSERT INTO device_authorizations (device_code_hash, user_code, expires_at)
+         VALUES ($1, 'BCDFGHJK', now() + interval '10 minutes'),
+                ($2, 'CDFGHJKL', now() + interval '10 minutes')",
+    )
+    .bind([5u8; 32].as_slice())
+    .bind([6u8; 32].as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn nobody_acting_sees_nothing(pool: PgPool) {
+    let w = world(&pool).await;
+    session(&pool, &[7u8; 32], w.ada).await;
+    let mut tx = acting_as(&pool, None).await;
+    for table in [
+        "workspaces",
+        "workspace_members",
+        "audit_events",
+        "persons",
+        "sessions",
+    ] {
+        assert_eq!(count(&mut tx, table).await, 0, "{table}");
+    }
+}
+
+/// A person sees themselves and those they share a workspace with, and
+/// changes only their own choices: never an address, a verification, an
+/// identity or anyone else's row, and no home workspace of a stranger's.
+#[sqlx::test(migrations = "./migrations")]
+async fn people_see_their_workspaces_and_change_only_their_own_choices(pool: PgPool) {
+    let w = world(&pool).await;
+    let stranger_workspace = auth(&pool)
+        .create_workspace(w.mallory, "Elsewhere")
+        .await
+        .unwrap()
+        .id
+        .0;
+    let mut tx = acting_as(&pool, Some(w.linus)).await;
+    assert_eq!(count(&mut tx, "persons").await, 3, "Ada, Grace and himself");
+    for column in [
+        "email = 'taken@example.com'",
+        "email_verified = false",
+        "subject = 'other'",
+    ] {
+        assert!(
+            affected(
+                &mut tx,
+                &format!("UPDATE persons SET {column} WHERE id = '{}'", w.linus)
+            )
+            .await
+            .is_err(),
+            "{column}"
+        );
+    }
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!(
+                "UPDATE persons SET display_name = 'Ada?' WHERE id = '{}'",
+                w.ada
+            )
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert!(
+        affected(
+            &mut tx,
+            &format!(
+                "UPDATE persons SET home_workspace_id = '{stranger_workspace}' WHERE id = '{}'",
+                w.linus
+            )
+        )
+        .await
+        .is_err(),
+        "not a stranger's workspace"
+    );
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!(
+                "UPDATE persons SET display_name = 'Linus' WHERE id = '{}'",
+                w.linus
+            )
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!("DELETE FROM persons WHERE id = '{}'", w.mallory)
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert!(
+        affected(
+            &mut tx,
+            "INSERT INTO persons (id, issuer, subject) VALUES (gen_random_uuid(), 'x', 'y')"
+        )
+        .await
+        .is_err(),
+        "people are made only by signing in"
+    );
+}
+
+/// Sessions are their person's alone: another's is neither seen, ended, nor
+/// started in their name.
+#[sqlx::test(migrations = "./migrations")]
+async fn sessions_are_their_persons_own(pool: PgPool) {
+    let w = world(&pool).await;
+    session(&pool, &[7u8; 32], w.ada).await;
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    assert_eq!(count(&mut tx, "sessions").await, 0);
+    assert_eq!(affected(&mut tx, "DELETE FROM sessions").await.unwrap(), 0);
+    assert!(
+        affected(
+            &mut tx,
+            &format!("INSERT INTO sessions (token_hash, person_id, expires_at) VALUES ('\\x08', '{}', now())", w.ada)
+        )
+        .await
+        .is_err()
+    );
+}
+
+/// Identity lookups, writes and session cleanup are confined to the sign-in scope.
+#[sqlx::test(migrations = "./migrations")]
+async fn identity_helpers_require_an_unscoped_transaction(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let address = "invitee@example.com";
+    a.create_invite(w.ada, w.workspace, Role::Member, Some(address))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (person_id, token_hash, provider_session, expires_at, kind)
+                 VALUES ($1, 'live', 'test', now() + interval '1 hour', 'browser'),
+                        ($1, 'expired', NULL, now() - interval '1 hour', 'browser'),
+                        ($1, 'expired-cli', NULL, now() - interval '1 hour', 'cli')",
+    )
+    .bind(w.ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (scope, allowed) in [(Some(w.mallory), false), (None, true)] {
+        let mut tx = acting_as(&pool, scope).await;
+        let results: (bool, bool, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT app.identity_known('test','ada'),
+                    app.address_taken('ada@example.com','test','mallory'),
+                    app.invited_email($1), EXISTS (SELECT 1 FROM app.session('live')),
+                    app.sign_in($2,'test','ada','ada@example.com',true,'Ada') IS NOT NULL,
+                    app.end_session('live') IS NOT NULL",
+        )
+        .bind(address)
+        .bind(w.ada.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            results,
+            (allowed, allowed, allowed, allowed, allowed, allowed)
+        );
+        sqlx::query("SELECT app.forget_expired_sessions()")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, if allowed { 0 } else { 3 });
+    }
+}
+
+/// Each kind of session is taken and ended only by its own check; the app starts only a browser's.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_session_is_taken_only_as_its_own_kind(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind)
+         VALUES ('browser', $1, now() + interval '1 hour', 'browser'),
+                ('cli', $1, now() + interval '1 hour', 'cli')",
+    )
+    .bind(w.ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let kinds = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT kind FROM sessions ORDER BY kind")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    for (scope, allowed) in [(Some(w.ada), false), (None, true)] {
+        let mut tx = acting_as(&pool, scope).await;
+        let taken: (bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM app.session('browser')),
+                    EXISTS (SELECT 1 FROM app.session('cli')),
+                    EXISTS (SELECT 1 FROM app.cli_session('cli')),
+                    EXISTS (SELECT 1 FROM app.cli_session('browser'))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(taken, (allowed, false, allowed, false), "{scope:?}");
+        sqlx::query("SELECT app.end_session('cli'), app.end_cli_session('browser')")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(kinds().await, ["browser", "cli"], "{scope:?}");
+    }
+    let mut tx = acting_as(&pool, None).await;
+    let ended: Option<uuid::Uuid> = sqlx::query_scalar("SELECT app.end_cli_session('cli')")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(ended, Some(w.ada.0));
+    tx.commit().await.unwrap();
+    assert_eq!(kinds().await, ["browser"]);
+
+    let mut tx = acting_as(&pool, Some(w.ada)).await;
+    let insert = |columns: &str, values: &str| {
+        format!(
+            "INSERT INTO sessions (token_hash, person_id, expires_at{columns})
+             VALUES ('\\x09', '{}', now() + interval '1 hour'{values})",
+            w.ada
+        )
+    };
+    assert!(
+        affected(&mut tx, &insert(", kind", ", 'cli'"))
+            .await
+            .is_err(),
+        "the CLI's"
+    );
+    assert_eq!(
+        affected(&mut tx, &insert("", "")).await.unwrap(),
+        1,
+        "a browser's"
+    );
+}
+
+/// A session is marked active by its own check, at most once a minute, and never by a background recheck; the app cannot write the mark, nor change a location.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_session_is_marked_active_at_most_once_a_minute(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind, last_active_at)
+         VALUES ('browser', $1, now() + interval '1 hour', 'browser', now() - interval '30 seconds'),
+                ('cli', $1, now() + interval '1 hour', 'cli', now() - interval '30 seconds')",
+    )
+    .bind(w.ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let idle = async || -> Vec<f64> {
+        sqlx::query_scalar(
+            "SELECT extract(epoch FROM now() - last_active_at)::float8 FROM sessions ORDER BY kind",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let use_both = async |scope: Option<PersonId>| {
+        let mut tx = acting_as(&pool, scope).await;
+        sqlx::query("SELECT (SELECT count(*) FROM app.session('browser')), (SELECT count(*) FROM app.cli_session('cli'))")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    use_both(None).await;
+    assert!(
+        idle().await.iter().all(|&s| s >= 30.0),
+        "within the minute: no write"
+    );
+    sqlx::query("UPDATE sessions SET last_active_at = now() - interval '2 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = acting_as(&pool, None).await;
+    let held: i64 = sqlx::query_scalar("SELECT count(*) FROM app.session_held('browser')")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let cli: i64 = sqlx::query_scalar("SELECT count(*) FROM app.session_held('cli')")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!((held, cli), (1, 0), "a browser's alone");
+    assert!(
+        idle().await.iter().all(|&s| s >= 120.0),
+        "a background recheck marks nothing"
+    );
+    use_both(Some(w.ada)).await;
+    assert!(
+        idle().await.iter().all(|&s| s >= 120.0),
+        "not while a person acts"
+    );
+    use_both(None).await;
+    assert!(idle().await.iter().all(|&s| s < 5.0), "after it: written");
+
+    let granted: Vec<String> = sqlx::query_scalar(
+        "SELECT a || ' ' || p FROM (VALUES ('last_active_at','INSERT'), ('last_active_at','UPDATE'),
+         ('location','UPDATE')) v(a,p)
+         WHERE has_column_privilege('telmoni_app', 'sessions', a, p) ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(granted.is_empty(), "unexpected column grants: {granted:?}");
+    let mut tx = acting_as(&pool, Some(w.ada)).await;
+    assert!(
+        affected(&mut tx, "UPDATE sessions SET last_active_at = now()")
+            .await
+            .is_err()
+    );
+}
+
+/// A CLI's sign-in is started and polled by nobody, answered by somebody, and its tables are closed to the app.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_cli_sign_in_keeps_each_step_to_its_scope(pool: PgPool) {
+    let w = world(&pool).await;
+    let device = [5u8; 32];
+    let start = "SELECT expires_in, poll_interval
+                 FROM app.start_device_sign_in($1, 'BCDFGHJK', 'telmoni-cli/test')";
+    let poll = "SELECT outcome, person FROM app.poll_device_sign_in($1, '\\x0b', NULL)";
+
+    let mut tx = acting_as(&pool, Some(w.ada)).await;
+    let started: Option<(i32, i32)> = sqlx::query_as(start)
+        .bind(device.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(started, None, "somebody starts none");
+    tx.commit().await.unwrap();
+
+    let mut tx = acting_as(&pool, None).await;
+    let started: Option<(i32, i32)> = sqlx::query_as(start)
+        .bind(device.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        started,
+        Some((600, 5)),
+        "ten minutes, polled every five seconds"
+    );
+    let answered: (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM app.device_request('BCDFGHJK')),
+                app.answer_device_request('\\x01', 'BCDFGHJK', true)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(answered, (false, false), "nobody answers it");
+    tx.commit().await.unwrap();
+
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    for table in ["device_authorizations", "device_code_misses"] {
+        assert!(
+            affected(&mut tx, &format!("SELECT 1 FROM {table}"))
+                .await
+                .is_err(),
+            "{table}"
+        );
+    }
+    let polled: Option<(String, Option<uuid::Uuid>)> = sqlx::query_as(poll)
+        .bind(device.as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(polled, None, "somebody polls none");
+    session(&pool, b"graces", w.grace).await;
+    let answered: bool =
+        sqlx::query_scalar("SELECT app.answer_device_request('graces', 'BCDFGHJK', true)")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(answered);
+    tx.commit().await.unwrap();
+
+    let mut tx = acting_as(&pool, None).await;
+    let polled: (String, Option<uuid::Uuid>) = sqlx::query_as(poll)
+        .bind(device.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        polled,
+        ("signed_in".into(), Some(w.grace.0)),
+        "its approver's"
+    );
+    tx.commit().await.unwrap();
+    let session: (String, String) =
+        sqlx::query_as("SELECT kind, user_agent FROM sessions WHERE token_hash = '\\x0b'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(session, ("cli".into(), "telmoni-cli/test".into()));
+}
+
+/// Two polls of one approved code at once hand over one session: the second finds the code spent.
+#[sqlx::test(migrations = "./migrations")]
+async fn two_polls_of_one_approved_code_make_one_session(pool: PgPool) {
+    let w = world(&pool).await;
+    let device = [5u8; 32];
+    sqlx::query(
+        "INSERT INTO device_authorizations (device_code_hash, user_code, expires_at, state, approved_by)
+         VALUES ($1, 'BCDFGHJK', now() + interval '10 minutes', 'approved', $2)",
+    )
+    .bind(device.as_slice())
+    .bind(w.ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let poll = "SELECT outcome FROM app.poll_device_sign_in($1, $2, NULL)";
+    let mut first = acting_as(&pool, None).await;
+    let outcome: String = sqlx::query_scalar(poll)
+        .bind(device.as_slice())
+        .bind([1u8; 32].as_slice())
+        .fetch_one(&mut *first)
+        .await
+        .unwrap();
+    assert_eq!(outcome, "signed_in");
+    let mut racing = acting_as(&pool, None).await;
+    let second = tokio::spawn(async move {
+        let outcome: String = sqlx::query_scalar(poll)
+            .bind(device.as_slice())
+            .bind([2u8; 32].as_slice())
+            .fetch_one(&mut *racing)
+            .await
+            .unwrap();
+        racing.commit().await.unwrap();
+        outcome
+    });
+    blocked_on_lock(&pool, &mut first).await;
+    first.commit().await.unwrap();
+    assert_eq!(second.await.unwrap(), "invalid_grant");
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE kind = 'cli'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
+}
+
+/// An approval racing a sign-out of the others is voided if it came first, and refused if it came after.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approval_racing_a_sign_out_everywhere_is_voided_or_refused(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let (kept, stolen) = (TokenHash::from([1u8; 32]), TokenHash::from([2u8; 32]));
+    session(&pool, kept.as_bytes(), w.ada).await;
+    session(&pool, stolen.as_bytes(), w.ada).await;
+    two_device_requests(&pool).await;
+    let state = async |code: &str| -> String {
+        sqlx::query_scalar("SELECT state FROM device_authorizations WHERE user_code = $1")
+            .bind(code)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let answer = "SELECT app.answer_device_request($1, $2, true)";
+
+    // Approved first, from the browser signing out: the sign-out waits for it, then voids it.
+    let mut approving = acting_as(&pool, Some(w.ada)).await;
+    let approved: bool = sqlx::query_scalar(answer)
+        .bind(kept.as_bytes())
+        .bind("BCDFGHJK")
+        .fetch_one(&mut *approving)
+        .await
+        .unwrap();
+    assert!(approved);
+    let signing_out = {
+        let a = a.clone();
+        tokio::spawn(async move { a.end_all_sessions(w.ada, kept).await })
+    };
+    blocked_on_lock(&pool, &mut approving).await;
+    approving.commit().await.unwrap();
+    assert_eq!(signing_out.await.unwrap().map(|e| e.ended), Ok(2));
+    assert_eq!(state("BCDFGHJK").await, "denied");
+
+    // After it, no session of theirs approves anything, this browser's included.
+    for session in [kept, stolen] {
+        let mut late = acting_as(&pool, Some(w.ada)).await;
+        let refused = sqlx::query_scalar::<_, bool>(answer)
+            .bind(session.as_bytes())
+            .bind("CDFGHJKL")
+            .fetch_one(&mut *late)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused
+                .as_database_error()
+                .and_then(|db| db.code())
+                .as_deref(),
+            Some("42501")
+        );
+    }
+    assert_eq!(state("CDFGHJKL").await, "pending");
+}
+
+/// A sign-out everywhere racing a poll that redeems an approval waits for it, then ends the session it made.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_sign_out_everywhere_ends_a_session_redeemed_meanwhile(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let kept = TokenHash::from([1u8; 32]);
+    session(&pool, kept.as_bytes(), w.ada).await;
+    sqlx::query(
+        "INSERT INTO device_authorizations (device_code_hash, user_code, expires_at, state, approved_by)
+         VALUES ($1, 'BCDFGHJK', now() + interval '2 minutes', 'approved', $2)",
+    )
+    .bind([5u8; 32].as_slice())
+    .bind(w.ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut polling = acting_as(&pool, None).await;
+    let outcome: String =
+        sqlx::query_scalar("SELECT outcome FROM app.poll_device_sign_in($1, $2, NULL)")
+            .bind([5u8; 32].as_slice())
+            .bind([9u8; 32].as_slice())
+            .fetch_one(&mut *polling)
+            .await
+            .unwrap();
+    assert_eq!(outcome, "signed_in");
+    let signing_out = {
+        let a = a.clone();
+        tokio::spawn(async move { a.end_all_sessions(w.ada, kept).await })
+    };
+    blocked_on_lock(&pool, &mut polling).await;
+    polling.commit().await.unwrap();
+    assert_eq!(
+        signing_out.await.unwrap().map(|e| e.ended),
+        Ok(2),
+        "this browser's and the redeemed one"
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Under a repeatable-read default, an approval behind a sign-out is still refused, and a sign-out behind an approval still voids it.
+#[sqlx::test(migrations = "./migrations")]
+async fn device_lock_orders_hold_under_a_repeatable_read_default(pool: PgPool) {
+    let w = world(&pool).await;
+    let repeatable = telmoni_auth::test_support::repeatable_pool(&pool);
+    let a = auth(&repeatable);
+    let (kept, stolen, taken) = (
+        TokenHash::from([1u8; 32]),
+        TokenHash::from([2u8; 32]),
+        TokenHash::from([3u8; 32]),
+    );
+    for hash in [kept, stolen, taken] {
+        session(&pool, hash.as_bytes(), w.ada).await;
+    }
+    two_device_requests(&pool).await;
+
+    // A session ended under the person's lock while an approval from it waits.
+    let mut ending = pool.begin().await.unwrap();
+    lock_person(&mut ending, w.ada).await;
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(taken.as_bytes())
+        .execute(&mut *ending)
+        .await
+        .unwrap();
+    let approving = {
+        let a = a.clone();
+        tokio::spawn(async move {
+            a.answer_device_request(w.ada, taken, "CDFGHJKL", true)
+                .await
+        })
+    };
+    blocked_on_lock(&pool, &mut ending).await;
+    ending.commit().await.unwrap();
+    assert!(matches!(approving.await.unwrap(), Err(Error::Forbidden(_))));
+
+    // An approval in flight while every session is signed out.
+    let mut approval = acting_as(&pool, Some(w.ada)).await;
+    let approved: bool =
+        sqlx::query_scalar("SELECT app.answer_device_request($1, 'BCDFGHJK', true)")
+            .bind(stolen.as_bytes())
+            .fetch_one(&mut *approval)
+            .await
+            .unwrap();
+    assert!(approved);
+    let signing_out = {
+        let a = a.clone();
+        tokio::spawn(async move { a.end_all_sessions(w.ada, kept).await })
+    };
+    blocked_on_lock(&pool, &mut approval).await;
+    approval.commit().await.unwrap();
+    assert_eq!(signing_out.await.unwrap().map(|e| e.ended), Ok(2));
+    let states: Vec<String> =
+        sqlx::query_scalar("SELECT state FROM device_authorizations ORDER BY user_code")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(states, ["denied", "pending"]);
+}
+
+/// The app role may rewrite only the columns the service changes: never
+/// which workspace is someone's default, or whose membership a row is.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_admin_cannot_rewrite_what_the_matrix_keeps_from_them(pool: PgPool) {
+    let w = world(&pool).await;
+    let elsewhere = auth(&pool)
+        .create_workspace(w.grace, "Graces")
+        .await
+        .unwrap()
+        .id
+        .0;
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    let workspace = w.workspace.0;
+    for (what, sql) in [
+        (
+            "which is a default",
+            "UPDATE workspaces SET is_default = true".to_owned(),
+        ),
+        (
+            "whose membership",
+            format!(
+                "UPDATE workspace_members SET person_id = '{}' WHERE person_id = '{}'",
+                w.mallory, w.linus
+            ),
+        ),
+        (
+            "which workspace",
+            format!(
+                "UPDATE workspace_members SET workspace_id = '{elsewhere}' WHERE workspace_id = '{workspace}' AND person_id = '{}'",
+                w.linus
+            ),
+        ),
+    ] {
+        assert!(affected(&mut tx, &sql).await.is_err(), "{what}");
+    }
+}
+
+/// An event is recorded only in a workspace its writer belongs to: another
+/// tenant's would reach that tenant's log.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_event_is_recorded_only_in_ones_own_workspace(pool: PgPool) {
+    let w = world(&pool).await;
+    let theirs = auth(&pool)
+        .create_workspace(w.mallory, "Elsewhere")
+        .await
+        .unwrap()
+        .id
+        .0;
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    let refused = affected(
+        &mut tx,
+        &format!("SELECT app.audit('{theirs}', 'workspace.renamed', '')"),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(e) if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("42501")),
+        "{refused:?}"
+    );
+}
+
+/// Nor one their role does not let them make: the log would tell of a
+/// change that never happened.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_event_needs_the_role_its_action_does(pool: PgPool) {
+    let w = world(&pool).await;
+    let record = format!(
+        "SELECT app.audit('{}', 'workspace.renamed', 'Lab → Mine')",
+        w.workspace.0
+    );
+    for (who, runs) in [(w.linus, false), (w.grace, true), (w.ada, true)] {
+        let mut tx = acting_as(&pool, Some(who)).await;
+        let recorded = affected(&mut tx, &record).await;
+        assert_eq!(
+            recorded
+                .as_ref()
+                .err()
+                .and_then(|e| e.as_database_error())
+                .and_then(|d| d.code())
+                .as_deref(),
+            (!runs).then_some("42501"),
+            "{recorded:?}"
+        );
+        // Their own leaving is any member's to record.
+        let left = format!("SELECT app.audit('{}', 'member.left', '')", w.workspace.0);
+        assert!(affected(&mut tx, &left).await.is_ok());
+    }
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'workspace.renamed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded, 0, "nothing was committed");
+}
+
+/// The app runs only the `app.*` functions granted to it by name: those that
+/// work inside the others (joining by a row, writing the log, the holds,
+/// the triggers) are not its to call, and every new one starts closed.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
+    let closed: Vec<String> = sqlx::query_scalar(
+        "SELECT p.proname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'app' AND NOT has_function_privilege('telmoni_app', p.oid, 'EXECUTE')
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        closed,
+        [
+            "deny_device_approvals",
+            "guard_invitation",
+            "hold_device_misses",
+            "hold_inviter",
+            "hold_manager",
+            "is_member",
+            "join_by",
+            "live_session",
+            "notify_role_change",
+            "recipient_lock",
+            "revoke_member_grants",
+            "write_audit",
+        ]
+    );
+}
+
+/// The roles a row may hold are `Role`'s, name for name.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_role_domain_is_the_role_type(pool: PgPool) {
+    for role in [Role::Owner, Role::Admin, Role::Member] {
+        let ok = sqlx::query("SELECT $1::workspace_role")
+            .bind(role.as_str())
+            .execute(&pool)
+            .await;
+        assert!(ok.is_ok(), "{role}");
+    }
+    assert!(
+        sqlx::query("SELECT 'guest'::workspace_role")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_stranger_sees_nothing_and_cannot_write(pool: PgPool) {
+    let w = world(&pool).await;
+    held_by_lab(&pool, &w).await;
+    let mut tx = acting_as(&pool, Some(w.mallory)).await;
+    for table in ["workspaces", "workspace_members", "invites", "audit_events"] {
+        assert_eq!(count(&mut tx, table).await, 0, "{table}");
+    }
+    let workspace = w.workspace.0;
+    for (what, sql) in [
+        (
+            "rename it",
+            format!("UPDATE workspaces SET name = 'pwned' WHERE id = '{workspace}'"),
+        ),
+        (
+            "delete it",
+            format!("DELETE FROM workspaces WHERE id = '{workspace}'"),
+        ),
+        ("revoke its invitations", "DELETE FROM invites".to_owned()),
+    ] {
+        assert_eq!(affected(&mut tx, &sql).await.unwrap(), 0, "{what}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn nobody_joins_without_being_let_in(pool: PgPool) {
+    let w = world(&pool).await;
+    let workspace = w.workspace.0;
+    let mut tx = acting_as(&pool, Some(w.mallory)).await;
+    for role in ["member", "admin", "owner"] {
+        assert!(
+            affected(&mut tx, &format!("INSERT INTO workspace_members (workspace_id, person_id, role) VALUES ('{workspace}', '{}', '{role}')", w.mallory)).await.is_err(),
+            "a stranger must not make themselves {role}"
+        );
+    }
+}
+
+/// A member reads the workspace and who belongs, and changes none of it:
+/// not a role or the workspace itself. The log and the open invitations,
+/// which hold addresses, are not theirs to read.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_member_reads_the_workspace_and_changes_none_of_it(pool: PgPool) {
+    let w = world(&pool).await;
+    held_by_lab(&pool, &w).await;
+    let mut tx = acting_as(&pool, Some(w.linus)).await;
+    for (table, rows) in [("workspaces", 1), ("workspace_members", 3)] {
+        assert_eq!(count(&mut tx, table).await, rows, "{table}");
+    }
+    for table in ["audit_events", "invites"] {
+        assert_eq!(count(&mut tx, table).await, 0, "but not {table}");
+    }
+    for (what, sql) in [
+        (
+            "rename the workspace",
+            "UPDATE workspaces SET name = 'renamed'".to_owned(),
+        ),
+        (
+            "promote themselves",
+            format!(
+                "UPDATE workspace_members SET role = 'admin' WHERE person_id = '{}'",
+                w.linus
+            ),
+        ),
+        ("revoke an invitation", "DELETE FROM invites".to_owned()),
+        ("delete the workspace", "DELETE FROM workspaces".to_owned()),
+    ] {
+        assert_eq!(affected(&mut tx, &sql).await.unwrap(), 0, "{what}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_admin_cannot_touch_the_owner_or_crown_anyone(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!(
+                "DELETE FROM workspace_members WHERE person_id = '{}'",
+                w.ada
+            )
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!(
+                "UPDATE workspace_members SET role = 'member' WHERE person_id = '{}'",
+                w.ada
+            )
+        )
+        .await
+        .unwrap(),
+        0
+    );
+    assert!(
+        affected(
+            &mut tx,
+            &format!(
+                "UPDATE workspace_members SET role = 'owner' WHERE person_id = '{}'",
+                w.linus
+            )
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        affected(&mut tx, "DELETE FROM workspaces").await.unwrap(),
+        0,
+        "deleting it is its owner's alone"
+    );
+    // What an admin may do: rename, and manage members other than the owner.
+    assert_eq!(
+        affected(&mut tx, "UPDATE workspaces SET name = 'Lab 2'")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!(
+                "UPDATE workspace_members SET role = 'admin' WHERE person_id = '{}'",
+                w.linus
+            )
+        )
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_owner_cannot_leave(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut tx = acting_as(&pool, Some(w.ada)).await;
+    assert_eq!(
+        affected(
+            &mut tx,
+            &format!(
+                "DELETE FROM workspace_members WHERE person_id = '{}'",
+                w.ada
+            )
+        )
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_app_role_cannot_switch_security_off(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut tx = acting_as(&pool, Some(w.ada)).await;
+    let bypass: bool =
+        sqlx::query_scalar("SELECT rolbypassrls FROM pg_roles WHERE rolname = current_user")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(!bypass);
+    assert!(
+        affected(&mut tx, "ALTER TABLE workspaces DISABLE ROW LEVEL SECURITY")
+            .await
+            .is_err()
+    );
+}
+
+/// Sign-in state and the shared documentation index have row security on, with no policy or grant to open them.
+#[sqlx::test(migrations = "./migrations")]
+async fn internal_tables_have_row_security_on(pool: PgPool) {
+    let mut tx = acting_as(&pool, None).await;
+    let missing: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM unnest(ARRAY['agent_passages', 'login_attempts', 'device_authorizations',
+                                       'device_code_misses']) AS name
+         WHERE NOT row_security_active(name::regclass) ORDER BY name",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(missing.is_empty(), "missing row security: {missing:?}");
+}
+
+/// Membership lookups use the membership rows visible to their caller.
+#[sqlx::test(migrations = "./migrations")]
+async fn membership_predicates_preserve_caller_visibility(pool: PgPool) {
+    let raised: Vec<String> = sqlx::query_scalar(
+        "SELECT proname::text FROM pg_proc WHERE pronamespace = 'app'::regnamespace
+         AND proname IN ('is_member','runs','has_members') AND prosecdef ORDER BY proname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        raised.is_empty(),
+        "membership predicates run as table owner: {raised:?}"
+    );
+}
+
+/// Assistant writes cannot retarget history, replace indexed text or backdate admissions.
+#[sqlx::test(migrations = "./migrations")]
+async fn assistant_writes_are_granted_by_column(pool: PgPool) {
+    let extra: Vec<String> = sqlx::query_scalar(
+        "SELECT t || '.' || a FROM (VALUES
+         ('agent_conversations','workspace_id','UPDATE'), ('agent_turns','conversation_id','UPDATE'),
+         ('agent_usage','asked_at','INSERT'), ('agent_passages','body','UPDATE')) v(t,a,p)
+         WHERE has_column_privilege('telmoni_app', t, a, p) ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(extra.is_empty(), "unexpected column grants: {extra:?}");
+}
+
+/// Opening an anonymous transaction clears any identity inherited from the connection.
+#[sqlx::test(migrations = "./migrations")]
+async fn anonymous_scope_initializes_its_identity(pool: PgPool) {
+    let person = PersonId::generate();
+    let shared = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |db, _| {
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('app.person_id', $1, false)")
+                    .bind(person.0.to_string())
+                    .execute(db)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let mut tx = acting_as(&shared, None).await;
+    let actor: Option<uuid::Uuid> = sqlx::query_scalar("SELECT app.person_id()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        actor.is_none(),
+        "anonymous scope inherited a connection identity"
+    );
+}
+
+/// A workspace goes with its founder's account, or when its owner deletes
+/// it: never the one made with their account, whoever asks.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_workspace_ends_with_its_founder_or_by_its_owner(pool: PgPool) {
+    let cascade: String = sqlx::query_scalar(
+        "SELECT confdeltype::text FROM pg_constraint
+         WHERE conrelid = 'workspaces'::regclass AND confrelid = 'persons'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cascade, "c");
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    a.initialize_person(w.ada).await.unwrap();
+    for (who, deleted) in [(w.grace, 0), (w.linus, 0), (w.mallory, 0), (w.ada, 1)] {
+        let mut tx = acting_as(&pool, Some(who)).await;
+        assert_eq!(
+            affected(&mut tx, "DELETE FROM workspaces").await.unwrap(),
+            deleted,
+            "Lab goes for its owner alone, and her default not at all"
+        );
+    }
+    // A second default is refused, whoever would make it.
+    let second = sqlx::query(
+        "INSERT INTO workspaces (id, name, created_by, is_default)
+         VALUES (gen_random_uuid(), 'Second', $1, true)",
+    )
+    .bind(w.ada.0)
+    .execute(&pool)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        second.as_database_error().and_then(|e| e.constraint()),
+        Some("workspaces_one_default"),
+        "one default a person"
+    );
+}
+
+/// Recording a management event requires its authority before the log is touched.
+#[sqlx::test(migrations = "./migrations")]
+async fn audit_checks_the_class_of_action_before_recording(pool: PgPool) {
+    let w = world(&pool).await;
+    // The sentinel distinguishes a refusal at admission from a write reaching the log.
+    sqlx::query("ALTER TABLE audit_events ADD CONSTRAINT test_sentinel CHECK (false) NOT VALID")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut observed = Vec::new();
+    for action in ["member.invited", "workspace.renamed", "workspace.created"] {
+        let mut tx = acting_as(&pool, Some(w.linus)).await;
+        let error = sqlx::query("SELECT app.audit($1, $2, '')")
+            .bind(w.workspace.0)
+            .bind(action)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        observed.push(
+            error
+                .as_database_error()
+                .unwrap()
+                .code()
+                .unwrap()
+                .into_owned(),
+        );
+    }
+    assert_eq!(observed, ["42501", "42501", "42501"]);
+}
+
+/// An invitation can only be issued by the operation that charges its allowance.
+#[sqlx::test(migrations = "./migrations")]
+async fn invitations_require_admission(pool: PgPool) {
+    let direct: bool =
+        sqlx::query_scalar("SELECT has_any_column_privilege('telmoni_app','invites','INSERT')")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!direct, "direct insertion skips invitation admission");
+}

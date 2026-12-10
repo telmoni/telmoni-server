@@ -1,0 +1,378 @@
+//! `/workspaces/{workspace}/members`: who belongs, their roles, and
+//! invitations.
+//! The list is cut to its first people, and searched (`?q=`) for the rest.
+//! Every change is a small form posting back here; its `intent` field picks
+//! the variant of [`Change`], so an unknown action fails to parse.
+
+use serde::Deserialize;
+use telmoni_auth::service::Members;
+use telmoni_mail::{Invitation, MailError};
+use telmoni_types::{Action, InviteId, PersonId, RequestId, Role, can, millis};
+use topcoat::{
+    Result,
+    context::Cx,
+    router::{
+        Body, Next,
+        content::Form,
+        error::{SeeOther, see_other},
+        layer, page,
+        response::Response,
+        route,
+    },
+    view::{View, class, view},
+};
+
+use super::workspace;
+use crate::{
+    components::{
+        BUTTON, CARD, EMPTY, LIST_ROWS, LIST_SHOWN, QUIET, ROW, SELECT, Section, confirm,
+        cut_short, expires_in, isolate, leave_question, list_search, page_header, role_badge,
+        utc_time,
+    },
+    guard::{auth, back, field_error, form_error, mailer, page_error, private_headers, require_me},
+    links, load,
+    notice::{Delivery, Notice, field_notice, flash, form_notice},
+};
+
+/// A new invitation's link is shown here once, after its form: a bearer
+/// credential, kept out of caches and referrers.
+#[layer]
+async fn private(cx: &Cx, body: Body, next: Next<'_>) -> Result<Response> {
+    private_headers(cx);
+    next.run(cx, body).await
+}
+
+/// What each role may do, as the roster explains it.
+const ROLES: &[(Role, &str)] = &[
+    (
+        Role::Owner,
+        "Everything, deleting it included, but the workspace made with an account goes only with it. The person who founded it, one per workspace.",
+    ),
+    (
+        Role::Admin,
+        "Runs the workspace: its people, its settings and the audit log.",
+    ),
+    (Role::Member, "Reads its members."),
+];
+
+#[page(with(Section("Members")))]
+pub async fn page(cx: &Cx) -> Result<impl View> {
+    let me = require_me(cx).await?;
+    let Members {
+        workspace,
+        members,
+        invites,
+    } = auth(cx)
+        .members(me.id, *workspace(cx)?, links::search(cx)?, LIST_SHOWN)
+        .await
+        .map_err(page_error)?;
+    let manages = can(workspace.role, Action::ManageMembers);
+    Ok(view! {
+        page_header(
+            title: "Members",
+            if manages {
+                <a
+                    (links::nav(cx, links::create_invite(cx, workspace.id)))
+                    class=(BUTTON)
+                >
+                    "Invite member"
+                </a>
+            }
+        )
+        <ul class=(class!(CARD, "grid gap-gutter p-gutter text-sm sm:grid-cols-3"))>
+            #[key(role.as_str())]
+            for &(role, what) in ROLES {
+                <li class="flex flex-col items-start gap-1.5">
+                    role_badge(role: role)
+                    <span class="text-muted-foreground">(what)</span>
+                </li>
+            }
+        </ul>
+        <section class="flex flex-col gap-gutter">
+            list_search(
+                action: links::members(cx, workspace.id),
+                label: "Search members"
+            )
+            if members.shown.is_empty() {
+                <p class=(class!(CARD, EMPTY))>"No one matches your search."</p>
+            } else {
+                <ul class=(class!(CARD, LIST_ROWS))>
+                    <li
+                        aria-hidden="true"
+                        class="hidden grid-cols-[minmax(0,1fr)_12rem_7rem_6rem] gap-gutter py-2 text-xs text-muted-foreground sm:grid"
+                    >
+                        <span>"Person"</span>
+                        <span>"Role"</span>
+                        <span>"Added"</span>
+                        <span></span>
+                    </li>
+                    #[key(m.person.0.as_bytes())]
+                    for m in &members.shown {
+                        let is_me = m.person == me.id;
+                        let is_owner = m.role == Role::Owner;
+                        let name = m.label.as_str();
+                        let person = m.person.to_string();
+                        // `data-email` finds a person's row for the browser suite.
+                        <li
+                            data-email=(m.email.as_deref())
+                            class="grid grid-cols-1 items-center gap-gutter py-gutter text-sm sm:grid-cols-[minmax(0,1fr)_12rem_7rem_6rem]"
+                        >
+                            <div class="flex min-w-0 flex-col">
+                                <span class="truncate">
+                                    <bdi>(name)</bdi>
+                                    if is_me {
+                                        " (you)"
+                                    }
+                                </span>
+                                if let Some(email) = m
+                                    .email
+                                    .as_deref()
+                                    .filter(|_| m.has_name) {
+                                    <span class="truncate text-xs text-muted-foreground">
+                                        (email)
+                                    </span>
+                                }
+                            </div>
+                            <div>
+                                if manages && !is_owner && !is_me {
+                                    <form method="post" class="flex items-center gap-2">
+                                        <input type="hidden" name="intent" value="role">
+                                        <input type="hidden" name="person" value=(&person)>
+                                        <select name="role" aria-label="Role" class=(SELECT)>
+                                            #[key(role.as_str())]
+                                            for role in Role::ASSIGNABLE {
+                                                <option value=(role.as_str()) selected=(m.role == role)>
+                                                    (role.as_str())
+                                                </option>
+                                            }
+                                        </select>
+                                        <button type="submit" class=(QUIET)>"Save"</button>
+                                    </form>
+                                } else {
+                                    role_badge(role: m.role)
+                                }
+                            </div>
+                            <span class="text-muted-foreground tabular-nums">
+                                utc_time(at: &m.added_at, date_only: true)
+                            </span>
+                            <div class="flex flex-wrap items-center gap-gutter">
+                                if manages && !is_owner && !is_me {
+                                    confirm(
+                                        label: "Remove",
+                                        question: format!(
+                                            "Remove {}? They lose access to the workspace and everything in it.",
+                                            isolate(name),
+                                        ),
+                                        danger: true,
+                                        <input type="hidden" name="intent" value="remove">
+                                        <input type="hidden" name="person" value=(&person)>
+                                    )
+                                }
+                                if is_me && !is_owner {
+                                    confirm(
+                                        label: "Leave",
+                                        question: leave_question(&workspace.name),
+                                        danger: true,
+                                        <input type="hidden" name="intent" value="remove">
+                                        <input type="hidden" name="person" value=(&person)>
+                                    )
+                                }
+                            </div>
+                        </li>
+                    }
+                </ul>
+            }
+            cut_short(shown: members.shown.len(), total: members.total)
+            form_notice()
+            // An invitation refused is told in the panel it came from, which
+            // opens only for those who may invite.
+            if !manages {
+                field_notice(field: "email")
+            }
+        </section>
+        if manages && !invites.is_empty() {
+            <section class="flex flex-col gap-gutter">
+                <h2 class="text-base font-medium">"Pending invitations"</h2>
+                <ul class=(class!(CARD, LIST_ROWS))>
+                    #[key(i.id.0.as_bytes())]
+                    for i in &invites {
+                        let id = i.id.to_string();
+                        <li class=(ROW)>
+                            <span class="min-w-0 truncate">
+                                match &i.email {
+                                    Some(email) => {
+                                        "Invitation to "
+                                        (email)
+                                    }
+                                    None => {
+                                        "Open invitation"
+                                    }
+                                }
+                                ", as "
+                                (i.role.as_str())
+                                <span class="text-muted-foreground">
+                                    " · "
+                                    (expires_in(i.hours_left))
+                                </span>
+                            </span>
+                            confirm(
+                                label: "Revoke",
+                                question: "Revoke this invitation? Its link stops working.",
+                                <input type="hidden" name="intent" value="revoke">
+                                <input type="hidden" name="invite" value=(&id)>
+                            )
+                        </li>
+                    }
+                </ul>
+            </section>
+        }
+    })
+}
+
+/// What a form on this page asks for, by its `intent` field.
+#[derive(Deserialize)]
+#[serde(tag = "intent", rename_all = "lowercase")]
+enum Change {
+    Invite {
+        request: RequestId,
+        role: Role,
+        #[serde(default)]
+        email: String,
+    },
+    Revoke {
+        invite: InviteId,
+    },
+    Role {
+        person: PersonId,
+        role: Role,
+    },
+    Remove {
+        person: PersonId,
+    },
+}
+
+#[route(POST)]
+async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
+    let me = require_me(cx).await?;
+    let workspace = *workspace(cx)?;
+    let auth = auth(cx);
+    let refused = |e| form_error(cx, e, &[]);
+    // A change made from a search comes back to it.
+    let here = links::searched(&links::members(cx, workspace), links::search(cx)?);
+    match change {
+        Change::Invite {
+            request,
+            role,
+            email,
+        } => {
+            let email = Some(email.trim()).filter(|e| !e.is_empty());
+            let typed = [("email", email.unwrap_or_default())];
+            let made = auth
+                .create_invite_once(me.id, workspace, role, email, request)
+                .await
+                .map_err(|e| field_error(cx, e, "email", &typed))?;
+            let Some(made) = made else {
+                return Err(field_error(
+                    cx,
+                    telmoni_types::Error::Conflict(String::from(
+                        "That invitation was already created. Check pending invitations or create a new one.",
+                    )),
+                    "email",
+                    &typed,
+                ));
+            };
+            let link = links::invite_absolute(cx, &made.token);
+            // The address auth stored and counted, never the text as typed.
+            let to = match (made.email, mailer(cx)) {
+                (None, _) => None,
+                (Some(to), None) => Some((to, Delivery::NoTransport)),
+                (Some(to), Some(mailer)) => {
+                    let workspace = load::workspace(cx).await?;
+                    let invitation = Invitation {
+                        to: &to,
+                        workspace: &workspace.name,
+                        invited_by: &me.label,
+                        role,
+                        link: &link,
+                        valid_hours: telmoni_auth::service::INVITE_TTL_HOURS,
+                    };
+                    let started = std::time::Instant::now();
+                    let delivery = match mailer.send_invitation(&invitation).await {
+                        Ok(()) => {
+                            tracing::info!(
+                                event = "invite.mailed",
+                                workspace_id = %workspace.id,
+                                duration_ms = millis(started.elapsed()),
+                                "invitation mailed"
+                            );
+                            Delivery::Sent
+                        }
+                        Err(e @ MailError::Refused { .. }) => {
+                            tracing::warn!(
+                                event = "invite.mail_failed",
+                                workspace_id = %workspace.id,
+                                outcome = "refused",
+                                code = e.code(),
+                                error = %e,
+                                "an invitation was not mailed; its link is shown to pass on"
+                            );
+                            Delivery::Failed
+                        }
+                        Err(e @ MailError::Uncertain { .. }) => {
+                            tracing::warn!(
+                                event = "invite.mail_failed",
+                                workspace_id = %workspace.id,
+                                outcome = "uncertain",
+                                error = %e,
+                                "an invitation may not have been mailed; its link is shown to pass on"
+                            );
+                            Delivery::Uncertain
+                        }
+                        Err(e @ MailError::Misconfigured { .. }) => {
+                            // Every invitation fails this way until an operator acts.
+                            tracing::error!(
+                                event = "invite.mail_failed",
+                                workspace_id = %workspace.id,
+                                outcome = "misconfigured",
+                                code = e.code(),
+                                error = %e,
+                                "the mail transport's settings are refused; no invitation is mailed until they are fixed"
+                            );
+                            Delivery::Failed
+                        }
+                    };
+                    Some((to, delivery))
+                }
+            };
+            // Shown once, on this page, and never stored in a URL.
+            Err(back(cx, Notice::InviteMade { link, to }))
+        }
+        Change::Revoke { invite } => {
+            auth.revoke_invite(me.id, workspace, invite)
+                .await
+                .map_err(refused)?;
+            flash(cx, "Invitation revoked.");
+            Ok(see_other(here))
+        }
+        Change::Role { person, role } => {
+            auth.change_role(me.id, workspace, person, role)
+                .await
+                .map_err(refused)?;
+            flash(cx, "Role changed.");
+            Ok(see_other(here))
+        }
+        Change::Remove { person } => {
+            auth.remove_member(me.id, workspace, person)
+                .await
+                .map_err(refused)?;
+            // Leaving takes you home; removing someone keeps you here.
+            if person == me.id {
+                flash(cx, "You left the workspace.");
+                Ok(see_other(links::home(cx)))
+            } else {
+                flash(cx, "Removed.");
+                Ok(see_other(here))
+            }
+        }
+    }
+}

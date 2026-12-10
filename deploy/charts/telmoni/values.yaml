@@ -1,0 +1,150 @@
+# Overrides for the names every object is given.
+nameOverride: ""
+fullnameOverride: ""
+
+# The server's image, which you build from this repository's Dockerfile and
+# push to a registry of your own: none is published.
+image:
+  # Required, such as registry.example.com/telmoni/telmoni-server.
+  repository: ""
+  # One of the two is required. A digest wins, and is the surest: a tag can
+  # be moved to another image, a digest cannot.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Settings every deployment has. Each becomes the environment variable named
+# beside it. `.env.example` in the repository lists every setting.
+config:
+  # PUBLIC_URL. Required: the HTTPS address people visit.
+  publicUrl: ""
+  # TELMONI_LOG_LEVEL: trace, debug, info, warn, error or off.
+  logLevel: info
+  # TRUSTED_PROXY_HOPS: how many addresses the proxies in front of the server
+  # append to X-Forwarded-For, usually one for each proxy. 0 for none.
+  trustedProxyHops: 0
+
+server:
+  # Ignored while autoscaling is on.
+  replicas: 1
+
+  # More settings that are not secrets, as NAME: "value". Each value is a
+  # string, so the server reads it as written: quote a number or a boolean.
+  # For example OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_REDIRECT_URL and MAIL_FROM.
+  # AGENT_* and EMBEDDINGS_* configure the console documentation
+  # assistant. Put API keys in the server Secret.
+  env: {}
+
+  # Required: the name of a Secret you create beside the release, whose keys
+  # are the secret settings by name. APP_DATABASE_URL always, and for
+  # example OIDC_CLIENT_SECRET and SMTP_URL. It never holds DATABASE_URL.
+  existingSecret: ""
+
+  # Appended to the container as written, for what the two above cannot say.
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  serviceAccount:
+    create: true
+    # Empty: the release's full name with `-server`.
+    name: ""
+    annotations: {}
+
+  service:
+    type: ClusterIP
+    port: 3000
+    annotations: {}
+
+  # The path the readiness probe asks for. It must answer without signing in.
+  readinessPath: /robots.txt
+
+  # How long a pod keeps serving after it is told to stop, while the load
+  # balancer stops sending it requests, and how long it has in all, that
+  # wait included, before Kubernetes kills it.
+  preStopSeconds: 10
+  terminationGracePeriodSeconds: 45
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# The schema, applied by the same image before a new version starts: a Job
+# that runs before each install and upgrade.
+migrator:
+  enabled: true
+  # Required while enabled: the name of a Secret you create beside the
+  # release, holding DATABASE_URL, the database owner's login.
+  existingSecret: ""
+  serviceAccount:
+    create: true
+    # Empty: the release's full name with `-migrator`.
+    name: ""
+    annotations: {}
+  # The job fails once it has run this long.
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# More than one server, by load. On, it owns the count of replicas.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+
+# Keeps a server up through a node drain. Worth turning on with two or more.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# What each pod may reach and be reached by. On, everything else is refused.
+networkPolicy:
+  enabled: true
+  # Where PostgreSQL is. Required while enabled: address ranges for a
+  # database outside the cluster, or pod labels (and its namespace's labels,
+  # when it is in another) for one inside.
+  database:
+    port: 5432
+    cidrs: []
+    podSelector: {}
+    namespaceSelector: {}
+  # HTTPS for OIDC discovery and configured integrations such as the
+  # documentation assistant.
+  allowHttpsEgress: true
+  # More egress rules for the server, as NetworkPolicy writes them. For
+  # example an SMTP port.
+  extraServerEgress: []
+
+# The way in from outside, through the Gateway API. Off, you bring your own
+# and point it at the server's Service.
+gateway:
+  enabled: false
+  # Required while enabled: the GatewayClass your cluster offers.
+  className: ""
+  annotations: {}
+  # Required while enabled: the host names served. They are PUBLIC_URL's.
+  hostnames: []
+  # Addresses the Gateway asks for, as the Gateway API writes them.
+  addresses: []
+  tls:
+    # Secrets holding the certificate. Leave empty where the platform
+    # attaches certificates another way, such as by an annotation.
+    certificateRefs: []
+  # Answer plain HTTP with a redirect to HTTPS.
+  httpRedirect: true

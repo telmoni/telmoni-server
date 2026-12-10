@@ -1,0 +1,5737 @@
+//! The web layer in-process: requests go through the real router
+//! (`Router::handle`) against a real Postgres. The opt-in CLI test also serves it on loopback.
+//! Fast checks of what the browser suite would be slow to cover: redirects,
+//! status codes, refusals, titles.
+//!
+//! Pages render the stylesheet and fonts from an asset bundle. The bundle a
+//! binary uses is made for that exact build, so these tests bundle their own
+//! executable, once per run.
+
+use std::{
+    fmt::Write as _,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, SystemTime},
+};
+
+use sqlx::PgPool;
+use telmoni_auth::test_support::{ALL, NoAuditLog, auth, join, person};
+use telmoni_auth::{Auth, Billing, BillingStatus, Entitlements, NoLimits, Plan};
+use telmoni_auth_provider::{Attempt, Email, Identity, Screen, SignIn};
+use telmoni_log::test_support::Capture;
+use telmoni_mail::{MailError, MailSender, Mailer};
+use telmoni_types::{PersonId, Role, TokenHash, WorkspaceId, dto::WorkspaceSummary, name::MAX_LEN};
+use topcoat::{
+    asset::AssetBundle,
+    router::{Body, HeaderMap, Router, StatusCode, to_bytes},
+    session::Token,
+};
+use uuid::Uuid;
+
+// The app as the tests reach it.
+
+const BASE: &str = "http://127.0.0.1:3000";
+/// The cache rule for an answer that holds a secret or a one-time link.
+const NO_STORE: &str = "no-store, max-age=0";
+/// An open side panel.
+const PANEL: &str = "data-slot=\"side-panel\"";
+const FORM: &str = "application/x-www-form-urlencoded";
+
+/// `rest` under `workspace`'s address: ids are minted each run, so every
+/// path is built from the one a test holds.
+fn ws(workspace: impl std::fmt::Display, rest: &str) -> String {
+    format!("/workspaces/{workspace}{rest}")
+}
+
+struct App {
+    base: String,
+    router: Router,
+    auth: Auth,
+    pool: PgPool,
+}
+
+/// The parts a router may have beyond the core's; each is off when `None`.
+#[derive(Default)]
+struct Extras {
+    mail: Option<Mailer>,
+    agent: Option<telmoni_agent::Agent>,
+    proxies: telmoni_web::Proxies,
+}
+
+impl App {
+    /// The real router with `extras`, and every other part off.
+    fn with(auth: Auth, pool: PgPool, extras: Extras) -> Self {
+        Self::at(auth, pool, extras, BASE)
+    }
+
+    fn at(auth: Auth, pool: PgPool, extras: Extras, base: &str) -> Self {
+        let router = telmoni_web::router(
+            auth.clone(),
+            assets(),
+            base,
+            telmoni_web::Mail(extras.mail),
+            extras
+                .agent
+                .unwrap_or_else(|| telmoni_agent::Agent::disabled(auth.clone())),
+            extras.proxies,
+        )
+        .unwrap();
+        Self {
+            base: base.to_owned(),
+            router,
+            auth,
+            pool,
+        }
+    }
+
+    fn new(auth: Auth, pool: PgPool) -> Self {
+        Self::with(auth, pool, Extras::default())
+    }
+
+    async fn person(&self, name: &str) -> PersonId {
+        person(&self.pool, name).await
+    }
+
+    async fn join(&self, workspace: WorkspaceId, person: PersonId, role: Role) {
+        join(&self.pool, workspace, person, role).await;
+    }
+
+    /// A live session for `person`, as the cookie a browser would send.
+    async fn session(&self, person: PersonId) -> String {
+        self.session_through(person, None).await
+    }
+
+    /// A live session that the provider's own session `provider` began.
+    async fn session_through(&self, person: PersonId, provider: Option<&str>) -> String {
+        let token = Token::random();
+        self.live_session(person, TokenHash::from(*token.hash()), provider)
+            .await;
+        format!("__Host-telmoni_session={}", token.encode())
+    }
+
+    /// An hour's session of `person`'s under `hash`, begun on the provider's
+    /// session `provider`, if any.
+    async fn live_session(&self, person: PersonId, hash: TokenHash, provider: Option<&str>) {
+        self.auth
+            .record_session(
+                person,
+                hash,
+                SystemTime::now() + Duration::from_secs(3600),
+                provider,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A workspace `name`, its owner, a member and an outsider, each
+    /// signed in.
+    async fn peopled(&self, name: &str) -> Peopled {
+        let label = name.to_lowercase().replace(' ', "-");
+        let owner = self.person(&format!("{label}-owner")).await;
+        let member = self.person(&format!("{label}-member")).await;
+        let outsider = self.person(&format!("{label}-outsider")).await;
+        let workspace = self.auth.create_workspace(owner, name).await.unwrap();
+        self.join(workspace.id, member, Role::Member).await;
+        Peopled {
+            owner_cookie: self.session(owner).await,
+            member_cookie: self.session(member).await,
+            outsider_cookie: self.session(outsider).await,
+            workspace_id: workspace.id,
+            owner,
+            member,
+        }
+    }
+
+    /// `count` more members of `workspace`, named `crowd-000` on.
+    async fn crowd(&self, workspace: WorkspaceId, count: usize) -> Vec<PersonId> {
+        let mut crowd = Vec::with_capacity(count);
+        for n in 0..count {
+            let person = self.person(&format!("crowd-{n:03}")).await;
+            self.join(workspace, person, Role::Member).await;
+            crowd.push(person);
+        }
+        crowd
+    }
+
+    /// The workspace made with `person`'s account, which their first visit
+    /// to the console founds.
+    async fn default_workspace(&self, person: PersonId) -> WorkspaceSummary {
+        self.auth
+            .workspaces(person)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|workspace| workspace.is_default)
+            .expect("the workspace made with the account")
+    }
+
+    /// `headers` as given, and `body` with its content type.
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<(&str, &str)>,
+    ) -> Reply {
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base))
+            .header("host", self.base.strip_prefix("http://").unwrap());
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = match body {
+            Some((kind, body)) => {
+                request = request.header("content-type", kind);
+                Body::from(body.to_owned())
+            }
+            None => Body::empty(),
+        };
+        Reply::read(self.router.handle(request.body(body).unwrap()).await).await
+    }
+
+    async fn get(&self, path: &str, cookie: Option<&str>) -> Reply {
+        let headers: Vec<_> = cookie
+            .map(|cookie| ("cookie", cookie))
+            .into_iter()
+            .collect();
+        self.send("GET", path, &headers, None).await
+    }
+
+    /// A form posted from the site's own pages.
+    async fn post(&self, path: &str, cookie: Option<&str>, form: &str) -> Reply {
+        self.post_from(&self.base, path, cookie, form).await
+    }
+
+    /// A form posted from a page at `origin`.
+    async fn post_from(&self, origin: &str, path: &str, cookie: Option<&str>, form: &str) -> Reply {
+        let mut headers = vec![("origin", origin)];
+        headers.extend(cookie.map(|cookie| ("cookie", cookie)));
+        self.send("POST", path, &headers, Some((FORM, form))).await
+    }
+}
+
+/// What [`App::peopled`] makes.
+struct Peopled {
+    workspace_id: WorkspaceId,
+    owner: PersonId,
+    member: PersonId,
+    owner_cookie: String,
+    member_cookie: String,
+    outsider_cookie: String,
+}
+
+/// An answer, read whole.
+#[must_use]
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: String,
+}
+
+impl Reply {
+    async fn read(response: http::Response<Body>) -> Self {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        Self {
+            status,
+            headers,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        }
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(|value| value.to_str().unwrap())
+    }
+
+    fn location(&self) -> Option<&str> {
+        self.header("location")
+    }
+
+    fn cache_control(&self) -> Option<&str> {
+        self.header("cache-control")
+    }
+
+    /// Each `set-cookie`, whole.
+    fn cookies(&self) -> impl Iterator<Item = &str> {
+        self.headers
+            .get_all("set-cookie")
+            .iter()
+            .map(|value| value.to_str().unwrap())
+    }
+
+    /// `name=value` of the cookie `name` that this answer sets.
+    fn cookie(&self, name: &str) -> Option<&str> {
+        self.cookies()
+            .filter_map(|cookie| cookie.split(';').next())
+            .find(|pair| pair.split_once('=').is_some_and(|(key, _)| key == name))
+    }
+
+    /// Whether this answer leaves a one-time notice of `message`.
+    fn flashed(&self, message: &str) -> bool {
+        use topcoat::cookie::Cookie;
+        self.cookie("telmoni_flash")
+            .and_then(|wire| Cookie::parse_encoded(wire).ok())
+            .is_some_and(|cookie| cookie.value() == message)
+    }
+}
+
+/// The text between the first `start` and the next `end`.
+fn between<'a>(body: &'a str, start: &str, end: &str) -> &'a str {
+    let (_, after) = body
+        .split_once(start)
+        .unwrap_or_else(|| panic!("no {start:?} in the page"));
+    after
+        .split_once(end)
+        .unwrap_or_else(|| panic!("no {end:?} after {start:?}"))
+        .0
+}
+
+/// The text of the element whose start tag holds `attribute`.
+fn element_text<'a>(body: &'a str, attribute: &str) -> &'a str {
+    between(body, attribute, "</")
+        .split_once('>')
+        .unwrap_or_else(|| panic!("no end to the tag holding {attribute:?}"))
+        .1
+}
+
+/// The whole start tag holding `attribute`: a spread's attributes may render
+/// before it.
+fn start_tag<'a>(body: &'a str, attribute: &str) -> &'a str {
+    let at = body
+        .find(attribute)
+        .unwrap_or_else(|| panic!("no {attribute:?} in the page"));
+    let open = body[..at]
+        .rfind('<')
+        .unwrap_or_else(|| panic!("no tag holds {attribute:?}"));
+    let end = body[at..]
+        .find('>')
+        .unwrap_or_else(|| panic!("no end to the tag holding {attribute:?}"));
+    &body[open..at + end]
+}
+
+/// This test executable's assets, bundled once a run into a directory of its
+/// own under Cargo's, from the fonts `topcoat dev` cached.
+fn assets() -> AssetBundle {
+    static ASSETS: OnceLock<AssetBundle> = OnceLock::new();
+    ASSETS
+        .get_or_init(|| {
+            let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let dir = tmp.join(format!("web-test-assets-{}", std::process::id()));
+            let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+            let cache = tmp
+                .parent()
+                .expect("the target directory")
+                .join("topcoat/cache/assets");
+            topcoat_asset::Bundler::new(&topcoat_asset::BundlerConfig::new().cache_dir(cache))
+                .bundle(&exe, &dir)
+                .expect("bundling the test's assets");
+            AssetBundle::load_dir(dir).unwrap()
+        })
+        .clone()
+}
+
+fn app(pool: PgPool) -> App {
+    App::new(auth(&pool), pool)
+}
+
+fn app_billing(pool: PgPool, billing: Arc<FakeBilling>) -> App {
+    let auth = auth(&pool).with_billing(billing);
+    App::new(auth, pool)
+}
+
+/// The app with `sign_in` as its provider.
+fn app_signing_in(pool: PgPool, sign_in: Arc<dyn SignIn>) -> App {
+    App::new(
+        Auth::new(pool.clone(), Some(sign_in), Arc::new(NoLimits)),
+        pool,
+    )
+}
+
+// Seam doubles, in neutral words.
+
+/// A model that answers with markup, or never answers at all.
+struct DocumentationModel {
+    answers: bool,
+}
+
+#[async_trait::async_trait]
+impl telmoni_agent::model::Model for DocumentationModel {
+    fn embedding_key(&self) -> String {
+        "router-test-model".into()
+    }
+    async fn embed(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<telmoni_agent::model::Embedding>, telmoni_types::Error> {
+        let one = vec![1.0; telmoni_agent::DIMENSIONS];
+        let embedding =
+            telmoni_agent::model::Embedding::new(one).ok_or(telmoni_types::Error::Internal)?;
+        Ok(texts.iter().map(|_| embedding.clone()).collect())
+    }
+    async fn answer(
+        &self,
+        _: &str,
+        _: &[telmoni_agent::model::Message],
+        progress: tokio::sync::watch::Sender<String>,
+    ) -> Result<telmoni_agent::model::Answer, telmoni_types::Error> {
+        if !self.answers {
+            std::future::pending::<()>().await;
+        }
+        progress.send_replace("Answer <script>window.injected = true</script> [1]".into());
+        Ok(telmoni_agent::model::Answer {
+            text: "Answer <script>window.injected = true</script> [1]".into(),
+            limited: false,
+        })
+    }
+}
+
+struct RestrictedWorkspaces;
+
+#[async_trait::async_trait]
+impl Entitlements for RestrictedWorkspaces {
+    fn workspace_creation_note(&self) -> Option<&'static str> {
+        Some("Activation is required for new workspaces.")
+    }
+
+    async fn write_restriction(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _: WorkspaceId,
+    ) -> Result<Option<String>, telmoni_types::Error> {
+        Ok(Some("This workspace is read-only until activated.".into()))
+    }
+}
+
+/// Answers each send with the next outcome, and keeps where each was sent.
+struct Recording {
+    sent_to: Mutex<Vec<String>>,
+    outcomes: Mutex<Vec<Result<(), MailError>>>,
+}
+
+#[async_trait::async_trait]
+impl MailSender for Recording {
+    async fn send(&self, mail: &telmoni_mail::Mail) -> Result<(), MailError> {
+        self.sent_to.lock().unwrap().push(mail.to.clone());
+        self.outcomes.lock().unwrap().remove(0)
+    }
+}
+
+/// A provider that only says which screen it was asked for.
+struct Screens;
+
+#[async_trait::async_trait]
+impl SignIn for Screens {
+    fn authorize_url(
+        &self,
+        attempt: &Attempt,
+        screen: Screen,
+        email: Option<&str>,
+    ) -> Result<String, telmoni_types::Error> {
+        let mut url = format!(
+            "https://provider.test/authorize?state={}&screen={screen:?}",
+            attempt.state
+        );
+        if let Some(email) = email {
+            let _ = write!(url, "&email={email}");
+        }
+        Ok(url)
+    }
+
+    async fn finish(
+        &self,
+        _code: String,
+        _attempt: &Attempt,
+    ) -> Result<Identity, telmoni_types::Error> {
+        Err(telmoni_types::Error::Internal)
+    }
+}
+
+/// A provider whose every code signs up the same new person.
+struct SigningUp;
+
+#[async_trait::async_trait]
+impl SignIn for SigningUp {
+    fn authorize_url(
+        &self,
+        attempt: &Attempt,
+        screen: Screen,
+        email: Option<&str>,
+    ) -> Result<String, telmoni_types::Error> {
+        Screens.authorize_url(attempt, screen, email)
+    }
+
+    async fn finish(&self, _: String, _: &Attempt) -> Result<Identity, telmoni_types::Error> {
+        Ok(Identity {
+            issuer: "provider.test".into(),
+            subject: "new-person".into(),
+            email: Some(Email::Verified("Alex+signup@example.com".into())),
+            name: Some("Provider display name".into()),
+            provider_session: Some("provider-session".into()),
+        })
+    }
+
+    fn logout_url(&self, _: &str, _: &str) -> Option<String> {
+        Some("https://provider.test/logout".into())
+    }
+}
+
+/// A billing double: two plans, made-up addresses to send the browser to, and
+/// a record of what it was told.
+#[derive(Default)]
+struct FakeBilling {
+    deleting: Mutex<Vec<PersonId>>,
+    /// Whose plan, then whose payments, it was last asked for.
+    asked: Mutex<Vec<PersonId>>,
+}
+
+#[async_trait::async_trait]
+impl Billing for FakeBilling {
+    fn public_plans(&self) -> Vec<Plan> {
+        [("a", "Plan A"), ("b", "Plan B")]
+            .into_iter()
+            .map(|(key, name)| Plan {
+                key: key.into(),
+                name: name.into(),
+                price: format!("{name} price"),
+                current: false,
+            })
+            .collect()
+    }
+
+    async fn status(&self, person: PersonId) -> Result<BillingStatus, telmoni_types::Error> {
+        self.asked.lock().unwrap().push(person);
+        let mut plans = self.public_plans();
+        plans.first_mut().unwrap().current = true;
+        Ok(BillingStatus {
+            plans,
+            note: Some("A note.".into()),
+            manageable: true,
+        })
+    }
+
+    async fn change_plan(
+        &self,
+        payer: &telmoni_types::dto::Me,
+        plan: &str,
+        back: &str,
+    ) -> Result<String, telmoni_types::Error> {
+        if plan != "b" {
+            return Err(telmoni_types::Error::Invalid("No such plan.".into()));
+        }
+        Ok(format!(
+            "https://elsewhere.test/{plan}?for={}&back={back}",
+            payer.label
+        ))
+    }
+
+    async fn manage(&self, person: PersonId, _back: &str) -> Result<String, telmoni_types::Error> {
+        self.asked.lock().unwrap().push(person);
+        Ok("https://elsewhere.test/manage".into())
+    }
+
+    async fn person_deleting(&self, person: PersonId) -> Result<(), telmoni_types::Error> {
+        self.deleting.lock().unwrap().push(person);
+        Ok(())
+    }
+
+    async fn notify(
+        &self,
+        headers: &[(String, String)],
+        body: &str,
+    ) -> Result<(), telmoni_types::Error> {
+        let signed = headers
+            .iter()
+            .any(|(name, value)| name == "x-signature" && value == "good");
+        if !signed {
+            return Err(telmoni_types::Error::Unauthenticated);
+        }
+        assert_eq!(body, "{\"notice\":1}");
+        Ok(())
+    }
+}
+
+// The tests.
+
+const QUESTIONS_PER_HOUR: u16 = 60;
+
+/// The assistant's router, an owner and an admin of Assistant lab, which
+/// the window's forms post to, and its id.
+async fn assistant(
+    pool: PgPool,
+    answers: bool,
+) -> (App, String, String, telmoni_agent::Agent, WorkspaceId) {
+    let auth = auth(&pool);
+    let model = Arc::new(DocumentationModel { answers });
+    let agent = telmoni_agent::Agent::with_model(auth.clone(), model, QUESTIONS_PER_HOUR);
+    let app = App::with(
+        auth,
+        pool,
+        Extras {
+            agent: Some(agent.clone()),
+            ..Extras::default()
+        },
+    );
+    let owner = app.person("assistant-owner").await;
+    let other = app.person("assistant-other").await;
+    let workspace = app
+        .auth
+        .create_workspace(owner, "Assistant lab")
+        .await
+        .unwrap();
+    app.join(workspace.id, other, Role::Admin).await;
+    let (owner, other) = (app.session(owner).await, app.session(other).await);
+    (app, owner, other, agent, workspace.id)
+}
+
+/// Asks from `lab`'s Members page; where the answer is shown.
+async fn ask(app: &App, cookie: &str, lab: WorkspaceId) -> String {
+    let id = telmoni_types::RequestId::generate();
+    let form = format!(
+        "intent=ask&request={id}&question=Who+sees+members%3F&return_to={}",
+        query_value(&ws(lab, "/members"))
+    );
+    let sent = app.post(&ws(lab, ""), Some(cookie), &form).await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER, "{}", sent.body);
+    sent.location().unwrap().to_owned()
+}
+
+/// The assistant's page states this installation's limits.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_assistant_docs_state_the_installations_limits(pool: PgPool) {
+    let (app, ..) = assistant(pool, true).await;
+    let docs = app.get("/docs/assistant", None).await;
+    assert_eq!(docs.status, StatusCode::OK);
+    assert!(docs.body.contains(&format!(
+        "This installation allows {QUESTIONS_PER_HOUR} questions per person in a rolling hour"
+    )));
+    assert!(
+        docs.body
+            .contains("There is no installation-wide daily question cap.")
+    );
+}
+
+/// The window has no address of its own, opens on any page, and caps a question as the server does.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_assistant_window_opens_over_any_page(pool: PgPool) {
+    let (app, cookie, .., lab) = assistant(pool, true).await;
+    for method in ["GET", "POST"] {
+        let gone = app
+            .send(
+                method,
+                &ws(lab, "/assistant"),
+                &[("cookie", &cookie), ("origin", BASE)],
+                Some((FORM, "")),
+            )
+            .await;
+        assert_eq!(gone.status, StatusCode::NOT_FOUND, "{method}");
+    }
+    let closed = app.get(&ws(lab, ""), Some(&cookie)).await;
+    assert_eq!(closed.status, StatusCode::OK);
+    assert!(!closed.body.contains("Ask the assistant"));
+    let initial = app.get(&ws(lab, "?assistant=new"), Some(&cookie)).await;
+    assert_eq!(initial.status, StatusCode::OK);
+    assert!(initial.body.contains("Ask the assistant"));
+    let utf16_limit = "😀"
+        .repeat(telmoni_agent::QUESTION_MAX_CHARS)
+        .encode_utf16()
+        .count();
+    assert!(
+        initial
+            .body
+            .contains(&format!("maxlength=\"{utf16_limit}\""))
+    );
+}
+
+/// A question from elsewhere is refused; one from here is answered, escaped, and replayed once.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_question_is_answered_escaped_and_asked_once(pool: PgPool) {
+    let (app, cookie, .., lab) = assistant(pool, true).await;
+    let form = format!(
+        "intent=ask&request={}&question=Who+sees+members%3F&return_to={}",
+        telmoni_types::RequestId::generate(),
+        query_value(&ws(lab, "/members"))
+    );
+    let refused = app
+        .post_from(
+            "https://elsewhere.invalid",
+            &ws(lab, ""),
+            Some(&cookie),
+            &form,
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let sent = app.post(&ws(lab, ""), Some(&cookie), &form).await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER);
+    let target = sent.location().unwrap().to_owned();
+    assert!(
+        target.starts_with(&ws(lab, "/members?assistant=")),
+        "{target}"
+    );
+    let completed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = app.get(&target, Some(&cookie)).await;
+            if page.body.contains("data-assistant-state=\"complete\"") {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(completed.body.contains("&lt;script&gt;"));
+    assert!(!completed.body.contains("<script>window.injected"));
+    assert!(completed.body.contains("aria-label=\"Sources\""));
+    let again = app.post(&ws(lab, ""), Some(&cookie), &form).await;
+    assert_eq!(again.location(), Some(target.as_str()));
+}
+
+/// A conversation is its asker's: another member of the workspace neither sees nor deletes it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_conversation_is_its_askers_alone(pool: PgPool) {
+    let (app, cookie, other, _, lab) = assistant(pool, true).await;
+    let target = ask(&app, &cookie, lab).await;
+    assert!(
+        target.starts_with(&ws(lab, "/members?assistant=")),
+        "{target}"
+    );
+    let theirs = app.get(&target, Some(&other)).await;
+    let mine = app.get(&target, Some(&cookie)).await;
+    assert_eq!(mine.status, StatusCode::OK);
+    assert!(mine.body.contains("Who sees members?"));
+    assert_eq!(theirs.status, StatusCode::OK);
+    assert!(!theirs.body.contains("Who sees members?"));
+    let conversation = target.split_once("assistant=").unwrap().1;
+    let refused = app
+        .post(
+            &ws(lab, ""),
+            Some(&other),
+            &format!("intent=delete&conversation={conversation}"),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND);
+    let deleted = app
+        .post(
+            &ws(lab, ""),
+            Some(&cookie),
+            &format!(
+                "intent=delete&conversation={conversation}&return_to={}",
+                query_value(&ws(lab, "/members"))
+            ),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        deleted.location(),
+        Some(ws(lab, "/members?assistant=history").as_str())
+    );
+    let gone = app.get(&target, Some(&cookie)).await;
+    assert_eq!(gone.status, StatusCode::OK);
+    assert!(!gone.body.contains("Who sees members?"));
+}
+
+/// A running answer stops when its asker says so, and shows as stopped.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_running_answer_is_stopped(pool: PgPool) {
+    let (app, cookie, _, agent, lab) = assistant(pool, false).await;
+    let target = ask(&app, &cookie, lab).await;
+    let conversation = target.split_once("assistant=").unwrap().1;
+    let stopped = app
+        .post(
+            &ws(lab, ""),
+            Some(&cookie),
+            &format!(
+                "intent=stop&conversation={conversation}&return_to={}",
+                query_value(&ws(lab, "/members"))
+            ),
+        )
+        .await;
+    assert_eq!(stopped.status, StatusCode::SEE_OTHER);
+    assert_eq!(stopped.location(), Some(target.as_str()));
+    let page = app.get(&target, Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains("data-assistant-state=\"stopped\""),
+        "{}",
+        page.body
+    );
+    agent.shutdown().await;
+}
+
+/// `value` as a query string's value: everything but the unreserved
+/// characters percent-encoded.
+fn query_value(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// A refusal as the CLI's lane words it.
+fn refusal(message: &str) -> String {
+    format!("{{\"error\":\"{message}\"}}")
+}
+
+// The CLI's sign-in: its lane, `/cli/v1`, and the device page.
+
+/// What the CLI's requests say they are, and what the pages call it.
+const CLI_AGENT: &str = "telmoni-cli/0.3.0 (linux; x86_64)";
+const CLI_NAME: &str = "Telmoni CLI 0.3.0 on linux (x86_64)";
+/// The device page's refusal of a code no sign-in waits on.
+const NO_SIGN_IN: &str = "No sign-in is waiting for that code. Check it against your terminal.";
+
+/// A CLI's sign-in begun on its lane: the answer, its device code, and its
+/// user code as the CLI shows it.
+async fn start_cli_sign_in(app: &App) -> (Reply, String, String) {
+    let reply = app
+        .send("POST", "/cli/v1/device", &[("user-agent", CLI_AGENT)], None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let device_code = between(&reply.body, "\"device_code\":\"", "\"").to_owned();
+    let user_code = between(&reply.body, "\"user_code\":\"", "\"").to_owned();
+    (reply, device_code, user_code)
+}
+
+/// `POST /cli/v1/token` with `body`, as the CLI polls.
+async fn poll_raw(app: &App, body: &str) -> Reply {
+    let json = Some(("application/json", body));
+    app.send("POST", "/cli/v1/token", &[], json).await
+}
+
+/// The CLI's poll for `device_code`, its last poll put an hour back: no test
+/// waits out an interval.
+async fn poll(app: &App, device_code: &str) -> Reply {
+    sqlx::query("UPDATE device_authorizations SET polled_at = polled_at - interval '1 hour'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    poll_raw(app, &format!("{{\"device_code\":\"{device_code}\"}}")).await
+}
+
+/// The device page's Continue, as `cookie`'s browser sends it: looks `typed` up.
+async fn look(app: &App, cookie: &str, typed: &str) -> Reply {
+    let form = format!("intent=look&code={}", query_value(typed));
+    app.post("/device", Some(cookie), &form).await
+}
+
+/// `GET /cli/v1/me` with `authorization` as its one header of that name.
+async fn cli_me(app: &App, authorization: &str) -> Reply {
+    app.send(
+        "GET",
+        "/cli/v1/me",
+        &[("authorization", authorization)],
+        None,
+    )
+    .await
+}
+
+/// A live browser session of `person`'s, by its token's hash: what approves a code.
+async fn browser_of(app: &App, person: PersonId) -> TokenHash {
+    let hash = TokenHash::from(*Token::random().hash());
+    app.live_session(person, hash, None).await;
+    hash
+}
+
+/// A CLI signed in as `person` through the service: its token.
+async fn signed_in_cli(app: &App, person: PersonId) -> String {
+    signed_in_cli_as(app, person, Some(CLI_AGENT)).await
+}
+
+/// The same, by a client saying it is `agent`.
+async fn signed_in_cli_as(app: &App, person: PersonId, agent: Option<&str>) -> String {
+    use telmoni_auth::service::DevicePoll;
+    let started = app.auth.start_device_sign_in(agent).await.unwrap();
+    let browser = browser_of(app, person).await;
+    app.auth
+        .answer_device_request(person, browser, &started.user_code, true)
+        .await
+        .unwrap();
+    let token = match app
+        .auth
+        .poll_device_sign_in(&started.device_code, None)
+        .await
+    {
+        Ok(DevicePoll::SignedIn(session, _)) => session.secret().to_owned(),
+        _ => panic!("the approved sign-in was not handed over"),
+    };
+    // Only the CLI's session is left behind.
+    sqlx::query("DELETE FROM sessions WHERE token_hash = $1")
+        .bind(browser.as_bytes())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    token
+}
+
+/// Whether every answer on the CLI's lane is kept from caches, sniffing and indexes.
+fn cli_headers(reply: &Reply) -> bool {
+    reply.cache_control() == Some(NO_STORE)
+        && reply.header("x-content-type-options") == Some("nosniff")
+        && reply.header("x-robots-tag") == Some("noindex, nofollow")
+        && reply.cookies().next().is_none()
+}
+
+/// The built client signs in as the browser's person and lists its workspaces across processes.
+#[sqlx::test(migrations = "../auth/migrations")]
+#[ignore = "requires TELMONI_CLI_BIN pointing to the built CLI"]
+async fn built_cli_signs_in_and_lists_its_workspaces(pool: PgPool) {
+    use std::{path::PathBuf, process::Stdio};
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    struct Home(PathBuf);
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let binary = PathBuf::from(std::env::var_os("TELMONI_CLI_BIN").expect("set TELMONI_CLI_BIN"));
+    assert!(binary.is_absolute(), "TELMONI_CLI_BIN must be absolute");
+    let path = std::env::temp_dir().join(format!("telmoni-cli-{}", Uuid::now_v7()));
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.create(&path).unwrap();
+    let home = Home(path);
+    let command = |args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(&binary);
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", &home.0)
+            .env("TELMONI_CONFIG_DIR", home.0.join("config"))
+            .current_dir(&home.0)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = App::at(auth(&pool), pool, Extras::default(), &endpoint);
+    let world = app.peopled("Lab").await;
+    let server = topcoat::router::internal_serve(
+        listener,
+        app.router.clone().into(),
+        std::future::pending(),
+    );
+    let exercise = async {
+        let mut login = command(&["login", "--endpoint", &endpoint])
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(login.stderr.take().unwrap()).lines();
+        let prefix = format!("To sign in, open {endpoint}/device and enter the code ");
+        let line = loop {
+            let line = stderr
+                .next_line()
+                .await
+                .unwrap()
+                .expect("the CLI sign-in prompt");
+            if line.starts_with("To sign in, open ") {
+                break line;
+            }
+        };
+        let code = line
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix('.'))
+            .expect("the CLI displayed the plain device address and a separate code");
+        let review = look(&app, &world.member_cookie, code).await;
+        assert_eq!(review.status, StatusCode::OK);
+        assert!(element_text(&review.body, "data-user-code") == code);
+        let approved = app
+            .post(
+                "/device",
+                Some(&world.member_cookie),
+                &format!("intent=approve&code={}", query_value(code)),
+            )
+            .await;
+        assert_eq!(approved.status, StatusCode::OK);
+        assert!(approved.body.contains("Approved: the CLI signs in as"));
+        assert!(login.wait_with_output().await.unwrap().status.success());
+
+        let who = command(&["whoami"]).output().await.unwrap();
+        assert!(who.status.success());
+        assert!(
+            std::str::from_utf8(&who.stdout)
+                .unwrap()
+                .lines()
+                .any(|line| line == "Signed in as lab-member (lab-member@example.com)")
+        );
+
+        let id = world.workspace_id.to_string();
+        for mark in [" ", "*"] {
+            if mark == "*" {
+                let selected = command(&["config", "set", "workspace", &id])
+                    .output()
+                    .await
+                    .unwrap();
+                assert!(selected.status.success());
+            }
+            let listed = command(&["workspaces"]).output().await.unwrap();
+            assert!(listed.status.success(), "listing the workspaces failed");
+            let lab = format!("{mark} {id}  Lab");
+            assert!(
+                std::str::from_utf8(&listed.stdout)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == lab),
+                "the member's workspace has the expected selection mark"
+            );
+        }
+
+        let logout = command(&["logout"]).output().await.unwrap();
+        assert!(logout.status.success());
+        assert!(logout.stdout == b"Signed out\n");
+        let signed_out = command(&["whoami"]).output().await.unwrap();
+        assert_eq!(signed_out.status.code(), Some(4));
+        assert!(signed_out.stdout.is_empty());
+        let still_signed_in: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE person_id = $1 AND kind = 'cli')",
+        )
+        .bind(world.member.0)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+        assert!(!still_signed_in, "logout must also end the server session");
+    };
+    tokio::select! {
+        _ = server => panic!("the loopback server stopped during the CLI flow"),
+        result = tokio::time::timeout(Duration::from_secs(45), exercise) => {
+            result.expect("the CLI flow timed out");
+        }
+    }
+}
+
+/// A code approved on the device page signs the CLI in once, as its approver, for 90 days, until it signs out; no code or token is ever logged.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_cli_signs_in_once_with_a_code_approved_on_the_device_page(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let log = Capture::start();
+    let (started, device_code, user_code) = start_cli_sign_in(&app).await;
+    assert_eq!(
+        started.body,
+        format!(
+            "{{\"device_code\":\"{device_code}\",\"user_code\":\"{user_code}\",\"verification_uri\":\"{BASE}/device\",\"verification_uri_complete\":\"{BASE}/device?code={user_code}\",\"expires_in\":600,\"interval\":5}}"
+        )
+    );
+    assert!(cli_headers(&started));
+    let url_safe = |text: &str| {
+        text.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    assert!(device_code.len() == 43 && url_safe(&device_code));
+    let letters =
+        |half: &str| half.len() == 4 && half.bytes().all(|b| b"BCDFGHJKLMNPQRSTVWXZ".contains(&b));
+    assert!(
+        user_code
+            .split_once('-')
+            .is_some_and(|(first, last)| letters(first) && letters(last)),
+        "{user_code}"
+    );
+    let stored: (Option<String>, f64) = sqlx::query_as(
+        "SELECT user_agent, extract(epoch FROM expires_at - created_at)::float8 FROM device_authorizations",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (Some(CLI_AGENT.into()), 600.0));
+
+    let pending = poll(&app, &device_code).await;
+    assert_eq!(pending.status, StatusCode::BAD_REQUEST);
+    assert_eq!(pending.body, refusal("authorization_pending"));
+    assert!(cli_headers(&pending));
+
+    // As a person might type it: in small letters, a space for its hyphen.
+    let typed = user_code.to_lowercase().replace('-', " ");
+    let linked = app
+        .get(
+            &format!("/device?code={}", query_value(&typed)),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(linked.status, StatusCode::OK);
+    assert!(
+        linked.body.contains(&format!("value=\"{user_code}\"")),
+        "filled in"
+    );
+    assert!(!linked.body.contains("value=\"approve\""), "not looked up");
+    let page = look(&app, &cookie, &typed).await;
+    assert_eq!(page.status, StatusCode::OK, "shown in place");
+    assert_eq!(element_text(&page.body, "data-user-code"), user_code);
+    for shown in [
+        CLI_NAME,
+        "less than a minute ago",
+        "Only approve a code your own terminal shows you.",
+        "value=\"approve\"",
+        "value=\"deny\"",
+    ] {
+        assert!(page.body.contains(shown), "{shown}");
+    }
+    assert!(!page.body.contains(CLI_AGENT), "named, never echoed");
+    let approved = app
+        .post(
+            "/device",
+            Some(&cookie),
+            &format!("intent=approve&code={user_code}"),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "said in place");
+    assert!(
+        approved.body.contains(
+            "Approved: the CLI signs in as <bdi>ada@example.com</bdi> within two minutes. You can close this tab."
+        )
+    );
+
+    let signed_in = poll(&app, &device_code).await;
+    assert_eq!(signed_in.status, StatusCode::OK);
+    assert!(cli_headers(&signed_in));
+    let token = between(&signed_in.body, "\"access_token\":\"", "\"").to_owned();
+    assert_eq!(
+        signed_in.body,
+        format!(
+            "{{\"access_token\":\"{token}\",\"token_type\":\"Bearer\",\"expires_in\":7776000}}"
+        )
+    );
+    assert!(
+        token
+            .strip_prefix("tmc_")
+            .is_some_and(|secret| secret.len() == 43 && url_safe(secret))
+    );
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("invalid_grant"),
+        "handed over once"
+    );
+    let session: (String, Option<String>, Option<String>, f64) = sqlx::query_as(
+        "SELECT kind, user_agent, provider_session,
+                extract(epoch FROM expires_at - created_at)::float8 / 86400
+         FROM sessions WHERE person_id = $1 AND kind = 'cli'",
+    )
+    .bind(ada.0)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(session, ("cli".into(), Some(CLI_AGENT.into()), None, 90.0));
+
+    let bearer = format!("Bearer {token}");
+    let me = cli_me(&app, &bearer).await;
+    assert_eq!(me.status, StatusCode::OK);
+    assert!(cli_headers(&me));
+    let (person, left) = me.body.split_once(",\"expires_in\":").unwrap();
+    assert_eq!(
+        person,
+        format!(
+            "{{\"id\":\"{ada}\",\"email\":\"ada@example.com\",\"name\":\"ada\",\"display_name\":null"
+        )
+    );
+    let left: i64 = left.trim_end_matches('}').parse().unwrap();
+    assert!((7_775_000..=7_776_000).contains(&left), "{left}");
+
+    let out = app
+        .send(
+            "POST",
+            "/cli/v1/logout",
+            &[("authorization", &bearer)],
+            None,
+        )
+        .await;
+    assert_eq!(
+        (out.status, out.body.as_str()),
+        (StatusCode::NO_CONTENT, "")
+    );
+    assert!(cli_headers(&out));
+    let refused = cli_me(&app, &bearer).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.body, refusal("A valid CLI session is required."));
+    assert_eq!(refused.header("www-authenticate"), Some("Bearer"));
+    assert!(cli_headers(&refused));
+    assert_eq!(
+        app.send(
+            "POST",
+            "/cli/v1/logout",
+            &[("authorization", &bearer)],
+            None
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT,
+        "nothing said of a session that is gone"
+    );
+
+    let text = log.text();
+    for event in [
+        "auth.cli_sign_in.approved",
+        "auth.cli_sign_in.completed",
+        "auth.cli_signed_out",
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| line.contains(&format!("event=\"{event}\""))
+                    && line.contains(&format!("person_id={ada}"))),
+            "{event} is logged by who: {text}"
+        );
+    }
+    for private in [
+        device_code.as_str(),
+        &user_code,
+        &user_code.replace('-', ""),
+        &typed,
+        &token,
+        &token[4..],
+        "ada@example.com",
+    ] {
+        assert!(!text.contains(private), "{private} was logged");
+    }
+}
+
+/// Each poll sooner than its interval since the last is slowed down, and adds five seconds to that interval.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_cli_polling_too_soon_is_slowed_down_five_seconds_at_a_time(pool: PgPool) {
+    let app = app(pool);
+    let (_, device_code, _) = start_cli_sign_in(&app).await;
+    let body = format!("{{\"device_code\":\"{device_code}\"}}");
+    let interval = async || -> i32 {
+        sqlx::query_scalar("SELECT poll_interval FROM device_authorizations")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap()
+    };
+    let polled_ago = async |seconds: f64| {
+        sqlx::query(
+            "UPDATE device_authorizations SET polled_at = now() - make_interval(secs => $1)",
+        )
+        .bind(seconds)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    };
+    assert_eq!(
+        poll_raw(&app, &body).await.body,
+        refusal("authorization_pending"),
+        "the first poll waits for nothing"
+    );
+    for grown in [10, 15] {
+        let slowed = poll_raw(&app, &body).await;
+        assert_eq!(slowed.status, StatusCode::BAD_REQUEST);
+        assert_eq!(slowed.body, refusal("slow_down"));
+        assert_eq!(interval().await, grown);
+    }
+    polled_ago(14.0).await;
+    assert_eq!(poll_raw(&app, &body).await.body, refusal("slow_down"));
+    assert_eq!(interval().await, 20);
+    polled_ago(21.0).await;
+    assert_eq!(
+        poll_raw(&app, &body).await.body,
+        refusal("authorization_pending")
+    );
+    assert_eq!(interval().await, 20);
+    // A minute at most: an approval lapses in two.
+    sqlx::query("UPDATE device_authorizations SET poll_interval = 58")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(poll_raw(&app, &body).await.body, refusal("slow_down"));
+        assert_eq!(interval().await, 60);
+    }
+}
+
+/// A poll too soon is slowed down even once the code is answered, and the answer follows the wait.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_poll_too_soon_after_an_answer_waits_for_it(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    for (approve, answer) in [(true, None), (false, Some("access_denied"))] {
+        let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+        let body = format!("{{\"device_code\":\"{device_code}\"}}");
+        assert_eq!(
+            poll_raw(&app, &body).await.body,
+            refusal("authorization_pending")
+        );
+        let browser = browser_of(&app, ada).await;
+        app.auth
+            .answer_device_request(ada, browser, &user_code, approve)
+            .await
+            .unwrap();
+        assert_eq!(poll_raw(&app, &body).await.body, refusal("slow_down"));
+        let waited = poll(&app, &device_code).await;
+        match answer {
+            None => assert!(waited.body.contains("\"access_token\":\"tmc_")),
+            Some(code) => assert_eq!(waited.body, refusal(code)),
+        }
+    }
+}
+
+/// Approving or cancelling a code that is no code at all costs no miss.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn answering_a_malformed_code_costs_no_miss(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    for intent in ["approve", "deny"] {
+        for code in ["hello", "", "BCDF-GHJ"] {
+            let reply = app
+                .post(
+                    "/device",
+                    Some(&cookie),
+                    &format!("intent={intent}&code={code}"),
+                )
+                .await;
+            assert!(reply.body.contains(NO_SIGN_IN), "{intent} {code:?}");
+        }
+    }
+    let misses: i64 = sqlx::query_scalar("SELECT count(*) FROM device_code_misses")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(misses, 0);
+}
+
+/// A code approved by an account deleted before the CLI takes it up signs nobody in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_approval_goes_with_its_approvers_account(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+    let browser = browser_of(&app, ada).await;
+    app.auth
+        .answer_device_request(ada, browser, &user_code, true)
+        .await
+        .unwrap();
+    app.auth
+        .delete_account(
+            ada,
+            "delete",
+            &telmoni_auth::test_support::deletion_phrases(&app.auth, ada).await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("invalid_grant")
+    );
+}
+
+/// The CLI no longer lists a workspace its person was removed from.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_cli_lists_no_workspace_its_person_was_removed_from(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Acme").await;
+    let token = signed_in_cli(&app, world.member).await;
+    let listed = async || as_cli(&app, "/cli/v1/workspaces", &token).await.body;
+    assert_eq!(
+        listed().await,
+        format!(
+            "{{\"workspaces\":[{{\"id\":\"{}\",\"name\":\"Acme\"}}]}}",
+            world.workspace_id
+        )
+    );
+    app.auth
+        .remove_member(world.owner, world.workspace_id, world.member)
+        .await
+        .unwrap();
+    assert_eq!(listed().await, "{\"workspaces\":[]}");
+}
+
+/// A session's location is a trusted proxy's place headers, cleaned, taken at sign-in or the CLI's redeeming poll; with no proxy trusted, a sent one is ignored.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_sessions_location_comes_only_from_a_trusted_proxy(pool: PgPool) {
+    let place = [
+        ("x-forwarded-for", "203.0.113.9"),
+        ("x-city", "  Lis\u{202e}bon\t"),
+        ("x-country", "PT"),
+    ];
+    let polled = [("x-city", "Porto"), ("x-country", "PT")];
+    for (hops, signed_in_at, polled_at) in
+        [(0, None, None), (1, Some("Lisbon, PT"), Some("Porto, PT"))]
+    {
+        sqlx::query("TRUNCATE persons CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let app = App::with(
+            Auth::new(pool.clone(), Some(Arc::new(SigningUp)), Arc::new(NoLimits)),
+            pool.clone(),
+            Extras {
+                proxies: telmoni_web::Proxies {
+                    hops,
+                    location_headers: vec![
+                        http::HeaderName::from_static("x-city"),
+                        http::HeaderName::from_static("x-country"),
+                    ],
+                },
+                ..Extras::default()
+            },
+        );
+        let state = app
+            .auth
+            .begin_login(Screen::SignUp, None)
+            .await
+            .unwrap()
+            .state;
+        let cookie = format!("telmoni_login={state}");
+        let mut headers = vec![("cookie", cookie.as_str())];
+        headers.extend(place);
+        let path = format!("/auth/callback?code=success&state={state}");
+        let signed_in = app.send("GET", &path, &headers, None).await;
+        assert_eq!(signed_in.status, StatusCode::SEE_OTHER, "{hops}");
+
+        let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+        let person: Uuid = sqlx::query_scalar("SELECT id FROM persons")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        let browser: Vec<u8> = sqlx::query_scalar("SELECT token_hash FROM sessions")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        app.auth
+            .answer_device_request(
+                PersonId(person),
+                TokenHash::from(<[u8; 32]>::try_from(browser).unwrap()),
+                &user_code,
+                true,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE device_authorizations SET polled_at = polled_at - interval '1 hour'")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let body = format!("{{\"device_code\":\"{device_code}\"}}");
+        let redeemed = app
+            .send(
+                "POST",
+                "/cli/v1/token",
+                &polled,
+                Some(("application/json", &body)),
+            )
+            .await;
+        assert_eq!(redeemed.status, StatusCode::OK, "{}", redeemed.body);
+        let located: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT kind, location FROM sessions ORDER BY kind")
+                .fetch_all(&app.pool)
+                .await
+                .unwrap();
+        let at = |place: Option<&str>| place.map(str::to_owned);
+        assert_eq!(
+            located,
+            [
+                ("browser".to_owned(), at(signed_in_at)),
+                ("cli".to_owned(), at(polled_at))
+            ],
+            "{hops}"
+        );
+        let session = signed_in
+            .cookies()
+            .find(|c| c.starts_with("__Host-telmoni_session="))
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let page = app.get("/settings/privacy", Some(&session)).await;
+        assert_eq!(page.body.contains("Porto, PT"), hops == 1, "shown");
+    }
+}
+
+/// Signing in from the device page comes back to it with its code filled in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn signing_in_comes_back_to_the_device_page_and_its_code(pool: PgPool) {
+    let app = app_signing_in(pool, Arc::new(SigningUp));
+    let out = app.get("/device?code=BCDF-GHJK", None).await;
+    let login = out.location().unwrap().to_owned();
+    let (state, cookie) = begun(&app.get(&login, None).await);
+    let callback = app
+        .get(
+            &format!("/auth/callback?code=success&state={state}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(callback.location(), Some("/device?code=BCDF-GHJK"));
+    let session = callback
+        .cookies()
+        .find(|c| c.starts_with("__Host-telmoni_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let page = app.get("/device?code=BCDF-GHJK", Some(&session)).await;
+    assert!(page.body.contains("value=\"BCDF-GHJK\""));
+}
+
+/// Ending one browser session, from Privacy or by signing out, refuses the person's approved codes no CLI has taken up.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn ending_a_browser_session_refuses_its_persons_approvals(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let (_, ended, ended_code) = start_cli_sign_in(&app).await;
+    let other = browser_of(&app, ada).await;
+    app.auth
+        .answer_device_request(ada, other, &ended_code, true)
+        .await
+        .unwrap();
+    let reply = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=end&session={other}"),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(poll(&app, &ended).await.body, refusal("access_denied"));
+
+    let (_, signed_out, signed_out_code) = start_cli_sign_in(&app).await;
+    let leaving = app.session(ada).await;
+    let approved = app
+        .post(
+            "/device",
+            Some(&leaving),
+            &format!("intent=approve&code={signed_out_code}"),
+        )
+        .await;
+    assert!(approved.body.contains("Approved: the CLI signs in as"));
+    let out = app.post("/auth/logout", Some(&leaving), "").await;
+    assert_eq!(out.status, StatusCode::SEE_OTHER);
+    assert_eq!(poll(&app, &signed_out).await.body, refusal("access_denied"));
+}
+
+/// A code cancelled on the device page denies the CLI once, and signs nobody in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_cli_sign_in_cancelled_on_the_device_page_is_denied_once(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+    let denied = app
+        .post(
+            "/device",
+            Some(&cookie),
+            &format!("intent=deny&code={user_code}"),
+        )
+        .await;
+    assert_eq!(denied.status, StatusCode::OK);
+    assert!(
+        denied
+            .body
+            .contains("The CLI was not signed in. You can close this tab.")
+    );
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("access_denied")
+    );
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("invalid_grant")
+    );
+    let again = app
+        .post(
+            "/device",
+            Some(&cookie),
+            &format!("intent=approve&code={user_code}"),
+        )
+        .await;
+    assert!(
+        again.body.contains(NO_SIGN_IN),
+        "a denied code is answered once"
+    );
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE kind = 'cli'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 0);
+}
+
+/// After ten minutes a sign-in has expired: the CLI is told so, the page finds its code no more, and the next sign-in forgets it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_cli_sign_in_expires_after_ten_minutes(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+    sqlx::query("UPDATE device_authorizations SET expires_at = now() - interval '1 second'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("expired_token")
+    );
+    let page = look(&app, &cookie, &user_code).await;
+    assert!(page.body.contains(NO_SIGN_IN) && page.body.contains("name=\"code\""));
+    assert!(!page.body.contains("value=\"approve\""));
+    let approved = app
+        .post(
+            "/device",
+            Some(&cookie),
+            &format!("intent=approve&code={user_code}"),
+        )
+        .await;
+    assert!(approved.body.contains(NO_SIGN_IN));
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("expired_token"),
+        "never approved"
+    );
+    let _ = start_cli_sign_in(&app).await;
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("invalid_grant")
+    );
+    let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM device_authorizations")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(waiting, 1);
+}
+
+/// The token lane answers invalid_grant to anything but a device code that waits: none, an unknown one, or a body that is no such object.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_token_lane_refuses_anything_but_a_waiting_device_code(pool: PgPool) {
+    let app = app(pool);
+    let (_, device_code, _) = start_cli_sign_in(&app).await;
+    for body in [
+        String::new(),
+        "{}".into(),
+        "null".into(),
+        "[]".into(),
+        "\"x\"".into(),
+        "{\"device_code\":1}".into(),
+        "{\"device_code\":null}".into(),
+        format!(
+            "{{\"device_code\":\"{}\"}}",
+            telmoni_auth_provider::new_token()
+        ),
+        format!("{{\"device_code\":\"{}\"}}", &device_code[1..]),
+        format!("[\"{device_code}\"]"),
+        format!("device_code={device_code}"),
+    ] {
+        let reply = poll_raw(&app, &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(reply.body, refusal("invalid_grant"), "{body}");
+        assert!(cli_headers(&reply));
+    }
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("authorization_pending"),
+        "none of those touched it"
+    );
+}
+
+/// A start reads no body and keeps 200 characters of a User-Agent; starts from one network are bounded as a browser's are, refused in the lane's JSON.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn cli_sign_ins_from_one_network_are_bounded(pool: PgPool) {
+    let app = app(pool);
+    let long = format!("telmoni-cli/{}", "9".repeat(300));
+    let first = app
+        .send(
+            "POST",
+            "/cli/v1/device",
+            &[("user-agent", &long)],
+            Some(("application/json", "{\"device_code\":\"x\"}")),
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let kept: String = sqlx::query_scalar("SELECT user_agent FROM device_authorizations")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, long[..200]);
+    for _ in 1..60 {
+        let _ = start_cli_sign_in(&app).await;
+    }
+    let limited = app
+        .send("POST", "/cli/v1/device", &[("user-agent", CLI_AGENT)], None)
+        .await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        limited.body,
+        refusal("Too many sign-ins from this network. Try again in a minute.")
+    );
+    assert!(
+        limited
+            .header("retry-after")
+            .unwrap()
+            .parse::<u8>()
+            .unwrap()
+            <= 60
+    );
+    assert!(cli_headers(&limited));
+    let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM device_authorizations")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(waiting, 60);
+}
+
+/// The CLI's lane takes one bearer CLI session and nothing else: no browser's cookie or token; and the console takes no CLI's.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_cli_lane_takes_only_a_cli_session_and_nothing_else_takes_one(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Lane lab").await;
+    let token = signed_in_cli(&app, world.owner).await;
+    let bearer = format!("Bearer {token}");
+    let browser_token = world.owner_cookie.split_once('=').unwrap().1.to_owned();
+    // A browser's session under the hash a CLI token would have.
+    let forged = format!("tmc_{}", telmoni_auth_provider::new_token());
+    let forged_hash = telmoni_auth::session::hash(&forged);
+    app.live_session(world.owner, TokenHash::from(forged_hash), None)
+        .await;
+    for (headers, expected) in [
+        (vec![("authorization", bearer.clone())], StatusCode::OK),
+        (
+            vec![("authorization", format!("bearer {token}"))],
+            StatusCode::OK,
+        ),
+        (
+            vec![
+                ("authorization", bearer.clone()),
+                ("authorization", bearer.clone()),
+            ],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![("authorization", format!("Basic {token}"))],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![("authorization", format!("Bearer {token} "))],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![("authorization", format!("Bearer {}", &token[4..]))],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![("authorization", format!("Bearer {browser_token}"))],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![("authorization", format!("Bearer {forged}"))],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            vec![("cookie", world.owner_cookie.clone())],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (vec![], StatusCode::UNAUTHORIZED),
+    ] {
+        let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let reply = app.send("GET", "/cli/v1/me", &headers, None).await;
+        assert_eq!(reply.status, expected, "{headers:?}");
+        assert!(cli_headers(&reply));
+        assert!(!reply.body.contains(&token[4..]));
+        if expected == StatusCode::UNAUTHORIZED {
+            assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
+            assert_eq!(reply.body, refusal("A valid CLI session is required."));
+        }
+    }
+
+    // Signing out with anything else ends nothing.
+    for headers in [
+        vec![("authorization", format!("Bearer {forged}"))],
+        vec![("cookie", world.owner_cookie.clone())],
+        vec![],
+    ] {
+        let headers: Vec<_> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let reply = app.send("POST", "/cli/v1/logout", &headers, None).await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{headers:?}");
+    }
+    assert_eq!(cli_me(&app, &bearer).await.status, StatusCode::OK);
+    assert_eq!(
+        app.get("/settings/privacy", Some(&world.owner_cookie))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE token_hash = $1")
+        .bind(forged_hash.as_slice())
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1, "a browser's session is not the CLI's to end");
+
+    // The console takes no CLI session, even under a cookie's hash.
+    let cli_cookie = Token::random();
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind)
+         VALUES ($1, $2, now() + interval '1 hour', 'cli')",
+    )
+    .bind((*cli_cookie.hash()).as_slice())
+    .bind(world.owner.0)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let cookie = format!("__Host-telmoni_session={}", cli_cookie.encode());
+    for path in ["/settings/privacy", "/device", "/new"] {
+        let reply = app.get(path, Some(&cookie)).await;
+        assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT, "{path}");
+        assert!(
+            reply
+                .location()
+                .is_some_and(|to| to.starts_with("/auth/login")),
+            "{path}"
+        );
+    }
+
+    // An expired CLI session reads nobody.
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 second' WHERE kind = 'cli'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(cli_me(&app, &bearer).await.status, StatusCode::UNAUTHORIZED);
+}
+
+/// The device page sends a signed-out visitor to sign in and back to the code; signed in, it asks for a code, and refuses a form from elsewhere.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_device_page_needs_a_sign_in_and_comes_back_to_the_code(pool: PgPool) {
+    let app = app(pool);
+    let out = app.get("/device?code=BCDF-GHJK", None).await;
+    assert_eq!(out.status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        out.location(),
+        Some("/auth/login?return_to=%2Fdevice%3Fcode%3DBCDF-GHJK")
+    );
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let page = app.get("/device", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    for shown in [
+        "<title>Sign in the CLI · Telmoni</title>",
+        ">Sign in the CLI</h1>",
+        "noindex",
+        "Only approve a code your own terminal shows you.",
+        "name=\"code\"",
+    ] {
+        assert!(page.body.contains(shown), "{shown}");
+    }
+    let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+    let answer = format!("intent=approve&code={user_code}");
+    let forged = app
+        .post_from("https://evil.example", "/device", Some(&cookie), &answer)
+        .await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    let nobody = app.post("/device", None, &answer).await;
+    assert!(
+        nobody
+            .location()
+            .is_some_and(|to| to.starts_with("/auth/login"))
+    );
+    // On with a GET: the sign-in page takes no post.
+    assert_eq!(nobody.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        app.post(
+            "/device",
+            Some(&cookie),
+            &format!("intent=explode&code={user_code}")
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("authorization_pending"),
+        "none of those answered it"
+    );
+}
+
+/// Past ten codes that name no sign-in in ten minutes, the page refuses every code a person types for a while; others keep their own allowance, and a malformed code costs nothing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn wrong_codes_on_the_device_page_are_bounded_per_person(pool: PgPool) {
+    const TOO_MANY: &str = "Too many wrong codes. Try again within ten minutes.";
+    let app = app(pool);
+    let (ada, grace) = (app.person("ada").await, app.person("grace").await);
+    let (ada_cookie, grace_cookie) = (app.session(ada).await, app.session(grace).await);
+    let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+    let look = async |cookie: &str, code: &str| look(&app, cookie, code).await.body;
+    let log = Capture::start();
+    assert!(look(&ada_cookie, "hello").await.contains(NO_SIGN_IN));
+    let wrong: Vec<String> = "BCDFGHJKLMN"
+        .chars()
+        .map(|letter| letter.to_string().repeat(8))
+        .filter(|code| *code != user_code.replace('-', ""))
+        .take(10)
+        .collect();
+    for code in &wrong {
+        assert!(look(&ada_cookie, code).await.contains(NO_SIGN_IN), "{code}");
+    }
+    let limited = look(&ada_cookie, &user_code).await;
+    assert!(limited.contains(TOO_MANY) && !limited.contains("value=\"approve\""));
+    let refused = app
+        .post(
+            "/device",
+            Some(&ada_cookie),
+            &format!("intent=approve&code={user_code}"),
+        )
+        .await;
+    assert!(refused.body.contains(TOO_MANY));
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("authorization_pending"),
+        "not approved"
+    );
+    assert!(
+        look(&grace_cookie, &user_code)
+            .await
+            .contains("value=\"approve\"")
+    );
+    assert!(log.text().lines().any(
+        |line| line.contains("event=\"auth.cli_sign_in.too_many_codes\"")
+            && line.contains(&format!("person_id={ada}"))
+    ));
+    sqlx::query("UPDATE device_code_misses SET missed_at = missed_at - interval '10 minutes'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert!(
+        look(&ada_cookie, &user_code)
+            .await
+            .contains("value=\"approve\""),
+        "ten minutes on"
+    );
+}
+
+/// A link to the device page only fills its code in, however often: no lookup, no miss, and no other text; a lookup takes this site's own form.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_link_only_fills_the_device_code_in(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let (_, device_code, user_code) = start_cli_sign_in(&app).await;
+    for _ in 0..11 {
+        let page = app.get("/device?code=bbbb%20bbbb", Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains("value=\"BBBB-BBBB\""));
+        assert!(!page.body.contains(NO_SIGN_IN) && !page.body.contains("value=\"approve\""));
+    }
+    let lure = app
+        .get("/device?code=Approved%20by%20IT", Some(&cookie))
+        .await;
+    assert!(!lure.body.contains("Approved by IT"), "no other text");
+    let forged = app
+        .post_from(
+            "https://evil.example",
+            "/device",
+            Some(&cookie),
+            &format!("intent=look&code={user_code}"),
+        )
+        .await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+    let misses: i64 = sqlx::query_scalar("SELECT count(*) FROM device_code_misses")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(misses, 0);
+    let page = look(&app, &cookie, &user_code).await;
+    assert!(
+        page.body.contains("value=\"approve\""),
+        "looked up once sent"
+    );
+    assert_eq!(
+        poll(&app, &device_code).await.body,
+        refusal("authorization_pending")
+    );
+}
+
+/// The device page refuses frames, caches and referrers: asked for, showing a sign-in, and sending a signed-out visitor to sign in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_device_page_refuses_every_frame(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let (_, _, user_code) = start_cli_sign_in(&app).await;
+    let asked = app.get("/device", Some(&cookie)).await;
+    let shown = look(&app, &cookie, &user_code).await;
+    assert!(shown.body.contains("value=\"approve\""));
+    let out = app.get("/device?code=BCDF-GHJK", None).await;
+    let posted = app
+        .post("/device", None, &format!("intent=look&code={user_code}"))
+        .await;
+    for reply in [&out, &posted] {
+        assert!(
+            reply
+                .location()
+                .is_some_and(|to| to.starts_with("/auth/login"))
+        );
+    }
+    assert_eq!(
+        (out.status, posted.status),
+        (StatusCode::TEMPORARY_REDIRECT, StatusCode::SEE_OTHER)
+    );
+    for reply in [asked, shown, out, posted] {
+        assert_eq!(
+            reply.header("content-security-policy"),
+            Some("frame-ancestors 'none'")
+        );
+        assert_eq!(reply.header("x-frame-options"), Some("DENY"));
+        let cached: Vec<_> = reply.headers.get_all("cache-control").iter().collect();
+        assert_eq!(cached, [NO_STORE]);
+        assert_eq!(reply.header("referrer-policy"), Some("no-referrer"));
+    }
+}
+
+/// An approved code lapses two minutes on if no CLI takes it up, sooner if it would anyway; Sign out of all devices refuses one at once, and nobody else's.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_approval_lapses_soon_and_signing_out_everywhere_refuses_it(pool: PgPool) {
+    let app = app(pool);
+    let (ada, grace) = (app.person("ada").await, app.person("grace").await);
+    let left = async |device_code: &str| -> f64 {
+        sqlx::query_scalar(
+            "SELECT extract(epoch FROM expires_at - now())::float8
+             FROM device_authorizations WHERE device_code_hash = $1",
+        )
+        .bind(telmoni_auth::session::hash(device_code))
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+    let approve = async |person: PersonId, user_code: &str| {
+        let browser = browser_of(&app, person).await;
+        app.auth
+            .answer_device_request(person, browser, user_code, true)
+            .await
+            .unwrap();
+    };
+    let (_, soon, soon_code) = start_cli_sign_in(&app).await;
+    approve(ada, &soon_code).await;
+    let lasts = left(&soon).await;
+    assert!((110.0..=120.0).contains(&lasts), "{lasts}");
+    let (_, sooner, sooner_code) = start_cli_sign_in(&app).await;
+    sqlx::query(
+        "UPDATE device_authorizations SET expires_at = now() + interval '1 minute'
+         WHERE device_code_hash = $1",
+    )
+    .bind(telmoni_auth::session::hash(&sooner))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    approve(ada, &sooner_code).await;
+    assert!(left(&sooner).await <= 60.0, "never longer");
+    sqlx::query(
+        "UPDATE device_authorizations SET expires_at = now() - interval '1 second'
+         WHERE device_code_hash = $1",
+    )
+    .bind(telmoni_auth::session::hash(&soon))
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(poll(&app, &soon).await.body, refusal("expired_token"));
+
+    let (_, adas, adas_code) = start_cli_sign_in(&app).await;
+    let (_, graces, graces_code) = start_cli_sign_in(&app).await;
+    let (_, waiting, _) = start_cli_sign_in(&app).await;
+    approve(ada, &adas_code).await;
+    approve(grace, &graces_code).await;
+    let cookie = app.session(ada).await;
+    let everywhere = app
+        .post("/settings/privacy", Some(&cookie), "intent=end_all")
+        .await;
+    assert_eq!(everywhere.status, StatusCode::SEE_OTHER);
+    assert_eq!(poll(&app, &adas).await.body, refusal("access_denied"));
+    assert_eq!(poll(&app, &sooner).await.body, refusal("access_denied"));
+    assert_eq!(
+        poll(&app, &graces).await.status,
+        StatusCode::OK,
+        "Grace's own"
+    );
+    assert_eq!(
+        poll(&app, &waiting).await.body,
+        refusal("authorization_pending")
+    );
+}
+
+/// Privacy lists a CLI's session as the Telmoni CLI with what it said it was, and signs it out, alone or with every other.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_privacy_page_lists_the_cli_and_signs_it_out(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let first = signed_in_cli(&app, ada).await;
+    let page = app.get("/settings/privacy", Some(&cookie)).await;
+    for shown in [
+        CLI_NAME,
+        ">Current</span>",
+        "Sign the CLI out? It will need to sign in again.",
+        "<td class=\"px-gutter py-gutter align-middle\">—</td>",
+        "less than a minute ago",
+    ] {
+        assert!(page.body.contains(shown), "{shown}");
+    }
+    assert!(!page.body.contains(CLI_AGENT), "named, never echoed");
+    let id: String =
+        sqlx::query_scalar("SELECT encode(token_hash, 'hex') FROM sessions WHERE kind = 'cli'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let ended = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=end&session={id}"),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::SEE_OTHER);
+    assert!(ended.flashed("That Telmoni session ended."));
+    assert_eq!(
+        cli_me(&app, &format!("Bearer {first}")).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let second = signed_in_cli(&app, ada).await;
+    let everywhere = app
+        .post("/settings/privacy", Some(&cookie), "intent=end_all")
+        .await;
+    assert_eq!(everywhere.location(), Some("/"));
+    assert_eq!(
+        cli_me(&app, &format!("Bearer {second}")).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        app.get("/settings/privacy", Some(&cookie))
+            .await
+            .location()
+            .is_some_and(|l| l.starts_with("/auth/login")),
+        "this browser goes too"
+    );
+}
+
+/// The device page and Privacy name a client only by the CLI's own User-Agent, and never echo another, though it is kept.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn only_the_clis_own_user_agent_is_named_and_no_other_is_echoed(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let lure = "telmoni-cli/0.3.0 (linux; x86_64) Approved by your IT team";
+    for (agent, named) in [
+        (Some(CLI_AGENT), CLI_NAME),
+        (Some(lure), "an unknown client"),
+        (Some("curl/8.5.0"), "an unknown client"),
+        (None, "an unknown client"),
+    ] {
+        let headers: Vec<_> = agent
+            .map(|agent| ("user-agent", agent))
+            .into_iter()
+            .collect();
+        let started = app.send("POST", "/cli/v1/device", &headers, None).await;
+        let user_code = between(&started.body, "\"user_code\":\"", "\"");
+        let page = look(&app, &cookie, user_code).await;
+        assert!(page.body.contains(&format!(" by {named}.")), "{agent:?}");
+        assert!(!page.body.contains("IT team") && !page.body.contains("curl/"));
+    }
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM device_authorizations WHERE user_agent = $1")
+            .bind(lure)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(kept, 1, "kept as sent");
+    let _ = signed_in_cli_as(&app, ada, Some(lure)).await;
+    let privacy = app.get("/settings/privacy", Some(&cookie)).await;
+    assert!(privacy.body.contains(">Telmoni CLI<"));
+    assert!(!privacy.body.contains("IT team"));
+}
+
+// The CLI's lane acting as its person: their workspaces.
+
+/// `GET` on `path` with `token` as the CLI's bearer.
+async fn as_cli(app: &App, path: &str, token: &str) -> Reply {
+    let bearer = format!("Bearer {token}");
+    app.send("GET", path, &[("authorization", &bearer)], None)
+        .await
+}
+
+/// The CLI lists the workspaces its person belongs to, whatever their role, oldest membership first; none they do not belong to.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_cli_lists_the_workspaces_its_person_belongs_to(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Acme").await;
+    let (owner, member) = (world.owner, world.member);
+    // Joined in neither the order they were made nor their names' order.
+    let alpha = app.auth.create_workspace(owner, "Alpha").await.unwrap();
+    let beta = app.auth.create_workspace(owner, "Beta").await.unwrap();
+    app.join(beta.id, member, Role::Admin).await;
+    app.join(alpha.id, member, Role::Member).await;
+    let zeta = app.auth.create_workspace(member, "Zeta").await.unwrap();
+    let entry = |id: WorkspaceId, name: &str| format!("{{\"id\":\"{id}\",\"name\":\"{name}\"}}");
+    let acme = entry(world.workspace_id, "Acme");
+    let alpha = entry(alpha.id, "Alpha");
+    let beta = entry(beta.id, "Beta");
+    let outsider = app.person("stranger").await;
+    for (person, listed) in [
+        (
+            member,
+            [
+                acme.clone(),
+                beta.clone(),
+                alpha.clone(),
+                entry(zeta.id, "Zeta"),
+            ]
+            .join(","),
+        ),
+        (owner, [acme.clone(), alpha, beta].join(",")),
+        (outsider, String::new()),
+    ] {
+        let token = signed_in_cli(&app, person).await;
+        let reply = as_cli(&app, "/cli/v1/workspaces", &token).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(cli_headers(&reply));
+        assert_eq!(reply.body, format!("{{\"workspaces\":[{listed}]}}"));
+    }
+}
+
+/// The CLI's lanes for a person take one bearer CLI session and nothing else: no browser cookie.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_cli_lanes_for_a_person_take_no_cookie(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Bearer lab").await;
+    let token = signed_in_cli(&app, world.member).await;
+    let bearer = format!("Bearer {token}");
+    for (method, path) in [("GET", "/cli/v1/workspaces"), ("GET", "/cli/v1/me")] {
+        for headers in [
+            vec![],
+            vec![
+                ("authorization", bearer.as_str()),
+                ("authorization", bearer.as_str()),
+            ],
+            vec![("cookie", world.member_cookie.as_str()), ("origin", BASE)],
+        ] {
+            let reply = app.send(method, path, &headers, None).await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(reply.header("www-authenticate"), Some("Bearer"));
+            assert_eq!(reply.body, refusal("A valid CLI session is required."));
+            assert!(cli_headers(&reply));
+        }
+    }
+}
+
+/// The CLI's requests go by ids in every log line: never the session's token or its person's name.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn cli_requests_log_ids_only(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Quiet lab").await;
+    let token = signed_in_cli(&app, world.member).await;
+    let log = Capture::start();
+    let listed = as_cli(&app, "/cli/v1/workspaces", &token).await;
+    let me = as_cli(&app, "/cli/v1/me", &token).await;
+    assert_eq!([listed.status, me.status], [StatusCode::OK, StatusCode::OK]);
+    let text = log.text();
+    for private in [token.as_str(), &token[4..], "quiet-lab-member"] {
+        assert!(!text.contains(private), "{private} was logged");
+    }
+}
+
+/// Admins rename a workspace, whose address stays the same for every member;
+/// members and outsiders are not told its settings exist.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn admins_rename_a_workspace_and_its_address_stays(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let admin = app.person("admin").await;
+    let member = app.person("member").await;
+    let outsider = app.person("outsider").await;
+    let workspace = app.auth.create_workspace(owner, "Lab").await.unwrap();
+    app.join(workspace.id, admin, Role::Admin).await;
+    app.join(workspace.id, member, Role::Member).await;
+    let owner_cookie = app.session(owner).await;
+    let admin_cookie = app.session(admin).await;
+    let member_cookie = app.session(member).await;
+    let outsider_cookie = app.session(outsider).await;
+    let path: &str = &ws(workspace.id, "/settings");
+    let name = async || app.auth.workspace(owner, workspace.id).await.unwrap().name;
+
+    for cookie in [&owner_cookie, &admin_cookie] {
+        let page = app.get(path, Some(cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        assert!(page.body.contains(r#"aria-label="Workspace name""#));
+    }
+
+    for cookie in [&member_cookie, &outsider_cookie] {
+        assert_eq!(
+            app.post(path, Some(cookie), "intent=rename&name=Changed")
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(name().await, "Lab");
+
+    let renamed = app
+        .post(path, Some(&admin_cookie), "intent=rename&name=Research+Lab")
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK);
+    assert_eq!(name().await, "Research Lab");
+    for (cookie, settings) in [
+        (&owner_cookie, StatusCode::OK),
+        (&admin_cookie, StatusCode::OK),
+        (&member_cookie, StatusCode::NOT_FOUND),
+    ] {
+        let home = ws(workspace.id, "");
+        assert_eq!(app.get(&home, Some(cookie)).await.status, StatusCode::OK);
+        assert_eq!(app.get(path, Some(cookie)).await.status, settings);
+    }
+}
+
+/// A name in a sentence or a list is isolated, so a mark that turns text cannot turn its neighbours.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn names_are_isolated_from_the_words_around_them(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("bidi-owner").await;
+    let member = app.person("bidi-member").await;
+    let workspace = app.auth.create_workspace(owner, "Bidi lab").await.unwrap();
+    app.join(workspace.id, member, Role::Member).await;
+    sqlx::query("UPDATE persons SET display_name = $1 WHERE id = $2")
+        .bind("Eve\u{202e}lin")
+        .bind(member.0)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let page = app
+        .get(
+            &ws(workspace.id, "/members"),
+            Some(&app.session(owner).await),
+        )
+        .await
+        .body;
+    assert!(page.contains("Remove \u{2068}Eve\u{202e}lin\u{2069}? They lose access"));
+    assert!(page.contains("<bdi>Eve\u{202e}lin</bdi>"));
+    // And where the log records it in a sentence.
+    app.auth
+        .change_role(owner, workspace.id, member, Role::Admin)
+        .await
+        .unwrap();
+    let (_, log) = app
+        .auth
+        .audit_log(owner, workspace.id, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        log.events().unwrap()[0].detail,
+        "\u{2068}Eve\u{202e}lin\u{2069}, to admin"
+    );
+}
+
+/// The Members page offers roles and removal to those who manage it, never for the owner or oneself; a member's forged change is refused with its reason, and a stranger's is not found.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn member_controls_follow_the_role(pool: PgPool) {
+    const SETS_ROLE: &str = r#"name="intent" value="role""#;
+    const REMOVES: &str = r#"name="intent" value="remove""#;
+    let app = app(pool);
+    let world = app.peopled("Lab").await;
+    let admin = app.person("admin").await;
+    app.join(world.workspace_id, admin, Role::Admin).await;
+    app.auth
+        .create_invite(
+            world.owner,
+            world.workspace_id,
+            Role::Member,
+            Some("new@example.com"),
+        )
+        .await
+        .unwrap();
+    let path: &str = &ws(world.workspace_id, "/members");
+
+    // The owner: a role and a removal for each of the other two, none of their own.
+    let owners = app.get(path, Some(&world.owner_cookie)).await;
+    assert_eq!(owners.body.matches(SETS_ROLE).count(), 2);
+    assert_eq!(owners.body.matches(REMOVES).count(), 2);
+    assert!(owners.body.contains("Pending invitations"));
+
+    // An admin: the member's role and removal; nothing on the owner's row, and only Leave on their own.
+    let admins = app.get(path, Some(&app.session(admin).await)).await.body;
+    assert_eq!(admins.matches(SETS_ROLE).count(), 1);
+    assert_eq!(
+        admins.matches(REMOVES).count(),
+        2,
+        "the member's, and their own Leave"
+    );
+    let row =
+        |email: &str| between(&admins, &format!("data-email=\"{email}\""), "</li>").to_owned();
+    assert!(!row("lab-owner@example.com").contains(r#"name="intent""#));
+    let own = row("admin@example.com");
+    assert!(!own.contains(SETS_ROLE) && own.contains(REMOVES) && own.contains("Leave"));
+
+    // A member: no role to set, nobody to remove but themselves, no invitation to read.
+    let members = app.get(path, Some(&world.member_cookie)).await;
+    assert_eq!(members.status, StatusCode::OK);
+    assert!(!members.body.contains(SETS_ROLE));
+    assert_eq!(members.body.matches(REMOVES).count(), 1, "their own Leave");
+    assert!(!members.body.contains("Pending invitations"));
+    assert!(!members.body.contains("new@example.com"));
+
+    let promote = format!("intent=role&person={}&role=admin", world.member);
+    let remove = format!("intent=remove&person={admin}");
+    for (form, reason) in [
+        (&promote, "Only an owner or admin can change roles."),
+        (&remove, "Only an owner or admin can remove people."),
+    ] {
+        let refused = app.post(path, Some(&world.member_cookie), form).await;
+        assert_eq!(refused.status, StatusCode::OK);
+        assert!(
+            between(&refused.body, "role=\"alert\"", "</p>").contains(reason),
+            "{reason}"
+        );
+        assert_eq!(
+            app.post(path, Some(&world.outsider_cookie), form)
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let role = async |person| {
+        app.auth
+            .workspace(person, world.workspace_id)
+            .await
+            .unwrap()
+            .role
+    };
+    assert_eq!(role(world.member).await, Role::Member);
+    assert_eq!(role(admin).await, Role::Admin);
+}
+
+/// A role change is confirmed to its sender and noticed by its member, who alone may dismiss it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_role_change_confirms_to_the_sender_and_notifies_only_the_member(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("role-owner").await;
+    let member = app.person("role-member").await;
+    let workspace = app.auth.create_workspace(owner, "Role lab").await.unwrap();
+    app.join(workspace.id, member, Role::Member).await;
+    let owner_cookie = app.session(owner).await;
+    let member_cookie = app.session(member).await;
+    let reply = app
+        .post(
+            &ws(workspace.id, "/members"),
+            Some(&owner_cookie),
+            &format!("intent=role&person={member}&role=admin"),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let flash = reply.cookie("telmoni_flash").unwrap();
+    let landed = app
+        .get(
+            &ws(workspace.id, "/members"),
+            Some(&format!("{owner_cookie}; {flash}")),
+        )
+        .await;
+    assert!(landed.body.contains("data-toast"));
+    assert!(landed.body.contains("Role changed."));
+    let changes = app.auth.inbox(member).await.unwrap().changes;
+    assert_eq!(changes.len(), 1);
+    let inbox = app
+        .get("/settings/notifications", Some(&member_cookie))
+        .await;
+    assert!(inbox.body.contains("Your role in"));
+    assert!(inbox.body.contains("Notifications, 1 waiting"));
+    let owners = app
+        .get("/settings/notifications", Some(&owner_cookie))
+        .await;
+    assert!(!owners.body.contains("Your role in"));
+    let form = format!("intent=dismiss_role_change&change={}", changes[0].id);
+    let cross_origin = app
+        .post_from(
+            "https://elsewhere.invalid",
+            "/settings/notifications",
+            Some(&member_cookie),
+            &form,
+        )
+        .await;
+    assert_eq!(cross_origin.status, StatusCode::FORBIDDEN);
+    // Another's notice is no one else's to dismiss: the answer is the same, and nothing goes.
+    let not_theirs = app
+        .post("/settings/notifications", Some(&owner_cookie), &form)
+        .await;
+    assert_eq!(not_theirs.status, StatusCode::SEE_OTHER);
+    assert!(not_theirs.flashed("Notification dismissed."));
+    assert_eq!(app.auth.inbox(member).await.unwrap().changes.len(), 1);
+    let dismissed = app
+        .post("/settings/notifications", Some(&member_cookie), &form)
+        .await;
+    assert_eq!(dismissed.status, StatusCode::SEE_OTHER);
+    let inbox = app
+        .get("/settings/notifications", Some(&member_cookie))
+        .await;
+    assert!(!inbox.body.contains("Your role in"));
+    assert!(!inbox.body.contains("data-inbox-count"));
+}
+
+/// Each page the router serves under `/workspaces/{workspace}`, in workspace
+/// `workspace`.
+fn workspace_pages(router: &Router, workspace: WorkspaceId) -> Vec<String> {
+    use topcoat::router::{Method, Methods, PathSegment};
+    let mut pages = Vec::new();
+    for route in router.routes() {
+        let reads = match route.methods() {
+            Methods::Any => true,
+            Methods::Only(methods) => methods.contains(&Method::GET),
+        };
+        let mut segments = route
+            .path()
+            .segments()
+            .filter(|segment| !matches!(segment, PathSegment::Group(_)));
+        let place = (segments.next(), segments.next());
+        if !reads
+            || !matches!(
+                place,
+                (
+                    Some(PathSegment::Static("workspaces")),
+                    Some(PathSegment::Param("workspace"))
+                )
+            )
+        {
+            continue;
+        }
+        let mut path = ws(workspace, "");
+        for segment in segments {
+            match segment {
+                PathSegment::Static(word) => {
+                    path.push('/');
+                    path.push_str(word);
+                }
+                _ => panic!("{} names more than its place", route.path()),
+            }
+        }
+        pages.push(path);
+    }
+    pages.sort();
+    pages.dedup();
+    assert!(pages.contains(&ws(workspace, "/settings")), "{pages:?}");
+    pages
+}
+
+/// Every console page sends a signed-out visitor to sign in, and back to it after.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn signed_out_console_pages_send_you_to_sign_in_and_back(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let acme = app.auth.create_workspace(owner, "Acme").await.unwrap().id;
+    let mut pages = workspace_pages(&app.router, acme);
+    pages.push("/new".into());
+    for path in pages {
+        let reply = app.get(&path, None).await;
+        assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT, "{path}");
+        assert_eq!(
+            reply.location(),
+            Some(format!("/auth/login?return_to={}", path.replace('/', "%2F")).as_str()),
+            "{path}"
+        );
+    }
+}
+
+/// A path nothing serves, however deep, is the branded 404 without a sign-in;
+/// signed out, any id in a workspace's place, real, made up or misspelt, is
+/// sent to sign in alike.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn unknown_paths_are_not_found_and_any_workspace_id_asks_for_a_sign_in(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let lab = app.auth.create_workspace(owner, "Lab").await.unwrap().id;
+    // `/favicon.ico` and `/robots.txt` are the app's own; a browser's other
+    // idle requests ask nobody to sign in.
+    for path in [
+        "/apple-touch-icon.png".to_owned(),
+        "/acme/x.y".into(),
+        "/ab/c.d".into(),
+        "/workspaces".into(),
+        "/nope".into(),
+        "/nope/deeper".into(),
+        ws(lab, "/nope"),
+    ] {
+        let reply = app.get(&path, None).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(reply.location(), None, "{path}");
+        assert!(
+            reply.body.contains("Not found") && reply.body.contains("<html"),
+            "{path}"
+        );
+    }
+    let real = lab.to_string();
+    let pages = workspace_pages(&app.router, lab);
+    for id in [
+        real.clone(),
+        WorkspaceId::generate().to_string(),
+        real.to_uppercase(),
+        real.replace('-', ""),
+        "favicon.ico".into(),
+    ] {
+        for page in &pages {
+            let path = page.replace(&real, &id);
+            let reply = app.get(&path, None).await;
+            assert_eq!(reply.status, StatusCode::TEMPORARY_REDIRECT, "{path}");
+            assert_eq!(
+                reply.location(),
+                Some(format!("/auth/login?return_to={}", query_value(&path)).as_str()),
+                "{path}"
+            );
+        }
+    }
+    let owner = app.session(owner).await;
+    // Membership would open the page if transport decoding accepted a second spelling.
+    for alias in [
+        real.to_uppercase(),
+        real.replace('-', ""),
+        format!("urn:uuid:{real}"),
+        real.replacen('-', "%2D", 1),
+    ] {
+        if alias != real {
+            let reply = app.get(&ws(&alias, ""), Some(&owner)).await;
+            assert_workspace_missing(&reply, &alias);
+        }
+    }
+}
+
+/// Every page of a workspace is the branded 404 to a stranger, the same as
+/// for an id nobody holds or one spelled otherwise.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_stranger_gets_the_branded_404_and_nothing_else(pool: PgPool) {
+    let app = app(pool);
+    let (ada, grace) = (app.person("ada").await, app.person("grace").await);
+    let secret = app
+        .auth
+        .create_workspace(ada, "Secret Lab")
+        .await
+        .unwrap()
+        .id;
+    let grace = app.session(grace).await;
+    let real = secret.to_string();
+    for path in workspace_pages(&app.router, secret) {
+        let reply = app.get(&path, Some(&grace)).await;
+        assert_workspace_missing(&reply, &path);
+        assert!(
+            !reply.body.contains("Secret Lab"),
+            "{path}: nothing about the workspace"
+        );
+        for id in [
+            WorkspaceId::generate().to_string(),
+            real.to_uppercase(),
+            real.replace('-', ""),
+        ] {
+            let other = path.replace(&real, &id);
+            let alike = app.get(&other, Some(&grace)).await;
+            assert_eq!(alike.status, reply.status, "{other}");
+            // The path asked for is the request's own: the look's forms return to it.
+            let alike = alike.body.replace(&id, &real);
+            assert_eq!(words(&alike), words(&reply.body), "{other}");
+        }
+    }
+}
+
+fn assert_workspace_missing(reply: &Reply, path: &str) {
+    assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+    assert_eq!(reply.location(), None, "{path}");
+    assert_eq!(reply.header("content-disposition"), None, "{path}");
+    assert!(
+        reply.body.contains("<html") && reply.body.contains("There is nothing at this address"),
+        "{path}"
+    );
+}
+
+/// Every workspace form checks who is asking before acting on its fields.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn workspace_forms_share_the_pages_access_boundary(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Private Lab").await;
+    let real = world.workspace_id.to_string();
+    let item = Uuid::now_v7();
+    let forms = [
+        ("", format!("intent=ask&request={item}&question=Hello")),
+        ("", format!("intent=stop&conversation={item}")),
+        ("", format!("intent=delete&conversation={item}")),
+        (
+            "/members",
+            format!("intent=invite&request={item}&role=member&email=invalid"),
+        ),
+        ("/members", format!("intent=revoke&invite={item}")),
+        ("/members", format!("intent=role&person={item}&role=owner")),
+        ("/members", format!("intent=remove&person={item}")),
+        ("/settings", "intent=rename&name=".into()),
+        ("/settings", "intent=delete&confirm=unused".into()),
+    ];
+    for id in [
+        real.clone(),
+        WorkspaceId::generate().to_string(),
+        real.to_uppercase(),
+        real.replace('-', ""),
+    ] {
+        for (suffix, form) in &forms {
+            let path = ws(&id, suffix);
+            let reply = app.post(&path, Some(&world.outsider_cookie), form).await;
+            assert_workspace_missing(&reply, &path);
+            assert!(!reply.body.contains("Private Lab"), "{path}");
+            let reply = app.post(&path, None, form).await;
+            assert_eq!(reply.status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(
+                reply.location(),
+                Some(format!("/auth/login?return_to={}", query_value(&path)).as_str()),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// The assistant's browser calls use the same workspace boundary as its forms.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn assistant_procedures_check_the_workspace_before_the_conversation(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Private Lab").await;
+    let item = Uuid::now_v7().to_string();
+    let real = world.workspace_id.to_string();
+    for id in [
+        real.clone(),
+        WorkspaceId::generate().to_string(),
+        real.to_uppercase(),
+        real.replace('-', ""),
+    ] {
+        for (path, args) in [
+            (
+                "/console/assistant/ask",
+                format!(r#"["{id}","{item}","","Hello"]"#),
+            ),
+            ("/console/assistant/stop", format!(r#"["{id}","{item}"]"#)),
+            ("/console/assistant/delete", format!(r#"["{id}","{item}"]"#)),
+        ] {
+            let payload = Some(("application/json", args.as_str()));
+            let reply = app
+                .send(
+                    "POST",
+                    path,
+                    &[("origin", BASE), ("cookie", &world.outsider_cookie)],
+                    payload,
+                )
+                .await;
+            assert_workspace_missing(&reply, path);
+            assert!(!reply.body.contains("Private Lab"));
+            let reply = app.send("POST", path, &[("origin", BASE)], payload).await;
+            assert_eq!(reply.status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(
+                reply.location(),
+                Some("/auth/login?return_to=%2F"),
+                "{path}"
+            );
+        }
+    }
+}
+
+/// The window can redraw itself independently of the page that first opened it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_assistant_window_checks_its_workspace_even_when_closed(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Private Lab").await;
+    let path = "/console/assistant";
+    let real = world.workspace_id.to_string();
+    let request = |id: &str, open: bool| {
+        format!(
+            r#"{{"args":[
+            {{"t":"Record","v":{{"workspace":"{id}","workspace_name":"Private Lab","here":"/"}}}},
+            {{"t":"Signal","id":"1","v":{open}}},
+            {{"t":"Signal","id":"2","v":""}},
+            {{"t":"Signal","id":"3","v":false}},
+            {{"t":"Signal","id":"4","v":""}}
+        ]}}"#
+        )
+    };
+    for open in [false, true] {
+        for id in [
+            &real,
+            &WorkspaceId::generate().to_string(),
+            &format!("{{{real}}}"),
+        ] {
+            let body = request(id, open);
+            let json = Some(("application/json", body.as_str()));
+            let reply = app
+                .send(
+                    "POST",
+                    path,
+                    &[("origin", BASE), ("cookie", &world.outsider_cookie)],
+                    json,
+                )
+                .await;
+            assert_workspace_missing(&reply, path);
+            assert!(!reply.body.contains("Private Lab"));
+            let reply = app.send("POST", path, &[("origin", BASE)], json).await;
+            assert_eq!(reply.status, StatusCode::SEE_OTHER);
+            assert_eq!(reply.location(), Some("/auth/login?return_to=%2F"));
+        }
+    }
+    for (id, words) in [(real.as_str(), "Private Lab"), ("", "Open a workspace")] {
+        let body = request(id, true);
+        let reply = app
+            .send(
+                "POST",
+                path,
+                &[("origin", BASE), ("cookie", &world.owner_cookie)],
+                Some(("application/json", body.as_str())),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert!(reply.body.contains(words));
+    }
+}
+
+/// `body`'s words, sorted: a spread's attributes render in no set order, so
+/// two answers are compared by what they hold.
+fn words(body: &str) -> Vec<&str> {
+    let mut words: Vec<_> = body
+        .split(|c: char| c.is_whitespace() || c == '<' || c == '>')
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.sort_unstable();
+    words
+}
+
+/// Home sends a signed-in person to their console, in the workspace made with their account unless they chose another, and shows a visitor the splash.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn home_sends_signed_in_people_into_the_console(pool: PgPool) {
+    let app = app(pool);
+    let (ada, grace) = (app.person("ada").await, app.person("grace").await);
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let ada_cookie = app.session(ada).await;
+    let landed = app.get("/", Some(&ada_cookie)).await;
+    let made = app.default_workspace(ada).await.id;
+    assert_eq!(landed.location(), Some(ws(made, "").as_str()));
+    app.auth.set_home_workspace(ada, Some(lab)).await.unwrap();
+    assert_eq!(
+        app.get("/", Some(&ada_cookie)).await.location(),
+        Some(ws(lab, "").as_str())
+    );
+    let landed = app.get("/", Some(&app.session(grace).await)).await;
+    let made = app.default_workspace(grace).await.id;
+    assert_eq!(landed.location(), Some(ws(made, "").as_str()));
+    let splash = app.get("/", None).await;
+    assert_eq!(splash.status, StatusCode::OK);
+    assert!(splash.body.contains("Sign in"));
+    assert!(splash.body.contains(r#"href="/auth/signup""#));
+    let header = between(&splash.body, "<header", "</header>");
+    assert!(!header.contains("docs-site-menu"));
+    let brand = between(header, r#"aria-label="Telmoni""#, "</a>");
+    assert!(brand.contains("translate(1316.1 0)"), "the full wordmark");
+    assert_eq!(header.matches(r#"aria-label="Primary""#).count(), 2);
+    for nav in header.split(r#"aria-label="Primary""#).skip(1) {
+        let nav = nav.split("</nav>").next().unwrap();
+        let (docs, rest) = nav.split_once(">Docs</a>").unwrap();
+        assert!(docs.contains(r#"href="/docs""#));
+        let (_, rest) = rest.split_once(">GitHub</a>").unwrap();
+        let (plans, _) = rest.split_once(">Plans</a>").unwrap();
+        assert!(plans.contains(r#"href="/plans""#));
+    }
+    let hero = between(&splash.body, "<main", "</main>");
+    let heading = between(hero, "<h1", "</h1>");
+    assert_eq!(between(heading, ">", "<"), "Switch agents ");
+    assert_eq!(element_text(heading, "<span"), "mid-task.");
+    assert!(start_tag(hero, ">Create an account</a>").contains(r#"href="/auth/signup""#));
+    assert!(start_tag(hero, ">Set up the CLI</a>").contains(r#"href="/docs/cli""#));
+    let example = between(hero, "<fieldset", "</fieldset>");
+    for step in ["fix", "handoff", "resume"] {
+        let control = start_tag(example, &format!(r#"id="chat-{step}""#));
+        assert!(control.contains(r#"type="radio""#));
+        assert!(control.contains(&format!(r#"aria-controls="{step}-example""#)));
+        assert_eq!(control.contains(" checked"), step == "handoff");
+        assert!(example.contains(&format!(r#"id="{step}-example""#)));
+    }
+    let footer = between(&splash.body, "<footer", "</footer>");
+    let navigation = between(footer, r#"aria-label="Footer""#, "</nav>");
+    let (docs, rest) = navigation.split_once(">Documentation</a>").unwrap();
+    assert!(docs.contains(r#"href="/docs""#));
+    let (_, rest) = rest.split_once(">GitHub</a>").unwrap();
+    let (plans, _) = rest.split_once(">Plans</a>").unwrap();
+    assert!(plans.contains(r#"href="/plans""#));
+    for field in ["theme", "corners"] {
+        assert!(footer.contains(&format!(r#"data-preference="{field}""#)));
+    }
+}
+
+/// Stale actions report a refusal without exposing another person's resources.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn stale_actions_return_notices_without_exposing_private_resources(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let recipient = app.person("recipient").await;
+    let outsider = app.person("outsider").await;
+    let workspace = app.auth.create_workspace(owner, "Lab").await.unwrap();
+    app.auth
+        .create_invite(
+            owner,
+            workspace.id,
+            Role::Member,
+            Some("recipient@example.com"),
+        )
+        .await
+        .unwrap();
+    let invite = app.auth.my_invites(recipient).await.unwrap()[0].id;
+    app.auth
+        .revoke_invite(owner, workspace.id, invite)
+        .await
+        .unwrap();
+    app.join(workspace.id, recipient, Role::Member).await;
+    app.auth
+        .remove_member(owner, workspace.id, recipient)
+        .await
+        .unwrap();
+    let cookie = app.session(owner).await;
+    let recipient_cookie = app.session(recipient).await;
+    let outsider_cookie = app.session(outsider).await;
+    let members: &str = &ws(workspace.id, "/members");
+    let ended = TokenHash::from([8; 32]);
+    app.live_session(owner, ended, None).await;
+    app.auth
+        .end_session(owner, ended, TokenHash::from([0; 32]))
+        .await
+        .unwrap();
+    for (path, session, form, message) in [
+        (
+            members,
+            &cookie,
+            format!("intent=revoke&invite={invite}"),
+            "That invitation is no longer open.",
+        ),
+        (
+            members,
+            &cookie,
+            format!("intent=remove&person={recipient}"),
+            "That membership is no longer available.",
+        ),
+        (
+            "/settings/notifications",
+            &recipient_cookie,
+            format!("intent=accept_invite&invite={invite}"),
+            "That invitation is no longer available.",
+        ),
+        (
+            "/settings/notifications",
+            &recipient_cookie,
+            format!("intent=decline_invite&invite={invite}"),
+            "That invitation is no longer available.",
+        ),
+        (
+            "/settings/privacy",
+            &cookie,
+            format!("intent=end&session={ended}"),
+            "That session has already ended.",
+        ),
+    ] {
+        let response = app.post(path, Some(session), &form).await;
+        assert_eq!(response.status, StatusCode::OK, "{path}: {form}");
+        assert!(response.body.contains(message), "{path}: missing {message}");
+    }
+    assert_eq!(
+        app.post(
+            members,
+            Some(&outsider_cookie),
+            &format!("intent=revoke&invite={invite}")
+        )
+        .await
+        .status,
+        StatusCode::NOT_FOUND
+    );
+    let private_session = app
+        .auth
+        .sessions(outsider, TokenHash::from([0; 32]))
+        .await
+        .unwrap()[0]
+        .id;
+    let response = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=end&session={private_session}"),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert!(response.body.contains("That session has already ended."));
+    let malformed = app
+        .post("/settings/privacy", Some(&cookie), "intent=end&session=bad")
+        .await;
+    assert_eq!(malformed.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        app.auth
+            .sessions(outsider, TokenHash::from([0; 32]))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Inviting is a panel that shows its link once, keeps it out of caches, and never offers itself to members.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn inviting_is_a_panel_that_shows_its_link_once(pool: PgPool) {
+    const LINK: &str = "data-invite-link=\"\"";
+    const INVITE: &str = "intent=invite&request=00000000-0000-0000-0000-000000000001&email=Grace%40Example.com&role=member";
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let grace = app.person("grace").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let panel: &str = &ws(lab, "/members?create=invite");
+    let link_to_it = format!("href=\"{panel}\"");
+    let token = app
+        .auth
+        .create_invite(ada, lab, Role::Member, None)
+        .await
+        .unwrap();
+    app.auth.accept_invite(grace, &token).await.unwrap();
+    let session = app.session(ada).await;
+
+    let page = app.get(&ws(lab, "/members"), Some(&session)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(!page.body.contains("Invite people"), "no card for it");
+    assert!(page.body.contains(&link_to_it), "a link opens it");
+    assert!(!page.body.contains(PANEL), "closed until asked");
+
+    let open = app.get(panel, Some(&session)).await;
+    assert!(open.body.contains(PANEL));
+    assert!(open.body.contains("name=\"intent\" value=\"invite\""));
+    assert!(!open.body.contains(LINK));
+
+    let made = app.post(panel, Some(&session), INVITE).await;
+    assert_eq!(made.status, StatusCode::OK);
+    assert!(made.body.contains(PANEL), "still open");
+    assert!(made.body.contains(LINK), "the link, once");
+    assert_eq!(
+        made.cache_control(),
+        Some(NO_STORE),
+        "a bearer link is kept out of caches"
+    );
+    assert!(
+        made.body
+            .contains("Mail isn't set up here: send this link to grace@example.com yourself."),
+        "named as stored, not as typed"
+    );
+    assert!(made.body.contains("Invitation created"));
+    assert!(made.body.contains(">Done</a>"));
+    assert!(!made.body.contains("id=\"invite-email\""));
+    assert!(!made.body.contains("id=\"invite-role\""));
+    assert!(!made.body.contains("name=\"intent\" value=\"invite\""));
+
+    let replay = app.post(panel, Some(&session), INVITE).await;
+    assert!(replay.body.contains("already created"));
+    assert!(!replay.body.contains(LINK));
+    assert_eq!(
+        app.auth
+            .members(ada, lab, "", ALL)
+            .await
+            .unwrap()
+            .invites
+            .len(),
+        1
+    );
+
+    let later = app.get(&ws(lab, "/members"), Some(&session)).await;
+    assert!(!later.body.contains(LINK), "never again");
+    assert!(later.body.contains("Pending invitations"));
+    assert!(later.body.contains("Invitation to grace@example.com"));
+
+    let refused = app
+        .post(
+            panel,
+            Some(&session),
+            "intent=invite&request=00000000-0000-0000-0000-000000000002&email=not-an-address&role=member",
+        )
+        .await;
+    assert!(refused.body.contains(PANEL));
+    assert_eq!(
+        refused.body.matches("role=\"alert\"").count(),
+        1,
+        "said once, in the panel"
+    );
+    assert!(refused.body.contains("That is not an email address."));
+
+    let member = app.session(grace).await;
+    let theirs = app.get(panel, Some(&member)).await;
+    assert!(!theirs.body.contains(PANEL), "a member may not invite");
+    assert!(!theirs.body.contains(&link_to_it), "nor is offered it");
+}
+
+/// The mail goes to the address as stored, and the panel says whether it went, didn't, or may not have.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_invitation_is_mailed_as_stored_and_says_what_became_of_it(pool: PgPool) {
+    let mail = Arc::new(Recording {
+        sent_to: Mutex::default(),
+        outcomes: Mutex::new(vec![
+            Ok(()),
+            Err(MailError::Refused {
+                reason: "it was refused",
+                code: Some(550),
+            }),
+            Err(MailError::Uncertain {
+                reason: "it timed out",
+            }),
+            Err(MailError::Misconfigured {
+                reason: "its login was refused",
+                code: Some(535),
+            }),
+        ]),
+    });
+    let app = App::with(
+        auth(&pool),
+        pool,
+        Extras {
+            mail: Some(Mailer::new(mail.clone())),
+            ..Extras::default()
+        },
+    );
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let session = app.session(ada).await;
+    for (request, typed, said) in [
+        (1, "Grace%40Example.com", "Sent to grace@example.com."),
+        (
+            2,
+            "lin%40example.com",
+            "The mail didn't go: send this link to lin@example.com yourself.",
+        ),
+        (
+            3,
+            "kay%40example.com",
+            "The mail to kay@example.com may not have gone",
+        ),
+        (
+            4,
+            "max%40example.com",
+            "The mail didn't go: send this link to max@example.com yourself.",
+        ),
+    ] {
+        let made = app
+            .post(
+                &ws(lab, "/members?create=invite"),
+                Some(&session),
+                &format!(
+                    "intent=invite&request=00000000-0000-0000-0000-00000000000{request}&email={typed}&role=member"
+                ),
+            )
+            .await;
+        assert!(made.body.contains(said), "{said}");
+    }
+    assert_eq!(
+        *mail.sent_to.lock().unwrap(),
+        [
+            "grace@example.com",
+            "lin@example.com",
+            "kay@example.com",
+            "max@example.com"
+        ]
+    );
+}
+
+/// The rail leads with the workspace's dashboard, then its agents' pages and the pages that run it, each under its heading; Settings' own rail needs none.
+/// The page being served, and only it, is marked current, whatever panel is open over it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_rail_names_whose_pages_it_lists(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let session = app.session(ada).await;
+    let rail = |body: &str| between(body, "aria-label=\"Main\"", "</nav>").to_owned();
+    // The current row, its whole link: its handler's `=>` ends no tag here.
+    let current = |rail: &str, path: &str| {
+        assert_eq!(rail.matches("aria-current=\"page\"").count(), 1, "{path}");
+        let at = rail.find("aria-current=\"page\"").unwrap();
+        let open = rail[..at].rfind("<a ").unwrap();
+        let row = &rail[open..at + rail[at..].find("</a>").unwrap()];
+        assert!(row.contains(&format!("href=\"{path}\"")), "{path}: {row}");
+    };
+    for (asked, path) in [
+        ("", ""),
+        ("/members", "/members"),
+        ("/memory", "/memory"),
+        ("/members?create=invite", "/members"),
+        ("/settings", "/settings"),
+    ] {
+        let (asked, path) = (ws(lab, asked), ws(lab, path));
+        let page = app.get(&asked, Some(&session)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        let rail = rail(&page.body);
+        current(&rail, &path);
+        let at = |what: &str| {
+            rail.find(what)
+                .unwrap_or_else(|| panic!("{path}: {what} in {rail}"))
+        };
+        let order = [
+            at(&format!("href=\"{}\"", ws(lab, ""))),
+            at(">Agents</p>"),
+            at(&ws(lab, "/memory")),
+            at(&ws(lab, "/evaluations")),
+            at(&ws(lab, "/clients")),
+            at(&ws(lab, "/guard")),
+            at(">Manage</p>"),
+            at(&ws(lab, "/members")),
+            at(&ws(lab, "/settings")),
+        ];
+        assert!(order.is_sorted(), "{path}: {rail}");
+        assert!(!rail.contains(">Workspace</p>"), "{path}");
+    }
+    let settings = app.get("/settings/account", Some(&session)).await;
+    let rail = rail(&settings.body);
+    assert!(start_tag(&rail, r#"data-key="b""#).contains(r#"href="/""#));
+    assert!(between(&rail, r#"data-key="b""#, "</a>").contains(">Console</span>"));
+    assert!(rail.contains("Notifications"), "its own rail is there");
+    current(&rail, "/settings/account");
+    assert!(!rail.contains(">Agents</p>") && !rail.contains(">Manage</p>"));
+}
+
+/// The Settings row is its owner's and admins', as the page is: a member has
+/// neither.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_settings_row_is_its_owners_and_admins(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Lab").await;
+    let settings = ws(world.workspace_id, "/settings");
+    let link = format!(r#"href="{settings}""#);
+    let rail_for = async |cookie: &str| {
+        let page = app.get(&ws(world.workspace_id, ""), Some(cookie)).await;
+        between(&page.body, "aria-label=\"Main\"", "</nav>").to_owned()
+    };
+    assert!(rail_for(&world.owner_cookie).await.contains(&link));
+    let rail = rail_for(&world.member_cookie).await;
+    assert!(!rail.contains(&link), "{rail}");
+    assert_eq!(
+        app.get(&settings, Some(&world.member_cookie)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The account menu's Appearance row opens the look's switches, the theme's
+/// and the corners', the only ones on a console page, with the saved choices
+/// pressed; the sidebar holds none.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_account_menu_holds_the_look_switches(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let session = app.session(ada).await;
+    let saved = format!("{session}; telmoni_theme=dark; telmoni_corners=sharp");
+    let console = app.get(&ws(lab, ""), Some(&saved)).await;
+    assert_eq!(console.status, StatusCode::OK);
+    let sidebar = between(&console.body, r#"id="console-sidebar""#, "</aside>");
+    assert!(!sidebar.contains("data-preference"));
+    let menu = between(&console.body, r#"id="account-menu""#, "Sign out");
+    assert!(menu.contains(r#"popovertarget="appearance-menu""#));
+    let submenu = menu.split_once(r#"id="appearance-menu""#).unwrap().1;
+    for (field, value, pressed) in [
+        ("theme", "system", false),
+        ("theme", "light", false),
+        ("theme", "dark", true),
+        ("corners", "rounded", false),
+        ("corners", "sharp", true),
+    ] {
+        let form = between(submenu, &format!(r#"data-preference="{field}""#), "</form>");
+        let button = form
+            .split("<button")
+            .find(|button| button.contains(&format!(r#"value="{value}""#)))
+            .unwrap_or_else(|| panic!("no {value} {field} in the submenu"));
+        assert!(
+            button.contains(&format!(r#"aria-pressed="{pressed}""#)),
+            "{field} {value}"
+        );
+    }
+    for field in ["theme", "corners"] {
+        let form = format!(r#"data-preference="{field}""#);
+        assert_eq!(console.body.matches(&form).count(), 1, "{field}");
+    }
+}
+
+/// The account menu's Home page link opens the splash, still signed in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn account_menu_home_opens_the_splash_without_ending_the_session(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let session = app.session(ada).await;
+    let console = app.get(&ws(lab, ""), Some(&session)).await;
+    assert_eq!(console.status, StatusCode::OK);
+    let home = between(&console.body, "id=\"account-menu\"", "Home page")
+        .rsplit("<a ")
+        .next()
+        .unwrap();
+    let href = between(home, "href=\"", "\"");
+    let splash = app.get(href, Some(&session)).await;
+    assert_eq!(splash.status, StatusCode::OK);
+    assert!(splash.location().is_none());
+    assert!(splash.body.contains("theme-paper"));
+    assert!(!splash.body.contains("id=\"console-main\""));
+    let hero = between(&splash.body, "<main", "</main>");
+    assert!(start_tag(hero, ">Open console</a>").contains(r#"href="/""#));
+    let header = between(&splash.body, "<header", "</header>");
+    assert_eq!(header.matches("aria-label=\"Primary\"").count(), 2);
+    for navigation in header.split("aria-label=\"Primary\"").skip(1) {
+        let navigation = navigation.split("</nav>").next().unwrap();
+        assert!(navigation.contains("Console"));
+        assert!(navigation.contains(r#"href="/""#));
+        let sign_out = between(navigation, "<form ", "</form>");
+        assert!(sign_out.contains(r#"method="post""#));
+        assert!(sign_out.contains(r#"action="/auth/logout""#));
+        assert!(sign_out.contains("Sign out"));
+        assert!(!navigation.contains(r#"href="/auth/login""#));
+        assert!(!navigation.contains(r#"href="/auth/signup""#));
+    }
+    assert!(
+        splash
+            .cookies()
+            .all(|cookie| !cookie.starts_with("__Host-telmoni_session="))
+    );
+    let landed = app.get("/", Some(&session)).await;
+    assert_eq!(
+        landed.location(),
+        Some(ws(app.default_workspace(ada).await.id, "").as_str()),
+        "the workspace made with the account"
+    );
+    let logout = app.post("/auth/logout", Some(&session), "").await;
+    assert_eq!(logout.status, StatusCode::SEE_OTHER);
+    assert_eq!(logout.location(), Some("/"));
+    let signed_out = app.get(href, Some(&session)).await;
+    assert_eq!(signed_out.status, StatusCode::OK);
+    let header = between(&signed_out.body, "<header", "</header>");
+    assert_eq!(header.matches("aria-label=\"Primary\"").count(), 2);
+    for navigation in header.split("aria-label=\"Primary\"").skip(1) {
+        let navigation = navigation.split("</nav>").next().unwrap();
+        assert!(!navigation.contains("Console"));
+        assert!(!navigation.contains("Sign out"));
+        assert!(!navigation.contains(r#"action="/auth/logout""#));
+        assert!(navigation.contains(r#"href="/auth/login""#));
+        assert!(navigation.contains(r#"href="/auth/signup""#));
+    }
+}
+
+/// The splash, asked for, makes no workspace for a signed-in person who has none.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_splash_provisions_nothing(pool: PgPool) {
+    let app = app(pool);
+    let grace = app.person("grace").await;
+    let session = app.session(grace).await;
+    let splash = app.get("/?splash=true", Some(&session)).await;
+    assert_eq!(splash.status, StatusCode::OK);
+    assert!(splash.location().is_none());
+    let workspaces: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(workspaces, 0);
+}
+
+/// A visitor can still read the public splash when their session cannot be checked.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_public_splash_survives_a_failed_session_lookup(pool: PgPool) {
+    let app = app(pool.clone());
+    let person = app.person("visitor").await;
+    let session = app.session(person).await;
+    pool.close().await;
+    let splash = app.get("/?splash=true", Some(&session)).await;
+    assert_eq!(splash.status, StatusCode::OK);
+    let hero = between(&splash.body, "<main", "</main>");
+    assert!(start_tag(hero, ">Create an account</a>").contains(r#"href="/auth/signup""#));
+}
+
+/// Sign-in and sign-up open the provider's matching screens, and a signed-in person may sign in again.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn sign_up_opens_the_providers_sign_up_screen(pool: PgPool) {
+    let app = app_signing_in(pool, Arc::new(Screens));
+    for (path, screen) in [("/auth/login", "SignIn"), ("/auth/signup", "SignUp")] {
+        let reply = app.get(path, None).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER, "{path}");
+        let location = reply.location().unwrap();
+        assert!(
+            location.ends_with(&format!("&screen={screen}")),
+            "{path} went to {location}"
+        );
+    }
+    assert!(
+        app.get("/auth/signup?email=ada%40example.com", None)
+            .await
+            .location()
+            .unwrap()
+            .ends_with("&email=ada@example.com")
+    );
+    assert!(
+        !app.get("/auth/signup?email=invalid", None)
+            .await
+            .location()
+            .unwrap()
+            .contains("&email=")
+    );
+    assert!(
+        !app.get("/auth/login?email=ada%40example.com", None)
+            .await
+            .location()
+            .unwrap()
+            .contains("&email=")
+    );
+    // Signed in, a sign-in comes straight back, unless it is asked for again:
+    // the session warning's way to a fresh session before this one ends.
+    let session = app.session(app.person("renewing").await).await;
+    let back = app
+        .get("/auth/login?return_to=%2Fnew", Some(&session))
+        .await;
+    assert_eq!(back.location(), Some("/new"));
+    let again = app
+        .get("/auth/login?return_to=%2Fnew&again=true", Some(&session))
+        .await;
+    assert_eq!(again.status, StatusCode::SEE_OTHER);
+    assert!(
+        again.location().unwrap().ends_with("&screen=SignIn"),
+        "on to the provider"
+    );
+    let console = app.get("/new", Some(&session)).await.body;
+    assert!(
+        console.contains("href=\"/auth/login?return_to=%2Fnew&amp;again=true\""),
+        "the warning's link signs in again"
+    );
+}
+
+/// Sign-in and sign-up share one limit, and a signed-in person skips the provider.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn sign_in_entry_limits_are_shared_and_signed_in_people_skip_the_provider(pool: PgPool) {
+    let app = app_signing_in(pool, Arc::new(Screens));
+    for i in 0..60 {
+        let path = if i % 2 == 0 {
+            "/auth/login"
+        } else {
+            "/auth/signup"
+        };
+        let reply = app.get(path, None).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        assert_eq!(reply.cache_control(), Some(NO_STORE));
+    }
+    let limited = app.get("/auth/signup", None).await;
+    assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        limited
+            .header("retry-after")
+            .unwrap()
+            .parse::<u8>()
+            .unwrap()
+            <= 60
+    );
+    let who = app.person("returning").await;
+    let session = app.session(who).await;
+    for path in [
+        "/auth/signup?return_to=%2Fnew",
+        "/auth/login?return_to=%2Fnew",
+    ] {
+        assert_eq!(app.get(path, Some(&session)).await.location(), Some("/new"));
+    }
+    assert_eq!(
+        app.get("/auth/signup?return_to=%2F%2Fevil.test", Some(&session))
+            .await
+            .location(),
+        Some("/")
+    );
+    assert_eq!(
+        app.get("/auth/callback?code=stale&state=stale", Some(&session))
+            .await
+            .location(),
+        Some("/")
+    );
+    let state = app
+        .auth
+        .begin_login(Screen::SignIn, None)
+        .await
+        .unwrap()
+        .state;
+    let cookie = format!("{session}; telmoni_login={state}:%2Fsettings%2Fnotifications");
+    assert_eq!(
+        app.get(
+            &format!("/auth/callback?error=access_denied&state={state}"),
+            Some(&cookie)
+        )
+        .await
+        .location(),
+        Some("/settings/notifications")
+    );
+    assert!(
+        app.auth.workspaces(who).await.unwrap().is_empty(),
+        "entry redirects do not initialize the console"
+    );
+}
+
+/// Without a provider, sign-in says to try again in a minute.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn unavailable_sign_in_has_a_retry_response(pool: PgPool) {
+    let app = app(pool);
+    let reply = app.get("/auth/signup", None).await;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply.header("retry-after"), Some("60"));
+}
+
+/// Settings → Workspaces lists each workspace the person belongs to with their role; anyone but its owner leaves from there and comes back to it, and the switcher links to it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_workspaces_page_lists_every_membership_and_lets_a_member_leave(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Lab").await;
+    let lab = world.workspace_id;
+    let tag = format!("data-workspace=\"{lab}\"");
+    let row = |body: &str| between(body, &tag, "</li>").to_owned();
+    let settings = ws(lab, "/settings");
+    let leave = format!("intent=leave&workspace={lab}");
+    let page = app
+        .get("/settings/workspaces", Some(&world.member_cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    let theirs = row(&page.body);
+    assert!(
+        theirs.contains("data-role=\"member\"") && theirs.contains("Leave"),
+        "{theirs}"
+    );
+    // Its id is shown, as the CLI takes it, and is what Leave sends.
+    assert!(
+        theirs.contains(&format!(">{lab}</code>"))
+            && theirs.contains(&format!(r#"name="workspace" value="{lab}""#)),
+        "{theirs}"
+    );
+    assert!(!theirs.contains(&settings), "{theirs}");
+    let owners = app
+        .get("/settings/workspaces", Some(&world.owner_cookie))
+        .await;
+    let owned = row(&owners.body);
+    assert!(
+        owned.contains("data-role=\"owner\"")
+            && owned.contains(&settings)
+            && !owned.contains("Leave"),
+        "{owned}"
+    );
+    let refused = app
+        .post("/settings/workspaces", Some(&world.owner_cookie), &leave)
+        .await;
+    assert!(
+        refused.body.contains("The owner cannot leave"),
+        "{}",
+        refused.body
+    );
+    let left = app
+        .post("/settings/workspaces", Some(&world.member_cookie), &leave)
+        .await;
+    assert_eq!(left.status, StatusCode::SEE_OTHER);
+    assert_eq!(left.location(), Some("/settings/workspaces"));
+    let after = app
+        .get("/settings/workspaces", Some(&world.member_cookie))
+        .await;
+    assert!(!after.body.contains(&tag));
+    let console = app.get(&ws(lab, ""), Some(&world.owner_cookie)).await;
+    // On a workspace's page the switcher is the one way there.
+    assert!(
+        console.body.contains("Manage workspaces")
+            && console.body.contains("href=\"/settings/workspaces\"")
+    );
+    let switcher = between(&console.body, r#"id="workspace-menu""#, "Manage workspaces");
+    assert!(
+        switcher.contains(&format!(r#"href="{}""#, ws(lab, ""))),
+        "{switcher}"
+    );
+}
+
+/// The agents' pages say they hold nothing yet, to any member; a stranger is not told the workspace exists.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_agents_pages_are_every_members_and_hold_nothing_yet(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Lab").await;
+    let stranger = app.person("stranger").await;
+    let stranger = app.session(stranger).await;
+    for (page, title) in [
+        ("/memory", "Memory"),
+        ("/evaluations", "Evaluations"),
+        ("/clients", "Clients"),
+        ("/guard", "Guard"),
+    ] {
+        let path = ws(world.workspace_id, page);
+        let page = app.get(&path, Some(&world.member_cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert!(page.body.contains(&format!(">{title}</h1>")), "{path}");
+        assert!(page.body.contains("Nothing here yet."), "{path}");
+        assert!(page.body.contains("This page will hold"), "{path}");
+        let hidden = app.get(&path, Some(&stranger)).await;
+        assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// Each console page's title names it and where it is, and keeps it out of search engines.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn pages_are_titled_by_what_they_show(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let ada = app.session(ada).await;
+    for (path, title) in [
+        ("/new".to_owned(), "Create a workspace · Telmoni"),
+        (ws(lab, ""), "Lab · Telmoni"),
+        (ws(lab, "/memory"), "Memory · Lab · Telmoni"),
+        (ws(lab, "/evaluations"), "Evaluations · Lab · Telmoni"),
+        (ws(lab, "/clients"), "Clients · Lab · Telmoni"),
+        (ws(lab, "/guard"), "Guard · Lab · Telmoni"),
+        (ws(lab, "/members"), "Members · Lab · Telmoni"),
+        (ws(lab, "/audit-log"), "Audit log · Lab · Telmoni"),
+        (ws(lab, "/usage"), "Usage · Lab · Telmoni"),
+        (ws(lab, "/settings"), "Settings · Lab · Telmoni"),
+    ] {
+        let body = app.get(&path, Some(&ada)).await.body;
+        assert!(body.contains(&format!("<title>{title}</title>")), "{path}");
+        assert!(
+            body.contains("noindex"),
+            "{path}: console pages stay out of search engines"
+        );
+    }
+}
+
+/// A refused form comes back in place, with what was typed in it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_refused_form_comes_back_in_place_with_what_was_typed(pool: PgPool) {
+    let app = app(pool);
+    let founder = app.person("ada").await;
+    let ada = app.session(founder).await;
+    let typed = "x".repeat(MAX_LEN + 1);
+    let reply = app
+        .post(
+            "/new",
+            Some(&ada),
+            &format!("name={typed}&request={}", Uuid::now_v7()),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "re-rendered, not redirected");
+    assert!(
+        reply
+            .body
+            .contains(&format!("A name may be at most {MAX_LEN} characters."))
+    );
+    assert!(
+        reply.body.contains(&format!("value=\"{typed}\"")),
+        "the field keeps its value"
+    );
+
+    let form = format!("name=Acme&request={}", Uuid::now_v7());
+    let made = app.post("/new", Some(&ada), &form).await;
+    assert_eq!(made.status, StatusCode::SEE_OTHER);
+    let acme = app
+        .auth
+        .workspaces(founder)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.name == "Acme")
+        .unwrap()
+        .id;
+    assert_eq!(made.location(), Some(ws(acme, "").as_str()));
+    // The same form sent again founds nothing more, and goes to what it founded.
+    let again = app.post("/new", Some(&ada), &form).await;
+    assert_eq!(again.location(), Some(ws(acme, "").as_str()));
+    let workspaces = app.auth.workspaces(founder).await.unwrap();
+    assert_eq!(workspaces.iter().filter(|w| w.name == "Acme").count(), 1);
+}
+
+/// Every answer names its own request once, a refused form shown again included.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn every_answer_names_its_request_once(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let ada = app.session(ada).await;
+    let page = app.get("/docs", None).await;
+    let refused = app
+        .post(
+            "/new",
+            Some(&ada),
+            &format!(
+                "name={}&request={}",
+                "x".repeat(MAX_LEN + 1),
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+    assert!(
+        refused
+            .body
+            .contains(&format!("A name may be at most {MAX_LEN} characters."))
+    );
+    let missing = app.get("/acme/x.y", None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let mut ids = Vec::new();
+    for (what, reply) in [
+        ("a page", &page),
+        ("a refused form", &refused),
+        ("a 404", &missing),
+    ] {
+        let named: Vec<_> = reply
+            .headers
+            .get_all("x-request-id")
+            .iter()
+            .map(|id| id.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(named.len(), 1, "{what}: {named:?}");
+        assert!(Uuid::parse_str(&named[0]).is_ok(), "{what}: {named:?}");
+        ids.extend(named);
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "an id of its own for each request");
+}
+
+/// A member's forged rename finds no settings page, and changes nothing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_members_forged_rename_finds_nothing(pool: PgPool) {
+    let app = app(pool);
+    let (ada, linus) = (app.person("ada").await, app.person("linus").await);
+    let workspace = app.auth.create_workspace(ada, "Lab").await.unwrap();
+    app.join(workspace.id, linus, Role::Member).await;
+    let cookie = app.session(linus).await;
+    let path: &str = &ws(workspace.id, "/settings");
+    let reply = app
+        .post(path, Some(&cookie), "intent=rename&name=Mine")
+        .await;
+    assert_workspace_missing(&reply, path);
+    assert_eq!(
+        app.auth.workspace(ada, workspace.id).await.unwrap().name,
+        "Lab"
+    );
+}
+
+/// A form with an unknown intent, a malformed value or a missing field is a bad request.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_unknown_action_does_not_parse(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let ada = app.session(ada).await;
+    assert_eq!(
+        app.post(&ws(lab, "/members"), Some(&ada), "intent=explode")
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.post(
+            &ws(lab, "/members"),
+            Some(&ada),
+            "intent=role&person=not-a-uuid&role=admin"
+        )
+        .await
+        .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        app.post(&ws(lab, "/settings"), Some(&ada), "intent=rename")
+            .await
+            .status,
+        StatusCode::BAD_REQUEST,
+        "a field missing"
+    );
+}
+
+/// Signing out is a POST: a link's GET only asks, and ends nothing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn sign_out_is_post_only(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let page = app.get("/auth/logout", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK, "a GET only asks");
+    assert!(page.body.contains("Sign out?"));
+    assert!(!page.cookies().any(|c| c.contains("telmoni_session=;")));
+    assert_eq!(
+        app.get("/new", Some(&cookie)).await.status,
+        StatusCode::OK,
+        "still signed in after the GET"
+    );
+    assert_eq!(
+        app.get("/auth/logout", None).await.location(),
+        Some("/"),
+        "nobody to sign out"
+    );
+    let malformed = app
+        .post("/auth/logout", Some("__Host-telmoni_session=malformed"), "")
+        .await;
+    assert_eq!(malformed.status, StatusCode::SEE_OTHER);
+    assert!(
+        malformed
+            .cookies()
+            .any(|c| c.starts_with("__Host-telmoni_session=;"))
+    );
+}
+
+/// A sign-out the database cannot record keeps the cookie, so it can be tried again.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_failed_sign_out_keeps_the_cookie(pool: PgPool) {
+    let app = app(pool.clone());
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    pool.close().await;
+    let out = app.post("/auth/logout", Some(&cookie), "").await;
+    assert_eq!(out.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        !out.cookies().any(|c| c.contains("telmoni_session")),
+        "the cookie stays for another try"
+    );
+}
+
+/// Preferences are saved in cookies, rendered on the server, and never send anyone off the site.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn preferences_are_saved_and_never_redirect_off_site(pool: PgPool) {
+    let app = app(pool);
+    let reply = app
+        .post("/preferences", None, "theme=dark&return_to=%2Fnew")
+        .await;
+    assert_eq!(
+        (reply.status, reply.location()),
+        (StatusCode::SEE_OTHER, Some("/new"))
+    );
+    assert!(reply.cookie("telmoni_theme") == Some("telmoni_theme=dark"));
+    for evil in [
+        "%2F%2Fevil.example",
+        "https%3A%2F%2Fevil.example",
+        "%2F%5Cevil.example",
+    ] {
+        let reply = app
+            .post(
+                "/preferences",
+                None,
+                &format!("corners=sharp&return_to={evil}"),
+            )
+            .await;
+        assert_eq!(reply.location(), Some("/"), "{evil}");
+    }
+    let dark = app
+        .get("/", Some("telmoni_theme=dark; telmoni_corners=sharp"))
+        .await;
+    assert!(
+        dark.body.contains(r#"class="font-sans dark theme-sharp""#),
+        "rendered on the server"
+    );
+}
+
+/// The browser procedure persists a supported preference and refuses an unknown choice.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_preference_procedure_saves_only_offered_choices(pool: PgPool) {
+    let app = app(pool);
+    for (args, status, cookie) in [
+        (
+            r#"["theme","dark"]"#,
+            StatusCode::OK,
+            Some("telmoni_theme=dark"),
+        ),
+        (r#"["theme","invalid"]"#, StatusCode::BAD_REQUEST, None),
+    ] {
+        let reply = app
+            .send(
+                "POST",
+                "/preferences/remember",
+                &[("origin", BASE)],
+                Some(("application/json", args)),
+            )
+            .await;
+        assert_eq!(reply.status, status);
+        assert_eq!(reply.cookie("telmoni_theme"), cookie);
+    }
+}
+
+/// A form posted from another site is refused.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_cross_site_post_is_refused(pool: PgPool) {
+    let app = app(pool);
+    let reply = app
+        .post_from("https://evil.example", "/preferences", None, "theme=dark")
+        .await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+}
+
+/// A callback this browser did not start is refused, and the refusal says why.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_callback_this_browser_did_not_start_is_refused(pool: PgPool) {
+    let app = app(pool);
+    let reply = app.get("/auth/callback?code=x&state=anything", None).await;
+    assert_eq!(reply.location(), Some("/auth/login?return_to=%2F"));
+    let reply = app
+        .get(
+            "/auth/callback?code=x&state=anything",
+            Some("telmoni_login=different"),
+        )
+        .await;
+    assert_eq!(reply.location(), Some("/auth/refused"));
+    let flash = reply.cookie("telmoni_flash").unwrap();
+    let page = app.get("/auth/refused", Some(flash)).await;
+    assert!(page.body.contains("not started in this browser"));
+}
+
+/// Sign out of all devices leaves through this browser's provider sign-out, and says when the provider left the others unconfirmed.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn signing_out_everywhere_goes_through_the_provider_and_says_what_it_could_not_end(
+    pool: PgPool,
+) {
+    let app = app_signing_in(pool, Arc::new(SigningUp));
+    let person = app.person("owner").await;
+    for (current, leaves_to) in [
+        (Some("remote-current"), "https://provider.test/logout"),
+        (None, "/"),
+    ] {
+        let cookie = app.session_through(person, current).await;
+        app.session_through(person, Some("remote-elsewhere")).await;
+        let reply = app
+            .post("/settings/privacy", Some(&cookie), "intent=end_all")
+            .await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        assert_eq!(reply.location(), Some(leaves_to));
+        assert!(
+            reply.flashed(
+                "The Telmoni sessions ended, but the identity provider could not confirm sign-out. Sign out at your identity provider too."
+            ),
+            "{leaves_to}"
+        );
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "{leaves_to}");
+    }
+}
+
+/// Deleting an account signs out at the provider that signed this session in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn account_deletion_redirects_through_the_current_provider(pool: PgPool) {
+    let app = app_signing_in(pool, Arc::new(SigningUp));
+    let person = app.person("owner").await;
+    let cookie = app.session_through(person, Some("remote-fixture")).await;
+    let reply = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            "intent=delete&confirm=delete",
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    assert_eq!(reply.location(), Some("https://provider.test/logout"));
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM persons WHERE id = $1)")
+        .bind(person.0)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(!exists);
+}
+
+/// A sign-up's callback provisions one workspace, opens its console, and keeps where it was going.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn signup_callback_opens_the_provisioned_console_and_preserves_destinations(pool: PgPool) {
+    let app = app_signing_in(pool, Arc::new(SigningUp));
+    for (destination, expected) in [
+        (None, "/"),
+        (Some("/new"), "/new"),
+        (Some("/invite/example-token"), "/invite/example-token"),
+        (Some("//evil.example"), "/"),
+    ] {
+        let entry = destination.map_or_else(
+            || "/auth/signup".to_owned(),
+            |to| format!("/auth/signup?return_to={}", to.replace('/', "%2F")),
+        );
+        let (state, cookie) = begun(&app.get(&entry, None).await);
+        let callback = format!("/auth/callback?code=success&state={state}");
+        let reply = app.get(&callback, Some(&cookie)).await;
+        assert_eq!(reply.status, StatusCode::SEE_OTHER);
+        assert_eq!(reply.location(), Some(expected));
+        assert!(
+            reply.cookies().any(|cookie| {
+                cookie.starts_with("telmoni_login=;")
+                    && cookie.split("; ").any(|field| field == "Path=/auth")
+                    && cookie.split("; ").any(|field| field == "Max-Age=0")
+            }),
+            "the callback must expire the browser's attempt cookie"
+        );
+        let session = reply
+            .cookies()
+            .find(|c| c.starts_with("__Host-telmoni_session="))
+            .unwrap();
+        assert!(session.contains("HttpOnly"));
+        let session = session.split(';').next().unwrap();
+        let home = app.get("/", Some(session)).await;
+        let (id, name): (Uuid, String) = sqlx::query_as("SELECT id, name FROM workspaces")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        let provisioned = ws(WorkspaceId(id), "");
+        assert_eq!(home.location(), Some(provisioned.as_str()));
+        let console = app.get(&provisioned, Some(session)).await;
+        assert_eq!(console.status, StatusCode::OK);
+        assert!(
+            console
+                .body
+                .contains(&format!("<title>{name} · Telmoni</title>"))
+        );
+        assert_eq!(app.get("/new", Some(session)).await.status, StatusCode::OK);
+        let replay = app.get(&callback, Some(&cookie)).await;
+        assert_eq!(replay.location(), Some("/auth/refused"));
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM workspaces),
+                (SELECT count(*) FROM workspaces WHERE is_default),
+                (SELECT count(*) FROM workspace_members WHERE role = 'owner')",
+    )
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1));
+    let actions: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM audit_events ORDER BY action")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(actions, ["member.created", "workspace.created"]);
+}
+
+/// The sign-in a reply began: the `state` its provider address names, and
+/// the attempt cookie the browser was handed.
+fn begun(reply: &Reply) -> (String, String) {
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let state = reply
+        .location()
+        .and_then(|url| url.split_once("state="))
+        .map(|(_, rest)| rest.split('&').next().unwrap().to_owned())
+        .expect("a provider address naming the state");
+    let cookie = reply.cookie("telmoni_login").expect("an attempt cookie");
+    assert!(
+        reply
+            .cookies()
+            .any(|whole| whole.starts_with(cookie) && whole.contains("HttpOnly")),
+        "the attempt cookie is the server's alone"
+    );
+    (state, cookie.to_owned())
+}
+
+/// A signed-out invitee comes back to their invitation from the attempt
+/// cookie of the browser that began the sign-in, on success and cancellation;
+/// the stored attempt never holds the token, and no other cookie redirects.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_invitation_destination_stays_in_the_browser_that_began_the_sign_in(pool: PgPool) {
+    let app = app_signing_in(pool, Arc::new(SigningUp));
+    let owner = app.person("owner").await;
+    let workspace = app.auth.create_workspace(owner, "Owner").await.unwrap();
+    let token = app
+        .auth
+        .create_invite(owner, workspace.id, Role::Member, None)
+        .await
+        .unwrap();
+    let invitation = format!("/invite/{token}");
+    let stored = async || -> (i64, String) {
+        sqlx::query_as(
+            "SELECT count(*), coalesce(string_agg(row_to_json(a)::text, ' '), '')
+             FROM login_attempts a",
+        )
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+    };
+
+    // Signed out, the invitation sends the browser to sign in and back.
+    let entry = app.get(&invitation, None).await;
+    let entry = entry.location().expect("on to sign-in").to_owned();
+    assert!(entry.starts_with("/auth/login?return_to="), "{entry}");
+    let (state, cookie) = begun(&app.get(&entry, None).await);
+    let (attempts, rows) = stored().await;
+    assert_eq!(attempts, 1);
+    assert!(rows.contains(&state), "the attempt is stored by its state");
+    assert!(!rows.contains(&token), "the token reached the database");
+    let columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_name = 'login_attempts' ORDER BY column_name",
+    )
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(columns, ["expires_at", "nonce", "pkce_verifier", "state"]);
+
+    // No attempt cookie: nothing is exchanged, and nothing names the invitation.
+    let callback = format!("/auth/callback?code=success&state={state}");
+    let missing = app.get(&callback, None).await;
+    assert_eq!(missing.location(), Some("/auth/login?return_to=%2F"));
+    assert_eq!(missing.cookie("__Host-telmoni_session"), None);
+
+    // Another attempt's cookie, even one forged to name the invitation, is
+    // refused before the attempt is spent.
+    let (other, other_cookie) = begun(&app.get("/auth/login", None).await);
+    let forged = format!("telmoni_login={other}:{}", invitation.replace('/', "%2F"));
+    for mismatched in [other_cookie.as_str(), forged.as_str()] {
+        let refused = app.get(&callback, Some(mismatched)).await;
+        assert_eq!(refused.location(), Some("/auth/refused"), "{mismatched}");
+        assert_eq!(refused.cookie("__Host-telmoni_session"), None);
+    }
+    assert_eq!(stored().await.0, 2, "a refused callback spends no attempt");
+
+    // The browser that began it finishes it, once, and lands on the invitation.
+    let signed_in = app.get(&callback, Some(&cookie)).await;
+    assert_eq!(signed_in.location(), Some(invitation.as_str()));
+    let session = signed_in
+        .cookie("__Host-telmoni_session")
+        .expect("a session")
+        .to_owned();
+    assert_eq!(
+        app.get(&invitation, Some(&session)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.get(&callback, Some(&cookie)).await.location(),
+        Some("/auth/refused"),
+        "an attempt is spent once"
+    );
+
+    // A matching cookie whose destination leaves the site names nowhere.
+    let (state, _) = begun(&app.get("/auth/login", None).await);
+    let leaving = format!("telmoni_login={state}:%2F%2Fevil.example");
+    let landed = app
+        .get(
+            &format!("/auth/callback?code=success&state={state}"),
+            Some(&leaving),
+        )
+        .await;
+    assert_eq!(landed.location(), Some("/"));
+
+    // Cancelled at the provider while signed in (a fresh sign-in asked for):
+    // back to the invitation from the matching cookie alone.
+    let again = format!("{entry}&again=true");
+    let (state, cookie) = begun(&app.get(&again, Some(&session)).await);
+    let cancelled = format!("/auth/callback?error=access_denied&state={state}");
+    let (other, other_cookie) = begun(&app.get(&again, Some(&session)).await);
+    let forged = format!("telmoni_login={other}:{}", invitation.replace('/', "%2F"));
+    for mismatched in [other_cookie.as_str(), forged.as_str()] {
+        let refused = app
+            .get(&cancelled, Some(&format!("{session}; {mismatched}")))
+            .await;
+        assert_eq!(refused.location(), Some("/auth/refused"), "{mismatched}");
+    }
+    assert_eq!(
+        app.get(&cancelled, Some(&session)).await.location(),
+        Some("/"),
+        "no attempt cookie names no destination"
+    );
+    let back = app
+        .get(&cancelled, Some(&format!("{session}; {cookie}")))
+        .await;
+    assert_eq!(back.location(), Some(invitation.as_str()));
+    // Signed out, a cancelled sign-in has nowhere to return to.
+    let (state, cookie) = begun(&app.get(&entry, None).await);
+    let signed_out = app
+        .get(
+            &format!("/auth/callback?error=access_denied&state={state}"),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(signed_out.location(), Some("/auth/refused"));
+    assert!(!stored().await.1.contains(&token));
+}
+
+/// Without a workspace, a session lands where it can still act: notifications, or its account.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn workspace_less_sessions_recover_or_open_account_when_creation_is_closed(pool: PgPool) {
+    let app = app(pool);
+    let who = app.person("returning").await;
+    let session = app.session(who).await;
+    sqlx::query("INSERT INTO feature_flags (key, enabled) VALUES ('signup', false)")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.get("/", Some(&session)).await.location(),
+        Some("/settings/notifications")
+    );
+    assert_eq!(
+        app.get("/settings/notifications", Some(&session))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert!(app.auth.workspaces(who).await.unwrap().is_empty());
+    sqlx::query("INSERT INTO feature_flags (key, enabled) VALUES ('signup', true)")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.get("/settings/account", Some(&session)).await.status,
+        StatusCode::OK
+    );
+    let landed = app.get("/", Some(&session)).await;
+    assert_eq!(
+        landed.location(),
+        Some(ws(app.default_workspace(who).await.id, "").as_str())
+    );
+}
+
+/// Anyone can read the public prices, which are an account's, without signing in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn public_plans_can_be_read_before_sign_in(pool: PgPool) {
+    let bare = app(pool.clone()).get("/plans", None).await;
+    assert_eq!(bare.status, StatusCode::OK);
+    assert!(
+        bare.body
+            .contains("This installation has no paid plans listed.")
+    );
+
+    let app = app_billing(pool, Arc::default());
+    let page = app.get("/plans", None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("<title>Plans · Telmoni</title>"));
+    let main = between(&page.body, "<main", "</main>");
+    let (first, second) = main.split_once(">Plan B</dt>").unwrap();
+    assert!(first.contains(">Plan A</dt>") && first.contains(">Plan A price</dd>"));
+    assert!(second.contains(">Plan B price</dd>"));
+    assert!(first.contains("Prices are per account."));
+    assert!(!main.contains("<form"));
+    assert!(!main.contains("A note."));
+}
+
+/// The files machines read are served: robots, the sitemap, the docs as text, the manifest, the icon.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_files_machines_read_are_served(pool: PgPool) {
+    let app = app(pool);
+    let robots = app.get("/robots.txt", None).await;
+    assert_eq!(robots.status, StatusCode::OK);
+    assert_eq!(
+        robots.body,
+        format!(
+            "User-agent: *\nAllow: /\nDisallow: /auth/\nDisallow: /new\nDisallow: /settings\nDisallow: /invite/\n\nSitemap: {BASE}/sitemap.xml\n"
+        )
+    );
+
+    let sitemap = app.get("/sitemap.xml", None).await;
+    assert_eq!(sitemap.status, StatusCode::OK);
+    assert!(sitemap.body.contains(&format!("<loc>{BASE}/plans</loc>")));
+    assert!(
+        sitemap
+            .body
+            .contains(&format!("<loc>{BASE}/docs/members</loc>"))
+    );
+
+    let llms = app.get("/llms.txt", None).await;
+    assert!(llms.body.starts_with("# Telmoni"));
+    assert!(llms.body.contains("[Workspaces]"));
+
+    let full = app.get("/llms-full.txt", None).await;
+    assert_eq!(full.status, StatusCode::OK);
+    assert!(
+        full.body
+            .contains("# Workspaces\nSource: /docs/workspaces\n")
+    );
+    assert!(full.body.contains("## Your default workspace"));
+    assert!(full.body.contains("it goes with your account."));
+    assert!(full.body.contains("Anyone but the owner can leave."));
+    assert!(
+        full.body
+            .contains("Export CSV downloads every event of the workspace")
+    );
+    assert!(
+        full.body
+            .contains("New assistant questions are disabled on this installation")
+    );
+    assert!(!full.body.contains("<h2>"));
+
+    let manifest = app.get("/manifest.webmanifest", None).await;
+    assert!(manifest.body.contains(r#""name":"Telmoni""#));
+    assert!(manifest.body.contains(r#""start_url":"/""#));
+    assert!(manifest.body.contains("maskable"));
+
+    let favicon = app.get("/favicon.ico", None).await;
+    assert_eq!(favicon.status, StatusCode::SEE_OTHER);
+    assert!(favicon.location().unwrap().ends_with(".ico"));
+
+    let splash = app.get("/", None).await;
+    assert!(splash.body.contains(r#"rel="manifest""#));
+    assert!(splash.body.contains(r#"property="og:image""#));
+}
+
+/// A page's stylesheet and runtime script still load: the catch-all serves
+/// only what no route does, the 404 page that links them included.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn assets_and_the_runtime_script_load_beside_the_catch_all(pool: PgPool) {
+    let app = app(pool);
+    let missing = app.get("/nope", None).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    let head = between(&missing.body, "<head>", "</head>");
+    for (tag, link) in [
+        (r#"rel="stylesheet""#, " href=\""),
+        ("data-topcoat-usize-bits", " src=\""),
+    ] {
+        let tag = start_tag(head, tag);
+        let path = between(tag, link, "\"");
+        assert!(path.starts_with("/_topcoat/"), "{tag}");
+        assert_eq!(app.get(path, None).await.status, StatusCode::OK, "{path}");
+    }
+}
+
+/// Every page `/llms.txt` lists is public and shows its own heading; an unknown page is not found.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_docs_are_public_and_an_unknown_page_is_not_found(pool: PgPool) {
+    let app = app(pool);
+    let index = app.get("/llms.txt", None).await.body;
+    let pages: Vec<(&str, &str)> = index
+        .lines()
+        .filter_map(|line| {
+            let (title, rest) = line.strip_prefix("- [")?.split_once("](")?;
+            let path = rest.split_once(')')?.0.strip_prefix(BASE)?;
+            Some((title, path))
+        })
+        .collect();
+    assert_eq!(pages.len(), 9, "{index}");
+    for (title, path) in pages {
+        let reply = app.get(path, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        let heading = if path == "/docs" {
+            "Telmoni docs"
+        } else {
+            title
+        };
+        assert!(
+            reply.body.contains(&format!(">{heading}</h1>")),
+            "{path} shows {heading}"
+        );
+        let slug = path.strip_prefix("/docs/").unwrap_or("");
+        for (format, first_line) in [
+            ("text", heading.to_owned()),
+            ("markdown", format!("# {heading}")),
+        ] {
+            let export = format!("/docs/export?page={slug}&format={format}");
+            assert!(
+                reply.body.contains(&export.replace('&', "&amp;")),
+                "{path} links to its {format} edition"
+            );
+            let copied = app.get(&export, None).await;
+            assert_eq!(copied.status, StatusCode::OK);
+            assert!(
+                copied
+                    .header("content-type")
+                    .unwrap()
+                    .starts_with("text/plain")
+            );
+            assert_eq!(
+                copied.body.lines().next(),
+                Some(first_line.as_str()),
+                "{path}"
+            );
+            assert!(!copied.body.contains("Choose a chat, then paste"), "{path}");
+        }
+        assert!(reply.body.contains(r#"action="/docs/question""#));
+        for chat in ["ChatGPT", "Claude", "Gemini"] {
+            assert!(reply.body.contains(&format!(r#"value="{chat}""#)), "{path}");
+        }
+    }
+    assert_eq!(
+        app.get("/docs/nope", None).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.get("/docs/export?page=nope&format=text", None)
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The manual handoff carries only the question and selected article to a selectable prompt.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_docs_question_can_be_opened_in_each_chat_without_javascript(pool: PgPool) {
+    let app = app(pool);
+    for (chat, destination) in [
+        ("ChatGPT", "https://chatgpt.com/"),
+        ("Claude", "https://claude.ai/new"),
+        ("Gemini", "https://gemini.google.com/app"),
+    ] {
+        let answer = app
+            .post(
+                "/docs/question",
+                None,
+                &format!("page=workspaces&question=Who+can+see+%3Cmy+keys%3E%3F&chat={chat}"),
+            )
+            .await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert!(
+            answer
+                .body
+                .contains("Who can see &lt;my keys&gt;?\n\nWorkspaces")
+        );
+        assert!(answer.body.contains("Your account holds workspaces."));
+        assert!(answer.body.contains(&format!(r#"href="{destination}""#)));
+        assert!(answer.body.contains(r#"rel="noreferrer""#));
+        assert_eq!(answer.header("referrer-policy"), Some("no-referrer"));
+    }
+    let empty = app
+        .post("/docs/question", None, "page=cli&question=+++&chat=Claude")
+        .await;
+    assert_eq!(empty.status, StatusCode::BAD_REQUEST);
+}
+
+/// The docs' Console link follows the session, and the brand link is the mark alone.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn docs_console_links_respect_the_session(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    app.auth.create_workspace(ada, "Lab").await.unwrap();
+    let session = app.session(ada).await;
+    for (cookie, destination) in [(None, "/auth/login"), (Some(session.as_str()), "/")] {
+        let reply = app.get("/docs/members", cookie).await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let header = between(&reply.body, "<header", "</header>");
+        assert_eq!(
+            header.matches(r#"popovertarget="docs-site-menu""#).count(),
+            1
+        );
+        let menu = between(header, r#"id="docs-site-menu""#, "</nav>");
+        let link = menu
+            .split_once("Console")
+            .unwrap()
+            .0
+            .rsplit("<a ")
+            .next()
+            .unwrap();
+        assert!(link.contains(&format!("href=\"{destination}\"")));
+        for href in ["/docs", "/docs/self-hosting"] {
+            assert!(menu.contains(&format!("href=\"{href}\"")));
+        }
+        let brand = between(header, "aria-label=\"Telmoni\"", "</a>");
+        // The monogram's own view box, without the wordmark the full lockup
+        // moves along beside it.
+        assert!(brand.contains("0 -820 1070.1 827.35"));
+        assert!(!brand.contains("translate(1316.1 0)"));
+    }
+    let landed = app.get("/", Some(&session)).await;
+    assert_eq!(
+        landed.location(),
+        Some(ws(app.default_workspace(ada).await.id, "").as_str())
+    );
+}
+
+/// Settings need a sign-in, open on Account, and mark the session asking.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn settings_need_a_sign_in_and_open_on_account(pool: PgPool) {
+    let app = app(pool);
+    let anonymous = app.get("/settings/privacy", None).await;
+    assert!(
+        anonymous
+            .location()
+            .is_some_and(|l| l.starts_with("/auth/login")),
+        "{:?}",
+        anonymous.location()
+    );
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    assert_eq!(
+        app.get("/settings", Some(&cookie)).await.location(),
+        Some("/settings/account")
+    );
+    for (path, title) in [
+        ("/settings/account", "Account"),
+        ("/settings/notifications", "Notifications"),
+        ("/settings/preferences", "Preferences"),
+        ("/settings/privacy", "Privacy"),
+    ] {
+        let reply = app.get(path, Some(&cookie)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        assert!(
+            reply
+                .body
+                .contains(&format!("<title>{title} · Settings · Telmoni</title>")),
+            "{path}"
+        );
+    }
+    let privacy = app.get("/settings/privacy", Some(&cookie)).await;
+    assert!(
+        privacy.body.contains(">Current</span>"),
+        "the session asking is marked"
+    );
+}
+
+/// A person ends one of their sessions, the one asking, or all of them with it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn sessions_end_one_at_a_time_or_all_at_once(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let cookie = app.session(ada).await;
+    let (first, second) = (TokenHash::from([1; 32]), TokenHash::from([2; 32]));
+    for hash in [first, second] {
+        app.live_session(ada, hash, None).await;
+    }
+    let live = async || {
+        app.auth
+            .sessions(ada, TokenHash::from([0; 32]))
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(live().await, 3);
+    let ended = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=end&session={first}"),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::SEE_OTHER);
+    assert_eq!(ended.location(), Some("/settings/privacy"));
+    assert!(ended.flashed("That Telmoni session ended."));
+    assert_eq!(live().await, 2);
+    let everywhere = app
+        .post("/settings/privacy", Some(&cookie), "intent=end_all")
+        .await;
+    assert_eq!(everywhere.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        everywhere.location(),
+        Some("/"),
+        "signed out, like Sign out"
+    );
+    assert_eq!(live().await, 0);
+
+    // The current row's Sign out is the one that signs this browser out.
+    let cookie = app.session(ada).await;
+    let page = app.get("/settings/privacy", Some(&cookie)).await;
+    assert!(page.body.contains("action=\"/auth/logout\""));
+    let out = app.post("/auth/logout", Some(&cookie), "").await;
+    assert_eq!(out.location(), Some("/"));
+    assert_eq!(live().await, 0);
+}
+
+/// The account page saves a chosen name, and the workspace home opens on.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn account_settings_save_a_name_and_a_home_workspace(pool: PgPool) {
+    let app = app(pool);
+    let (ada, grace) = (app.person("ada").await, app.person("grace").await);
+    app.auth.create_workspace(ada, "Lab").await.unwrap();
+    let other = app.auth.create_workspace(grace, "Other").await.unwrap();
+    app.join(other.id, ada, Role::Member).await;
+    let cookie = app.session(ada).await;
+    let named = app
+        .post(
+            "/settings/account",
+            Some(&cookie),
+            "intent=name&name=Countess",
+        )
+        .await;
+    assert_eq!(named.status, StatusCode::SEE_OTHER);
+    assert_eq!(named.location(), Some("/settings/account"));
+    assert!(named.flashed("Saved."));
+    assert!(
+        app.get("/settings/account", Some(&cookie))
+            .await
+            .body
+            .contains("value=\"Countess\"")
+    );
+    let blank = app
+        .post(
+            "/settings/account",
+            Some(&cookie),
+            "intent=name&name=%E2%80%8D",
+        )
+        .await;
+    assert_eq!(blank.status, StatusCode::OK);
+    assert!(blank.body.contains("Give it a name."));
+    assert!(
+        app.get("/settings/account", Some(&cookie))
+            .await
+            .body
+            .contains("value=\"Countess\"")
+    );
+    let cleared_name = app
+        .post("/settings/account", Some(&cookie), "intent=name&name=+++")
+        .await;
+    assert_eq!(cleared_name.status, StatusCode::SEE_OTHER);
+    assert!(
+        !app.get("/settings/account", Some(&cookie))
+            .await
+            .body
+            .contains("value=\"Countess\"")
+    );
+    let offered = app.get("/settings/account", Some(&cookie)).await.body;
+    assert!(offered.contains(&format!(r#"<option value="{}""#, other.id)));
+    let chosen = app
+        .post(
+            "/settings/account",
+            Some(&cookie),
+            &format!("intent=home&workspace={}", other.id),
+        )
+        .await;
+    assert_eq!(chosen.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        app.get("/", Some(&cookie)).await.location(),
+        Some(ws(other.id, "").as_str())
+    );
+    let cleared = app
+        .post("/settings/account", Some(&cookie), "intent=home&workspace=")
+        .await;
+    assert_eq!(cleared.status, StatusCode::SEE_OTHER);
+    let landed = app.get("/", Some(&cookie)).await;
+    assert_eq!(
+        landed.location(),
+        Some(ws(app.default_workspace(ada).await.id, "").as_str()),
+        "the one made with the account"
+    );
+}
+
+/// A stranger's workspace id, sent as a home workspace or as one to leave, is
+/// not found, and changes nothing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_strangers_workspace_id_in_a_form_is_not_found(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Lab").await;
+    let stranger = app.person("stranger").await;
+    let theirs = app
+        .auth
+        .create_workspace(stranger, "Theirs")
+        .await
+        .unwrap()
+        .id;
+    app.auth
+        .set_home_workspace(stranger, Some(theirs))
+        .await
+        .unwrap();
+    let cookie = app.session(stranger).await;
+    let lab = world.workspace_id;
+    let real = lab.to_string();
+    for id in [
+        real.clone(),
+        WorkspaceId::generate().to_string(),
+        real.to_uppercase(),
+        real.replace('-', ""),
+    ] {
+        for (path, intent) in [
+            ("/settings/account", "home"),
+            ("/settings/workspaces", "leave"),
+        ] {
+            let form = format!("intent={intent}&workspace={id}");
+            let reply = app.post(path, Some(&cookie), &form).await;
+            assert_workspace_missing(&reply, path);
+            let reply = app.post(path, None, &form).await;
+            assert_eq!(reply.status, StatusCode::SEE_OTHER, "{path}");
+            assert_eq!(
+                reply.location(),
+                Some(format!("/auth/login?return_to={}", query_value(path)).as_str()),
+                "{path}"
+            );
+        }
+    }
+    assert_eq!(
+        app.auth.home_workspace(stranger).await.unwrap(),
+        Some(theirs)
+    );
+    let people: Vec<PersonId> = app
+        .auth
+        .members(world.owner, lab, "", ALL)
+        .await
+        .unwrap()
+        .members
+        .shown
+        .iter()
+        .map(|member| member.person)
+        .collect();
+    assert_eq!(people, [world.owner, world.member]);
+    assert_eq!(app.auth.workspaces(stranger).await.unwrap().len(), 1);
+}
+
+/// The Members page shows its first hundred people and how many there are, finds the rest by name or address, and comes back to a search after a change.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_members_page_is_cut_short_and_searched(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Crowd lab").await;
+    let crowd = app.crowd(world.workspace_id, 150).await;
+    let path: &str = &ws(world.workspace_id, "/members");
+    let rows = |body: &str| body.matches("data-email=").count();
+
+    let page = app.get(path, Some(&world.owner_cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(rows(&page.body), 100);
+    assert!(
+        page.body
+            .contains("Showing 100 of 152. Search by name or email to find someone.")
+    );
+    assert!(!page.body.contains("crowd-149"));
+
+    let found = app
+        .get(&format!("{path}?q=CROWD-149"), Some(&world.owner_cookie))
+        .await;
+    assert_eq!(rows(&found.body), 1);
+    assert!(found.body.contains(r#"data-email="crowd-149@example.com""#));
+    let form = |body: &str| between(body, r#"role="search""#, "</form>").to_owned();
+    assert!(form(&found.body).contains(r#"value="CROWD-149""#));
+    assert!(form(&found.body).contains("Clear"));
+    assert!(!form(&page.body).contains("Clear"));
+    assert!(!found.body.contains("Showing"));
+
+    let by_address = app
+        .get(
+            &format!("{path}?q=-member%40example"),
+            Some(&world.member_cookie),
+        )
+        .await;
+    assert_eq!(rows(&by_address.body), 1);
+    assert!(
+        by_address
+            .body
+            .contains(r#"data-email="crowd-lab-member@example.com""#)
+    );
+
+    let none = app
+        .get(&format!("{path}?q=100%25"), Some(&world.owner_cookie))
+        .await;
+    assert_eq!(none.status, StatusCode::OK);
+    assert_eq!(rows(&none.body), 0);
+    assert!(none.body.contains("No one matches your search."));
+    let markup = app
+        .get(
+            &format!("{path}?q=%22%3E%3Ci%3E"),
+            Some(&world.owner_cookie),
+        )
+        .await;
+    assert!(markup.body.contains("No one matches your search."));
+    assert!(!markup.body.contains("\"><i>"), "what was typed is text");
+    for query in ["a%00b", "%09name", "name%0A"] {
+        let refused = app
+            .get(&format!("{path}?q={query}"), Some(&world.owner_cookie))
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{query}");
+    }
+
+    let searched = format!("{path}?q=crowd-149");
+    let changed = app
+        .post(
+            &searched,
+            Some(&world.owner_cookie),
+            &format!("intent=role&person={}&role=admin", crowd[149]),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::SEE_OTHER);
+    assert_eq!(changed.location(), Some(searched.as_str()));
+    assert!(changed.flashed("Role changed."));
+}
+
+/// Managers revoke an invitation and remove a member; a member may leave; each is said.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn invitations_are_revoked_and_members_removed_or_leave(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Team lab").await;
+    let newcomer = app.person("team-lab-newcomer").await;
+    app.join(world.workspace_id, newcomer, Role::Member).await;
+    app.auth
+        .create_invite(
+            world.owner,
+            world.workspace_id,
+            Role::Member,
+            Some("guest@example.com"),
+        )
+        .await
+        .unwrap();
+    let members = async || {
+        app.auth
+            .members(world.owner, world.workspace_id, "", ALL)
+            .await
+            .unwrap()
+    };
+    let invite = members().await.invites[0].id;
+    let path: &str = &ws(world.workspace_id, "/members");
+    let revoked = app
+        .post(
+            path,
+            Some(&world.owner_cookie),
+            &format!("intent=revoke&invite={invite}"),
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::SEE_OTHER);
+    assert_eq!(revoked.location(), Some(path));
+    assert!(revoked.flashed("Invitation revoked."));
+    assert!(members().await.invites.is_empty());
+    let removed = app
+        .post(
+            path,
+            Some(&world.owner_cookie),
+            &format!("intent=remove&person={newcomer}"),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::SEE_OTHER);
+    assert!(removed.flashed("Removed."));
+    let left = app
+        .post(
+            path,
+            Some(&world.member_cookie),
+            &format!("intent=remove&person={}", world.member),
+        )
+        .await;
+    assert_eq!(left.status, StatusCode::SEE_OTHER);
+    assert_eq!(left.location(), Some("/"));
+    assert!(left.flashed("You left the workspace."));
+    let people: Vec<PersonId> = members()
+        .await
+        .members
+        .shown
+        .iter()
+        .map(|member| member.person)
+        .collect();
+    assert_eq!(people, [world.owner]);
+}
+
+/// From notifications, an invitation is declined or accepted.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn invitations_are_answered_from_notifications(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let guest = app.person("guest").await;
+    let lab = app.auth.create_workspace(owner, "Lab").await.unwrap().id;
+    app.auth.create_workspace(guest, "Home").await.unwrap();
+    let invite = async || {
+        app.auth
+            .create_invite(owner, lab, Role::Member, Some("guest@example.com"))
+            .await
+            .unwrap();
+        app.auth.my_invites(guest).await.unwrap()[0].id
+    };
+    let cookie = app.session(guest).await;
+    let path = "/settings/notifications";
+    let declined = app
+        .post(
+            path,
+            Some(&cookie),
+            &format!("intent=decline_invite&invite={}", invite().await),
+        )
+        .await;
+    assert_eq!(declined.status, StatusCode::SEE_OTHER);
+    assert_eq!(declined.location(), Some(path));
+    assert!(declined.flashed("Invitation declined."));
+    assert!(app.auth.my_invites(guest).await.unwrap().is_empty());
+    let joined = app
+        .post(
+            path,
+            Some(&cookie),
+            &format!("intent=accept_invite&invite={}", invite().await),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::SEE_OTHER);
+    assert_eq!(joined.location(), Some(ws(lab, "").as_str()));
+    assert!(joined.flashed("You joined the workspace."));
+}
+
+/// The invitation page says a link was used or has expired; membership is said before either.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_invitation_page_says_what_became_of_a_link(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let first = app.person("first").await;
+    let late = app.person("late").await;
+    let lab = app.auth.create_workspace(owner, "Lab").await.unwrap().id;
+    let used = app
+        .auth
+        .create_invite(owner, lab, Role::Member, None)
+        .await
+        .unwrap();
+    app.auth.accept_invite(first, &used).await.unwrap();
+    let expired = app
+        .auth
+        .create_invite(owner, lab, Role::Member, None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE invites SET expires_at = now() - interval '1 minute' WHERE accepted_by IS NULL",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (first, late) = (app.session(first).await, app.session(late).await);
+    for (token, cookie, said) in [
+        (&used, &late, "This invitation has already been used."),
+        (&expired, &late, "This invitation has expired."),
+        (&expired, &first, "You already belong to"),
+    ] {
+        let page = app.get(&format!("/invite/{token}"), Some(cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{said}");
+        assert!(page.body.contains(said), "{said}");
+        assert!(!page.body.contains("Accept and join"), "{said}");
+    }
+}
+
+/// The request log names each request's route, never its path: no token, and
+/// no workspace's address or name.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_request_log_names_the_route_never_the_path(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("grove-owner").await;
+    let guest = app.person("grove-guest").await;
+    let workspace = app
+        .auth
+        .create_workspace(owner, "Hidden grove")
+        .await
+        .unwrap();
+    let token = app
+        .auth
+        .create_invite(owner, workspace.id, Role::Member, None)
+        .await
+        .unwrap();
+    let (owner, guest) = (app.session(owner).await, app.session(guest).await);
+    let log = Capture::start();
+    let invitation = app.get(&format!("/invite/{token}"), Some(&guest)).await;
+    let path = ws(workspace.id, "/members");
+    let members = app.get(&path, Some(&owner)).await;
+    assert_eq!(
+        (invitation.status, members.status),
+        (StatusCode::OK, StatusCode::OK)
+    );
+    let text = log.text();
+    for route in [
+        "route=/invite/{token}",
+        "route=/workspaces/{workspace}/members",
+    ] {
+        assert!(
+            text.lines()
+                .any(|line| line.split_ascii_whitespace().any(|field| field == route)),
+            "missing {route}"
+        );
+    }
+    for private in [token.clone(), path, workspace.name] {
+        assert!(
+            !text.contains(&private),
+            "private request data was recorded"
+        );
+    }
+}
+
+/// A workspace's deletion asks for `delete` and its name, and is its owner's alone; the one made with an account has no such button.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn workspace_deletion_keeps_confirmation_and_permissions(pool: PgPool) {
+    const DIALOG: &str = r#"id="delete-workspace-dialog""#;
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let admin = app.person("admin").await;
+    let workspace = app.auth.create_workspace(ada, "Lab").await.unwrap();
+    app.join(workspace.id, admin, Role::Admin).await;
+    app.auth.initialize_person(ada).await.unwrap();
+    let owner_session = app.session(ada).await;
+    let admin_session = app.session(admin).await;
+    let path: &str = &ws(workspace.id, "/settings");
+    let page = app.get(path, Some(&owner_session)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body
+            .contains(r#"commandfor="delete-workspace-dialog" command="show-modal""#)
+    );
+    let dialog = between(&page.body, "<dialog ", "</dialog>");
+    assert!(!dialog.split('>').next().unwrap().contains(" open"));
+    assert!(dialog.contains(r#"command="close""#));
+    assert!(dialog.contains(r#"method="post""#));
+    assert!(dialog.contains("Type <code>delete <bdi>Lab</bdi></code> to confirm."));
+    let field = start_tag(dialog, r#"id="delete-workspace-confirm""#);
+    assert!(
+        field.contains(r#"name="confirm""#) && field.contains(r#"data-phrase="delete Lab""#),
+        "{field}"
+    );
+
+    let refused = app
+        .post(path, Some(&owner_session), "intent=delete&confirm=wrong")
+        .await;
+    assert_eq!(refused.status, StatusCode::OK);
+    assert!(
+        refused
+            .body
+            .contains("Type \u{2068}delete Lab\u{2069} to confirm.")
+    );
+    assert!(refused.body.contains("data-reopen-modal"));
+    assert!(refused.body.contains(r#"value="wrong""#));
+    assert!(app.auth.workspace(ada, workspace.id).await.is_ok());
+
+    let restricted = app.get(path, Some(&admin_session)).await;
+    assert_eq!(restricted.status, StatusCode::OK);
+    assert!(!restricted.body.contains(DIALOG));
+    let forbidden = app
+        .post(
+            path,
+            Some(&admin_session),
+            "intent=delete&confirm=delete+Lab",
+        )
+        .await;
+    assert_eq!(forbidden.status, StatusCode::OK);
+    assert!(forbidden.location().is_none());
+    assert!(
+        between(&forbidden.body, "role=\"alert\"", "</p>")
+            .contains("Only the owner can delete it.")
+    );
+    assert!(app.auth.workspace(ada, workspace.id).await.is_ok());
+
+    // The one made with the account: no button, and a forged form deletes nothing.
+    let made = app.default_workspace(ada).await;
+    let default = app
+        .get(&ws(made.id, "/settings"), Some(&owner_session))
+        .await;
+    assert_eq!(default.status, StatusCode::OK);
+    assert!(!default.body.contains(DIALOG));
+    assert!(default.body.contains("It is deleted with your account"));
+    let kept = app
+        .post(
+            &ws(made.id, "/settings"),
+            Some(&owner_session),
+            &format!(
+                "intent=delete&confirm={}",
+                query_value(&format!("delete {}", made.name))
+            ),
+        )
+        .await;
+    assert_eq!(kept.status, StatusCode::OK);
+    assert!(kept.location().is_none());
+    assert!(app.auth.workspace(ada, made.id).await.is_ok());
+
+    let deleted = app
+        .post(
+            path,
+            Some(&owner_session),
+            "intent=delete&confirm=delete+Lab",
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::SEE_OTHER);
+    assert_eq!(deleted.location(), Some("/"));
+    assert!(deleted.flashed("Workspace deleted."));
+    assert!(matches!(
+        app.auth.workspace(ada, workspace.id).await,
+        Err(telmoni_types::Error::NotFound)
+    ));
+    assert_eq!(
+        app.get(path, Some(&admin_session)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// The audit log names an actor as they were, but keeps their id, so a copied name cannot pass as another.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn audit_attribution_keeps_the_actor_id_when_a_name_is_copied(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("ada").await;
+    let admin = app.person("grace").await;
+    let workspace = app.auth.create_workspace(owner, "Lab").await.unwrap();
+    app.join(workspace.id, admin, Role::Admin).await;
+    app.auth.set_display_name(admin, "ada").await.unwrap();
+    app.auth
+        .rename_workspace(admin, workspace.id, "Laboratory")
+        .await
+        .unwrap();
+    app.auth.set_display_name(admin, "grace").await.unwrap();
+    let session = app.session(owner).await;
+    let log = app
+        .get(&ws(workspace.id, "/audit-log"), Some(&session))
+        .await;
+    assert_eq!(log.status, StatusCode::OK);
+    let row = between(&log.body, "data-action=\"workspace.renamed\"", "</tr>");
+    assert!(row.contains("<bdi>ada</bdi>"));
+    assert!(row.contains(&admin.to_string()));
+    assert!(!row.contains(&owner.to_string()));
+    let renamed = async || {
+        let csv = app
+            .get(&ws(workspace.id, "/audit-log/export.csv"), Some(&session))
+            .await;
+        assert_eq!(csv.status, StatusCode::OK);
+        csv.body
+            .lines()
+            .find(|row| row.contains("\"workspace.renamed\""))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(
+        renamed()
+            .await
+            .contains(&format!(",\"ada\",\"{admin}\",\"workspace.renamed\","))
+    );
+    app.auth
+        .delete_account(
+            admin,
+            "delete",
+            &telmoni_auth::test_support::deletion_phrases(&app.auth, admin).await,
+        )
+        .await
+        .unwrap();
+    assert!(
+        renamed()
+            .await
+            .contains(",\"ada\",\"\",\"workspace.renamed\",")
+    );
+}
+
+/// The audit log, its CSV and usage open to owners and admins, and are not found by members.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_audit_log_and_usage_are_for_owners_and_admins(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let grace = app.person("grace").await;
+    let linus = app.person("linus").await;
+    let workspace = app.auth.create_workspace(ada, "Lab").await.unwrap();
+    app.join(workspace.id, grace, Role::Admin).await;
+    let t = app
+        .auth
+        .create_invite(ada, workspace.id, Role::Member, None)
+        .await
+        .unwrap();
+    app.auth.accept_invite(linus, &t).await.unwrap();
+    let (ada, grace, linus) = (
+        app.session(ada).await,
+        app.session(grace).await,
+        app.session(linus).await,
+    );
+    let lab = |rest: &str| ws(workspace.id, rest);
+
+    for owner_or_admin in [&ada, &grace] {
+        let log = app.get(&lab("/audit-log"), Some(owner_or_admin)).await;
+        assert_eq!(log.status, StatusCode::OK);
+        assert!(log.body.contains("Created the workspace"));
+        assert!(log.body.contains("data-action=\"member.invited\""));
+        let csv = app
+            .get(&lab("/audit-log/export.csv"), Some(owner_or_admin))
+            .await;
+        assert_eq!(csv.status, StatusCode::OK);
+        assert_eq!(
+            csv.header("content-disposition"),
+            Some(format!("attachment; filename=\"{}-audit-log.csv\"", workspace.id).as_str())
+        );
+        assert!(
+            csv.body
+                .starts_with("at_utc,actor,actor_id,action,detail\n")
+        );
+        assert!(csv.body.contains("\"workspace.created\""));
+        let usage = app.get(&lab("/usage"), Some(owner_or_admin)).await;
+        assert_eq!(usage.status, StatusCode::OK);
+        assert!(usage.body.contains("no limit"));
+        assert!(usage.body.contains("<title>Usage · Lab · Telmoni</title>"));
+    }
+    assert_eq!(
+        app.get(&lab("/limits"), Some(&ada)).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    for path in [
+        lab("/audit-log"),
+        lab("/audit-log/export.csv"),
+        lab("/usage"),
+    ] {
+        assert_eq!(
+            app.get(&path, Some(&linus)).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}, to a member"
+        );
+    }
+    assert_eq!(
+        app.get(&lab(""), Some(&linus)).await.status,
+        StatusCode::OK,
+        "a member reads the workspace"
+    );
+}
+
+/// A refused sign-in lands on a page that says why, and offers another try.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_refused_sign_in_lands_on_a_page_that_says_why(pool: PgPool) {
+    let app = app(pool);
+    let reply = app
+        .get(
+            "/auth/callback?error=access_denied&state=started",
+            Some("telmoni_login=started"),
+        )
+        .await;
+    assert_eq!(reply.location(), Some("/auth/refused"));
+    let flash = reply
+        .cookie("telmoni_flash")
+        .expect("the reason travels in a cookie");
+    let page = app.get("/auth/refused", Some(flash)).await;
+    assert!(page.body.contains("cancelled, or the provider refused it"));
+    assert!(page.body.contains("Try again"));
+}
+
+/// A restricted workspace's pages say why it is read-only, and point its owner alone to billing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn restricted_workspace_forms_explain_activation_and_keep_billing_reachable(pool: PgPool) {
+    let billing = Arc::new(FakeBilling::default());
+    let auth =
+        Auth::new(pool.clone(), None, Arc::new(RestrictedWorkspaces)).with_billing(billing.clone());
+    let app = App::new(auth, pool);
+    let owner = app.person("owner").await;
+    let cookie = app.session(owner).await;
+    let form = app.get("/new", Some(&cookie)).await;
+    assert_eq!(form.status, StatusCode::OK);
+    assert!(form.body.contains("Activation is required"));
+    let pending = format!("name=Pending&request={}", Uuid::now_v7());
+    let created = app.post("/new", Some(&cookie), &pending).await;
+    let workspace = app
+        .auth
+        .workspaces(owner)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.name == "Pending")
+        .unwrap();
+    let path = ws(workspace.id, "");
+    assert_eq!(created.location(), Some(path.as_str()));
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let banner = between(&page.body, "role=\"status\"", "</div>");
+    assert!(banner.contains("read-only until activated"));
+    assert!(banner.contains("Open billing"));
+    assert!(banner.contains(r#"href="/settings/billing""#));
+    assert_eq!(
+        app.get("/settings/billing", Some(&cookie)).await.status,
+        StatusCode::OK
+    );
+    let admin = app.person("admin").await;
+    app.join(workspace.id, admin, Role::Admin).await;
+    let admin_cookie = app.session(admin).await;
+    let page = app.get(&path, Some(&admin_cookie)).await;
+    assert!(page.body.contains("read-only until activated"));
+    assert!(
+        !page.body.contains("Open billing"),
+        "its owner's plan is not an admin's to change"
+    );
+    let manage = app
+        .post("/settings/billing", Some(&cookie), "intent=manage")
+        .await;
+    assert_eq!(manage.location(), Some("https://elsewhere.test/manage"));
+    let docs = app.get("/docs/workspaces", None).await;
+    assert!(docs.body.contains("Activation is required"));
+}
+
+/// A restricted workspace's invitations are listed and revoked, but none is sent and no one is promoted.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_restricted_workspace_revokes_invitations_but_sends_none(pool: PgPool) {
+    let open = app(pool.clone());
+    let world = open.peopled("Paused lab").await;
+    open.auth
+        .create_invite(
+            world.owner,
+            world.workspace_id,
+            Role::Member,
+            Some("guest@example.com"),
+        )
+        .await
+        .unwrap();
+    let app = App::new(
+        Auth::new(pool.clone(), None, Arc::new(RestrictedWorkspaces)),
+        pool,
+    );
+    let members = async || {
+        app.auth
+            .members(world.owner, world.workspace_id, "", ALL)
+            .await
+            .unwrap()
+    };
+    let path: &str = &ws(world.workspace_id, "/members");
+    let panel_path: &str = &ws(world.workspace_id, "/members?create=invite");
+    let page = app.get(path, Some(&world.owner_cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains("Invitation to guest@example.com"));
+    // Inviting is refused in its panel, promoting on the page.
+    for (to, form) in [
+        (
+            panel_path,
+            format!(
+                "intent=invite&request={}&email=&role=member",
+                Uuid::now_v7()
+            ),
+        ),
+        (
+            path,
+            format!("intent=role&person={}&role=admin", world.member),
+        ),
+    ] {
+        let refused = app.post(to, Some(&world.owner_cookie), &form).await;
+        assert_eq!(refused.status, StatusCode::OK, "{form}");
+        assert_eq!(refused.body.contains(PANEL), to == panel_path, "{form}");
+        assert_eq!(refused.body.matches("role=\"alert\"").count(), 1, "{form}");
+        assert!(
+            between(&refused.body, "role=\"alert\"", "</p>")
+                .contains("This workspace is read-only until activated."),
+            "{form}"
+        );
+        assert!(!refused.body.contains("data-invite-link=\"\""), "{form}");
+    }
+    let listed = members().await;
+    assert_eq!(listed.invites.len(), 1, "none was sent");
+    assert!(
+        listed
+            .members
+            .shown
+            .iter()
+            .all(|member| member.person != world.member || member.role == Role::Member),
+        "no one was promoted"
+    );
+    let revoked = app
+        .post(
+            path,
+            Some(&world.owner_cookie),
+            &format!("intent=revoke&invite={}", listed.invites[0].id),
+        )
+        .await;
+    assert_eq!(revoked.status, StatusCode::SEE_OTHER);
+    assert!(members().await.invites.is_empty());
+}
+
+/// Without billing there is no billing page, link or notice.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn without_billing_there_is_no_billing_page(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let ada = app.session(ada).await;
+    assert_eq!(
+        app.get("/settings/billing", Some(&ada)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    for path in [ws(lab, ""), "/settings/account".to_owned()] {
+        assert!(
+            !app.get(&path, Some(&ada))
+                .await
+                .body
+                .contains("/settings/billing"),
+            "{path}"
+        );
+    }
+    let notice = app
+        .send(
+            "POST",
+            "/webhooks/v1/billing",
+            &[],
+            Some(("application/json", "x")),
+        )
+        .await;
+    assert_eq!(notice.status, StatusCode::NOT_FOUND);
+}
+
+/// Billing is the account's own page: each person sees and changes their own plan, whatever their role in a workspace, and no workspace has one.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn billing_is_each_accounts_own(pool: PgPool) {
+    let billing = Arc::<FakeBilling>::default();
+    let app = app_billing(pool, billing.clone());
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap();
+    let ada_session = app.session(ada).await;
+
+    let page = app.get("/settings/billing", Some(&ada_session)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    for text in [
+        "Plan A",
+        "Plan B",
+        "Plan B price",
+        "Current",
+        "A note.",
+        "Manage billing",
+    ] {
+        assert!(page.body.contains(text), "{text}");
+    }
+    assert!(
+        page.body
+            .contains("<title>Billing · Settings · Telmoni</title>")
+    );
+    assert!(
+        app.get("/settings/account", Some(&ada_session))
+            .await
+            .body
+            .contains(r#"href="/settings/billing""#),
+        "the settings rail"
+    );
+    assert_eq!(
+        app.get(&ws(lab.id, "/billing"), Some(&ada_session))
+            .await
+            .status,
+        StatusCode::NOT_FOUND,
+        "no workspace has a billing page"
+    );
+
+    for role in [Role::Admin, Role::Member] {
+        let who = app.person(role.as_str()).await;
+        app.join(lab.id, who, role).await;
+        let session = app.session(who).await;
+        // Only what this person's requests ask counts.
+        let asked = || std::mem::take(&mut *billing.asked.lock().unwrap());
+        asked();
+        assert_eq!(
+            app.get("/settings/billing", Some(&session)).await.status,
+            StatusCode::OK,
+            "{role:?}"
+        );
+        let plans = asked();
+        assert!(
+            !plans.is_empty() && plans.iter().all(|person| *person == who),
+            "{role:?} sees their own plan"
+        );
+        let manage = app
+            .post("/settings/billing", Some(&session), "intent=manage")
+            .await;
+        assert_eq!(manage.location(), Some("https://elsewhere.test/manage"));
+        assert_eq!(asked(), [who], "{role:?} manages their own payments");
+        let change = app
+            .post("/settings/billing", Some(&session), "intent=change&plan=b")
+            .await;
+        assert_eq!(change.status, StatusCode::SEE_OTHER, "{role:?} changing");
+        assert_eq!(
+            change.location(),
+            Some(
+                format!(
+                    "https://elsewhere.test/b?for={}&back={BASE}/settings/billing",
+                    role.as_str()
+                )
+                .as_str()
+            ),
+            "their own account's, not the workspace owner's"
+        );
+    }
+}
+
+/// Changing the plan goes to billing with the way back, and a refusal comes back in place.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn changing_the_plan_goes_to_billing_and_comes_back(pool: PgPool) {
+    let app = app_billing(pool, Arc::default());
+    let ada = app.person("ada").await;
+    app.auth.create_workspace(ada, "Lab").await.unwrap();
+    let ada = app.session(ada).await;
+    let path = "/settings/billing";
+
+    let change = app.post(path, Some(&ada), "intent=change&plan=b").await;
+    assert_eq!(change.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        change.location(),
+        Some(format!("https://elsewhere.test/b?for=ada&back={BASE}{path}").as_str())
+    );
+    let manage = app.post(path, Some(&ada), "intent=manage").await;
+    assert_eq!(manage.location(), Some("https://elsewhere.test/manage"));
+
+    let refused = app.post(path, Some(&ada), "intent=change&plan=c").await;
+    assert_eq!(refused.status, StatusCode::OK, "back in place");
+    assert!(refused.body.contains("No such plan."));
+}
+
+/// A billing notice is taken from any origin, but billing judges whether it is genuine.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_billing_notice_is_taken_from_anywhere_but_must_be_genuine(pool: PgPool) {
+    let app = app_billing(pool, Arc::default());
+    let notice = |signature: &'static str, body: String| {
+        let app = &app;
+        async move {
+            app.send(
+                "POST",
+                "/webhooks/v1/billing",
+                &[
+                    ("origin", "https://elsewhere.test"),
+                    ("sec-fetch-site", "cross-site"),
+                    ("x-signature", signature),
+                ],
+                Some(("application/json", &body)),
+            )
+            .await
+            .status
+        }
+    };
+    let small = || "{\"notice\":1}".to_owned();
+    assert_eq!(notice("good", small()).await, StatusCode::OK);
+    assert_eq!(notice("forged", small()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        notice("forged", " ".repeat(262_144)).await,
+        StatusCode::UNAUTHORIZED,
+        "the largest notice still reaches billing"
+    );
+    assert_eq!(
+        notice("good", " ".repeat(262_145)).await,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "a larger one never does"
+    );
+    let twice = app
+        .send(
+            "POST",
+            "/webhooks/v1/billing",
+            &[("x-signature", "good"), ("x-signature", "good")],
+            Some(("application/json", &small())),
+        )
+        .await;
+    assert_eq!(
+        twice.status,
+        StatusCode::UNAUTHORIZED,
+        "a header sent twice reaches billing as neither copy"
+    );
+}
+
+/// Deleting an account ends the workspaces it owns, the one made with it included, and billing hears of the person.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn deleting_the_account_ends_its_workspaces(pool: PgPool) {
+    let billing = Arc::new(FakeBilling::default());
+    let app = app_billing(pool, billing.clone());
+    let ada = app.person("ada").await;
+    let grace = app.person("grace").await;
+    app.auth.initialize_person(ada).await.unwrap();
+    app.auth.initialize_person(grace).await.unwrap();
+    let hers = app.default_workspace(grace).await.id;
+    let workspace = app.auth.workspaces(ada).await.unwrap().remove(0);
+    let invite = app
+        .auth
+        .create_invite(ada, workspace.id, Role::Member, None)
+        .await
+        .unwrap();
+    app.auth.accept_invite(grace, &invite).await.unwrap();
+    let session = app.session(ada).await;
+
+    // The workspace made with the account offers no deletion of its own.
+    let settings = app
+        .get(&ws(workspace.id, "/settings"), Some(&session))
+        .await;
+    assert_eq!(settings.status, StatusCode::OK);
+    assert!(!settings.body.contains("Delete workspace"));
+    assert!(settings.body.contains("It is deleted with your account"));
+
+    // Privacy names what goes with the account.
+    let privacy = app.get("/settings/privacy", Some(&session)).await;
+    assert_eq!(privacy.status, StatusCode::OK);
+    assert!(privacy.body.contains("You own these workspaces"));
+    assert!(privacy.body.contains("you and 1 other member"));
+    let field = format!("confirm-{}", workspace.id);
+    let phrase = format!("delete {}", workspace.name);
+    assert!(privacy.body.contains(&format!("name=\"{field}\"")));
+    assert!(privacy.body.contains(&format!("data-phrase=\"{phrase}\"")));
+    for (form, why) in [
+        ("intent=delete&confirm=delete".to_owned(), "the plain word"),
+        (format!("intent=delete&{field}=delete"), "the word alone"),
+        (
+            format!(
+                "intent=delete&{field}={}",
+                query_value(&phrase.to_uppercase())
+            ),
+            "another case",
+        ),
+    ] {
+        let refused = app.post("/settings/privacy", Some(&session), &form).await;
+        assert!(
+            refused
+                .body
+                .contains(&format!("to delete \u{2068}{}", workspace.name)),
+            "{why}"
+        );
+    }
+    assert!(app.auth.workspace(ada, workspace.id).await.is_ok());
+
+    let deleted = app
+        .post(
+            "/settings/privacy",
+            Some(&session),
+            &format!(
+                "intent=delete&{field}={}",
+                query_value(&format!(" {phrase} "))
+            ),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::SEE_OTHER);
+    assert_eq!(deleted.location(), Some("/"));
+    assert_eq!(*billing.deleting.lock().unwrap(), vec![ada]);
+    let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM persons WHERE id = $1")
+        .bind(ada.0)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(accounts, 0);
+    let left = app.auth.workspaces(grace).await.unwrap();
+    assert_eq!(left.len(), 1, "only her own is left");
+    assert_eq!(left[0].id, hers);
+}
+
+/// The shell and its page share one workspace-list query per signed-in request.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn console_pages_share_the_workspace_list(pool: PgPool) {
+    let app = app(pool);
+    let person = app.person("ada").await;
+    let cookie = app.session(person).await;
+    for path in ["/settings/account", "/settings/notifications", "/new"] {
+        let log = Capture::start();
+        let page = app.get(path, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert_eq!(
+            log.text().matches("ORDER BY m.created_at, w.id").count(),
+            1,
+            "{path}"
+        );
+    }
+}
+
+/// Opening account pages or an invitation makes no workspace; accepting the invitation joins one.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn account_and_invitation_pages_do_not_provision_workspaces(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    app.auth.initialize_person(owner).await.unwrap();
+    let made = app.default_workspace(owner).await.id;
+    let guest = app.person("guest").await;
+    let token = app
+        .auth
+        .create_invite(owner, made, Role::Member, Some("guest@example.com"))
+        .await
+        .unwrap();
+    let session = app.session(guest).await;
+    let invitation = format!("/invite/{token}");
+    for path in [
+        "/settings/account",
+        "/settings/notifications",
+        "/settings/privacy",
+        "/settings/preferences",
+        "/new",
+        &invitation,
+    ] {
+        let page = app.get(path, Some(&session)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert!(
+            app.auth.workspaces(guest).await.unwrap().is_empty(),
+            "{path}"
+        );
+    }
+    // The token in its address stays out of caches, referrers and frames,
+    // signed in or not.
+    let signed_in = app.get(&invitation, Some(&session)).await;
+    let signed_out = app.get(&invitation, None).await;
+    let method_error = app
+        .send("PUT", &invitation, &[("origin", BASE)], None)
+        .await;
+    assert_eq!(method_error.status, StatusCode::METHOD_NOT_ALLOWED);
+    let rerender = app
+        .send(
+            "POST",
+            &invitation,
+            &[("origin", BASE), ("x-topcoat-runtime", "true")],
+            Some(("application/json", "")),
+        )
+        .await;
+    assert_eq!(rerender.status, StatusCode::BAD_REQUEST);
+    let canonical = app.get(&format!("{invitation}/"), None).await;
+    assert!(canonical.status.is_redirection());
+    let joined = app.post(&invitation, Some(&session), "").await;
+    assert_eq!(joined.status, StatusCode::SEE_OTHER);
+    assert_eq!(joined.location(), Some(ws(made, "").as_str()));
+    for page in [
+        signed_in,
+        signed_out,
+        canonical,
+        method_error,
+        rerender,
+        joined,
+    ] {
+        assert_eq!(page.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(page.header("x-frame-options"), Some("DENY"));
+        assert!(
+            page.headers
+                .get_all("cache-control")
+                .iter()
+                .any(|value| value == "no-store, max-age=0")
+        );
+    }
+    let memberships = app.auth.workspaces(guest).await.unwrap();
+    assert_eq!(memberships.len(), 1);
+    assert_eq!(memberships[0].role, Role::Member);
+}
+
+/// An audit log off the plan says so to owners and admins, and points the owner, whose plan it is, to billing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_audit_log_off_the_plan_says_so_and_points_to_billing(pool: PgPool) {
+    const BILLING: &str = r#"href="/settings/billing""#;
+    let auth = Auth::new(pool.clone(), None, Arc::new(NoAuditLog))
+        .with_billing(Arc::new(FakeBilling::default()));
+    let app = App::new(auth, pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap();
+    let grace = app.person("grace").await;
+    app.join(lab.id, grace, Role::Admin).await;
+    let (ada, grace) = (app.session(ada).await, app.session(grace).await);
+
+    let path: &str = &ws(lab.id, "/audit-log");
+    let page = app.get(path, Some(&ada)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(r#"data-slot="not-included""#));
+    assert!(page.body.contains("Not on this plan."));
+    assert!(page.body.contains(BILLING), "the owner's way");
+    assert!(!page.body.contains("Export CSV"));
+    let admin = app.get(path, Some(&grace)).await;
+    assert!(admin.body.contains("Not on this plan."));
+    assert!(
+        !admin.body.contains(BILLING),
+        "the plan is its owner's, not an admin's"
+    );
+    assert_eq!(
+        app.get(&ws(lab.id, "/audit-log/export.csv"), Some(&ada))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        app.get(&ws(lab.id, ""), Some(&ada))
+            .await
+            .body
+            .contains(&format!(r#"href="{path}""#)),
+        "the rail keeps the row"
+    );
+}
+
+/// A name field's cap, in UTF-16 units, lets through every name the server takes.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn name_fields_never_cap_below_the_server(pool: PgPool) {
+    let app = app(pool);
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let ada = app.session(ada).await;
+    let settings = app.get(&ws(lab, "/settings"), Some(&ada)).await;
+    assert!(
+        settings
+            .body
+            .contains(&format!("maxlength=\"{}\"", 2 * MAX_LEN))
+    );
+    assert!(!settings.body.contains(&format!("maxlength=\"{MAX_LEN}\"")));
+}
+
+/// Without JavaScript a phone still reaches sign-in, and, signed in, every rail page.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_phone_without_javascript_can_still_get_around(pool: PgPool) {
+    let app = app(pool);
+    let splash = app.get("/", None).await.body;
+    let menu = between(&splash, r#"<summary aria-label="Menu""#, "</details>");
+    assert!(menu.contains(r#"href="/auth/login""#), "sign-in in it");
+    assert!(menu.contains(r#"href="/auth/signup""#), "sign-up in it");
+
+    let ada = app.person("ada").await;
+    let lab = app.auth.create_workspace(ada, "Lab").await.unwrap().id;
+    let ada = app.session(ada).await;
+    let console = app.get(&ws(lab, ""), Some(&ada)).await.body;
+    let search = between(&console, r#"popovertarget="search""#, ">");
+    assert!(
+        !search.contains("hidden"),
+        "not hidden on a phone: {search}"
+    );
+}
+
+/// The switcher lists workspaces to choose from, so its chevrons point both ways and have no open state to turn to.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_switchers_chevrons_point_both_ways_and_hold_still(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Lab").await;
+    let console = app
+        .get(&ws(world.workspace_id, ""), Some(&world.owner_cookie))
+        .await
+        .body;
+    let button = between(&console, r#"popovertarget="workspace-menu""#, "</button>");
+    assert!(
+        button.contains(r#"d="m7 15l5 5l5-5M7 9l5-5l5 5""#),
+        "Lucide's chevrons-up-down: {button}"
+    );
+    assert!(!button.contains("rotate-"), "nothing turns: {button}");
+}
+
+/// A named member keeps their address underneath, even when both strings are equal.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn member_addresses_are_shown_under_names(pool: PgPool) {
+    let app = app(pool);
+    let owner = app.person("owner").await;
+    let member = app.person("member").await;
+    let workspace = app.auth.create_workspace(owner, "Lab").await.unwrap();
+    app.join(workspace.id, member, Role::Member).await;
+    let cookie = app.session(owner).await;
+    for (chosen, provider, caption) in [
+        (Some("member@example.com"), None, true),
+        (None, Some("member@example.com"), true),
+        (None, None, false),
+    ] {
+        sqlx::query("UPDATE persons SET display_name = $1, name = $2 WHERE id = $3")
+            .bind(chosen)
+            .bind(provider)
+            .bind(member.0)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        let page = app.get(&ws(workspace.id, "/members"), Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let row = between(&page.body, r#"data-email="member@example.com""#, "</li>");
+        assert!(row.contains("<bdi>member@example.com</bdi>"));
+        assert_eq!(row.contains(">member@example.com</span>"), caption);
+    }
+}

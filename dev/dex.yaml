@@ -1,0 +1,48 @@
+# Dex, a local OpenID Connect provider for development. Two people, both with
+# the password `password`. Development only.
+issuer: http://127.0.0.1:5556/dex
+
+storage:
+  type: memory
+
+web:
+  http: 0.0.0.0:5556
+
+# Telmoni's look: dev/dex-theme, mounted as Dex's `telmoni` theme.
+frontend:
+  issuer: Telmoni
+  theme: telmoni
+  # The web files on disk (the image's copy plus the mounted theme), not
+  # the ones built into the binary.
+  dir: /srv/dex/web
+
+oauth2:
+  skipApprovalScreen: true
+  # The server must send PKCE; a sign-in that gets through proves it did.
+  pkce:
+    enforce: true
+    codeChallengeMethodsSupported: ["S256"]
+
+staticClients:
+  - id: telmoni
+    name: Telmoni
+    secret: telmoni-server-dex-secret
+    redirectURIs:
+      - http://127.0.0.1:3000/auth/callback
+
+enablePasswordDB: true
+
+# Dex's own example hash of `password`.
+staticPasswords:
+  - email: ada@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: ada
+    name: Ada Lovelace
+    emailVerified: true
+    userID: 6f1c0c7e-6b1f-4f8e-9a51-0d3a2f6e1a01
+  - email: grace@example.com
+    hash: "$2a$10$2b2cU8CPhOTaGrs1HRQuAueS7JTT5ZHsHSzYiFPm1leZck7Mc8T4W"
+    username: grace
+    name: Grace Hopper
+    emailVerified: true
+    userID: 6f1c0c7e-6b1f-4f8e-9a51-0d3a2f6e1a02

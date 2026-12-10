@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members  = ["crates/*", "xtask"]
+
+[workspace.package]
+version      = "0.0.0"
+edition      = "2024"
+rust-version = "1.100.0"
+publish      = false
+license      = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+# internal
+telmoni-agent    = { path = "crates/agent" }
+telmoni-types    = { path = "crates/types" }
+telmoni-auth     = { path = "crates/auth" }
+telmoni-log      = { path = "crates/log" }
+telmoni-http     = { path = "crates/http" }
+telmoni-http-fake = { path = "crates/http-fake" }
+telmoni-mail     = { path = "crates/mail" }
+telmoni-oidc     = { path = "crates/oidc" }
+telmoni-server   = { path = "crates/server" }
+telmoni-auth-provider = { path = "crates/auth-provider" }
+telmoni-web      = { path = "crates/web" }
+
+# web
+topcoat = { version = "0.12.1", features = ["tailwind", "icon-iconify", "font-fontsource", "sitemap"] }
+# Moves with `topcoat`: the router tests bundle their own assets with it.
+topcoat-asset = "0.12.1"
+tokio   = { version = "1", features = ["full"] }
+http    = "1"
+
+# data
+sqlx       = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros", "migrate"] }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Query strings as Topcoat's `href!` writes them, for links no handler names.
+serde_urlencoded = "0.7"
+time       = { version = "0.3", features = ["large-dates"] }
+uuid       = { version = "1", features = ["serde", "v7"] }
+
+# auth and sessions
+# No HTTP client of its own: telmoni-oidc uses the shared reqwest client, through telmoni-http.
+openidconnect = { version = "4", default-features = false }
+# Invitation mail over SMTP (rustls with ring, as the rest of the tree).
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls-tls"] }
+sha2          = "0.11"
+rand          = "0.10"
+base64        = "0.23"
+# Secrets cleared on drop.
+zeroize       = "1"
+
+# provider calls
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+# misc
+anyhow      = "1"
+futures-util = "0.3"
+thiserror   = "2"
+async-trait = "0.1"
+tracing     = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std", "smallvec", "tracing-log"] }
+# Records from libraries that log through `log`, bridged by telmoni-log.
+log         = "0.4"
+dotenvy     = "0.15"
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+strip         = "symbols"

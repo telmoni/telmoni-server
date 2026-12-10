@@ -1,0 +1,40 @@
+# The image's build context is the repository root. The Dockerfile copies only
+# the manifests, `crates/` and `xtask/`; everything else stays out of what is
+# sent to the builder.
+
+# Build output: large, and never an input.
+target/
+
+# Trees the image never needs.
+.git/
+.github/
+deploy/
+dev/
+scratch/
+
+# Secrets and credentials. A setting reaches a container through its
+# environment at run time; nothing is baked in.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+application_default_credentials.json
+
+# Documentation, local services and tooling state.
+*.md
+docker-compose.yml
+docker-compose.override.yml
+Dockerfile
+.dockerignore
+.claude/
+.codex/
+
+# Editor and OS files.
+.vscode/
+.idea/
+.zed/
+.DS_Store
+*.swp
+*.log
