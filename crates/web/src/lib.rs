@@ -278,9 +278,10 @@ impl Settings {
         Ok(Self {
             hops: proxy_hops(setting("TRUSTED_PROXY_HOPS")?.as_deref())?,
             locations: location_headers(setting("LOCATION_HEADERS")?.as_deref())?,
+            assistant: telmoni_agent::Config::from_settings(setting)?,
+            // Last: every setting is refused before the filesystem is read.
             assets: AssetBundle::load()
                 .context("the asset bundle beside the binary (run `topcoat asset bundle`)")?,
-            assistant: telmoni_agent::Config::from_settings(setting)?,
             server,
             addresses,
             public,
