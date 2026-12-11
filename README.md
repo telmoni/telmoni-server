@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Telmoni puts the coding agents a developer already uses behind one chat in the terminal, over the Agent Client Protocol; that chat is the `telmoni` command, from [telmoni](https://github.com/telmoni/telmoni). This repository is its open core, the server and its console:
+Telmoni puts the coding agents a developer already uses behind one chat in the terminal or Zed’s Agent Panel, over the Agent Client Protocol; that chat is the `telmoni` command, from [telmoni](https://github.com/telmoni/telmoni). This repository is its open core, the server and its console:
 
 - accounts, each with a workspace made with it that its owner can rename, and as many more as they create, while workspace sign-ups are open;
 - workspaces: their members and roles, and invitations by link or email address;

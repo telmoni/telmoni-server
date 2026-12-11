@@ -156,7 +156,7 @@ pub const PAGES: &[DocPage] = &[
     DocPage {
         slug: "cli",
         title: "CLI",
-        summary: "The terminal chat and its commands, signing the telmoni command in with a code approved in the browser, its session, and its workspaces.",
+        summary: "Chatting in the terminal or in Zed, terminal commands, signing the telmoni command in with a code approved in the browser, its session, and its workspaces.",
     },
     DocPage {
         slug: "workspaces",

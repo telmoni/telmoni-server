@@ -138,7 +138,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
             "cli" => {
                 <h1 class="text-2xl">"CLI"</h1>
                 <p>
-                    "The Telmoni CLI runs a terminal chat with the coding agents installed on your machine, using their existing sign-ins. Sign in to Telmoni when you want to list your workspaces."
+                    "The Telmoni CLI runs a chat in your terminal or Zed’s Agent Panel with the coding agents installed on your machine, using their existing sign-ins. Sign in to Telmoni when you want to list your workspaces."
                 </p>
                 <p>
                     "Clone the "
@@ -162,9 +162,15 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     <code>"telmoni resume"</code>
                     " lists the chats held in the current folder, and "
                     <code>"telmoni resume <CHAT>"</code>
-                    " reopens one. "
+                    " reopens one from the folder where it started. "
                     <code>"telmoni forget <CHAT>"</code>
                     " deletes a chat's record, its snapshots of your files and its runs' copies. Chats are kept on your machine."
+                </p>
+                <h2>"Use one thread in Zed"</h2>
+                <p>
+                    "After adding your agents, open Agent Settings in Zed and add a custom external agent. Give it the absolute path to your Telmoni binary as its command and "
+                    <code>"acp"</code>
+                    " as its only argument. Start a Telmoni thread in the Agent Panel. Its model picker lets you switch models and agents. When you choose another agent, review the handover and approve it or keep your current agent."
                 </p>
                 <h2>"Commands in a chat"</h2>
                 <p>
@@ -185,7 +191,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         <tr>
                             <td><code>"/model"</code></td>
                             <td>
-                                "List your agents' models; with a number from the list, pick one"
+                                "List your agents' models. A number picks a model of the working agent."
                             </td>
                         </tr>
                         <tr>
@@ -213,7 +219,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         <tr>
                             <td><code>"/run <agent or model> = <task>"</code></td>
                             <td>
-                                "After your yes, have that agent or model work on the task in a copy of your repository of its own, while the working agent carries on; nothing it changes reaches your files until you keep it"
+                                "After your yes, have that agent or model work on the task in its own clone while the working agent carries on. Use /keep to bring changes from the clone into your files."
                             </td>
                         </tr>
                         <tr>
@@ -223,7 +229,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         <tr>
                             <td><code>"/eval <agents or models> = <task>"</code></td>
                             <td>
-                                "After your yes, give the task to each of them in a run of its own, then compare the runs"
+                                "After your yes, give the task to each of them in a run of its own, then compare the runs. Omit the task to use the last request you sent in this chat."
                             </td>
                         </tr>
                         <tr>
