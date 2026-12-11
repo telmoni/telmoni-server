@@ -201,7 +201,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         <tr>
                             <td><code>"/ask <agent> <question>"</code></td>
                             <td>
-                                "After your yes, have another agent answer one question from a read-only copy of your files, while the working agent carries on"
+                                "After your yes, have another agent answer one question in a copy of your files while the working agent carries on"
                             </td>
                         </tr>
                         <tr>
@@ -330,13 +330,13 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     <code>"/check"</code>
                     " work in a Git working tree, where the chat snapshots your files around each turn into a store of its own: your repository's index, branches and commits are never touched. "
                     <code>"/ask"</code>
-                    ", "
+                    " and "
                     <code>"/check"</code>
-                    ", "
+                    " need Linux and a Git working tree. The reviewer or checker starts in a private copy of the working files. "
                     <code>"/run"</code>
                     " and "
                     <code>"/eval"</code>
-                    " need Linux with Bubblewrap and Git, in a Git working tree: the agent each of them starts is closed off from the network and from your home folder, so it must be one that works offline with no sign-in of its own."
+                    " need a recorded chat in a Git working tree. Each run starts in its own clone. All these agents use their usual sign-in and can reach the files and network you can. Project tests run in a separate checkout with your environment and permissions."
                 </p>
                 <h2>"Signing in"</h2>
                 <p>
