@@ -138,7 +138,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
             "cli" => {
                 <h1 class="text-2xl">"CLI"</h1>
                 <p>
-                    "The Telmoni CLI runs a chat in your terminal or Zed’s Agent Panel with the coding agents installed on your machine, using their existing sign-ins. Sign in to Telmoni when you want to list your workspaces."
+                    "The Telmoni CLI runs a chat in your terminal or in an editor that speaks the Agent Client Protocol (ACP) with the coding agents on your machine, using their existing sign-ins. Sign in to Telmoni when you want to list your workspaces."
                 </p>
                 <p>
                     "Clone the "
@@ -150,8 +150,12 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 <h2>"Start a terminal chat"</h2>
                 <p>
                     "Run "
+                    <code>"telmoni agent install"</code>
+                    " to list the agents in the public ACP registry, and "
+                    <code>"telmoni agent install <ID>"</code>
+                    " to install one and add it; Telmoni checks a downloaded build against the registry's checksum, or installs an npm package with npm. To use an agent already on your machine, run "
                     <code>"telmoni agent scan"</code>
-                    " to find coding agents installed on your machine. Add each one you want to use with "
+                    " and add it with "
                     <code>"telmoni agent add <ID>"</code>
                     ", using its ID from the scan. In your project folder, run "
                     <code>"telmoni chat"</code>
@@ -166,11 +170,11 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     <code>"telmoni forget <CHAT>"</code>
                     " deletes a chat's record, its snapshots of your files and its runs' copies. Chats are kept on your machine."
                 </p>
-                <h2>"Use one thread in Zed"</h2>
+                <h2>"Use one thread in an editor"</h2>
                 <p>
-                    "After adding your agents, open Agent Settings in Zed and add a custom external agent. Give it the absolute path to your Telmoni binary as its command and "
+                    "After adding your agents, add a custom agent server in an ACP v1 editor that provides a picker for session configuration options. Give it the absolute path to your Telmoni binary as its command and "
                     <code>"acp"</code>
-                    " as its only argument. Start a Telmoni thread in the Agent Panel. Its model picker lets you switch models and agents. When you choose another agent, review the handover and approve it or keep your current agent."
+                    " as its only argument. Start a Telmoni thread in one project folder. Leave additional folders, a custom system prompt and initial configuration options unset. Use stdio for any MCP servers. Its model picker lets you switch models and agents. When you choose another agent, review the handover and approve it or keep your current agent."
                 </p>
                 <h2>"Commands in a chat"</h2>
                 <p>
@@ -271,7 +275,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         <tr>
                             <td><code>"/changes"</code></td>
                             <td>
-                                "Show what the last turn changed in your files; with a file's name, how that file changed"
+                                "Show the changes from the most recent turn that changed files. Add a file name to see its diff"
                             </td>
                         </tr>
                         <tr>
