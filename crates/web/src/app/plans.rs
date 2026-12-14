@@ -38,11 +38,11 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     <dl class="plan-cards grid grid-cols-1 gap-page sm:grid-cols-3">
                         #[key(plan.key.as_str())]
                         for plan in &plans {
-                            <div class=(class!(CARD, "flex flex-col gap-gutter px-gutter py-gutter"))>
+                            <div
+                                class=(class!(CARD, "flex flex-col gap-gutter px-gutter py-gutter"))
+                            >
                                 <dt class="text-base font-medium">(&plan.name)</dt>
-                                <dd class="text-sm tabular-nums">
-                                    (&plan.price)
-                                </dd>
+                                <dd class="text-sm tabular-nums">(&plan.price)</dd>
                             </div>
                         }
                     </dl>
