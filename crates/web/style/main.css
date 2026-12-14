@@ -23,7 +23,8 @@
   --foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
   --popover-foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
   --primary: light-dark(oklch(0.2 0 0), oklch(0.92 0 0));
-  --button-secondary: light-dark(var(--sidebar), var(--secondary));
+  /* A step below the cards in light, so a button stands out on the page and on a card. */
+  --button-secondary: light-dark(oklch(0.935 0.006 260), var(--secondary));
   --button-fill: var(--button-secondary);
   --button-border: transparent;
   --action: light-dark(oklch(0.51 0.2 260), oklch(0.56 0.19 260));
@@ -96,9 +97,14 @@
   color: var(--foreground);
 }
 
+/* The price cards (`CARD`) as the console's: a step off the paper in either scheme. */
+.plan-cards {
+  --sidebar: light-dark(oklch(0.965 0.004 260), oklch(0.265 0.008 260));
+}
+
 /* The console's neutrals lean to the action's blue. */
 .theme-console {
-  --background: light-dark(oklch(1 0 0), oklch(0.215 0.007 260));
+  --background: light-dark(oklch(0.985 0.002 250), oklch(0.215 0.007 260));
   --card: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
   --popover: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
   --menu: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
@@ -111,7 +117,7 @@
   --input: light-dark(oklch(0.9 0.008 260), oklch(0.345 0.009 260));
 
   /* The rail, the header and the cards (`CARD`): a step off the page in either scheme. */
-  --sidebar: light-dark(oklch(0.98 0.004 260), oklch(0.265 0.008 260));
+  --sidebar: light-dark(oklch(0.965 0.004 260), oklch(0.265 0.008 260));
   --sidebar-accent: light-dark(oklch(0.93 0.01 260), oklch(0.325 0.011 260));
   --sidebar-accent-foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
   --sidebar-border: light-dark(oklch(0.905 0.006 260), oklch(0.315 0.009 260));

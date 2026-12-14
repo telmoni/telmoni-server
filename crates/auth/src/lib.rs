@@ -8,7 +8,7 @@ mod store;
 
 pub use seam::{Billing, BillingStatus, Entitlements, Limits, NoLimits, Plan};
 pub use service::{Auth, audit, scoped_on};
-pub use store::{database_error, gone, login_is_bound, schema_is_current};
+pub use store::{database_error, gone, hold_workspace, login_is_bound, schema_is_current};
 
 #[cfg(feature = "test-support")]
 pub mod test_support {
@@ -24,6 +24,43 @@ pub mod test_support {
 
     /// A list's limit that cuts nothing.
     pub const ALL: i64 = i64::MAX;
+
+    /// The open invitations of `workspace`, as `viewer` lists them.
+    pub async fn open_invites(
+        auth: &crate::Auth,
+        viewer: PersonId,
+        workspace: WorkspaceId,
+    ) -> Vec<telmoni_types::dto::InviteSummary> {
+        auth.members(viewer, workspace, "", ALL)
+            .await
+            .expect("the members page")
+            .invites
+    }
+
+    /// How many `action` events `workspace`'s audit log holds, read past the
+    /// policies.
+    pub async fn logged(pool: &sqlx::PgPool, workspace: WorkspaceId, action: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM audit_events WHERE workspace_id = $1 AND action = $2",
+        )
+        .bind(workspace.0)
+        .bind(action)
+        .fetch_one(pool)
+        .await
+        .expect("an audit count")
+    }
+
+    /// What `create_invite_once` made: `None` for a replayed form, which it
+    /// refuses as a conflict. Any other refusal fails the test.
+    pub fn made(
+        sent: Result<crate::service::NewInvite, telmoni_types::Error>,
+    ) -> Option<crate::service::NewInvite> {
+        match sent {
+            Ok(invite) => Some(invite),
+            Err(telmoni_types::Error::Conflict(_)) => None,
+            Err(other) => panic!("an invitation refused otherwise: {other:?}"),
+        }
+    }
 
     /// Someone named `label`, signed in with the verified address
     /// `label@example.com` that founding and invitations need.
@@ -86,6 +123,69 @@ pub mod test_support {
                 )
             })
             .collect()
+    }
+
+    /// A personal memory of `fact` in `acme/api`, as a machine sends its
+    /// change from `base`, under a change id of its own.
+    pub fn remembered(
+        id: telmoni_types::MemoryId,
+        base: i64,
+        fact: &str,
+    ) -> telmoni_types::memory::Change {
+        use telmoni_types::memory::{Audience, Change, Kind, Memory, Scope, Source, State};
+        Change {
+            id,
+            change: telmoni_types::RequestId::generate(),
+            base,
+            audience: Audience::Personal,
+            memory: Memory {
+                fact: fact.into(),
+                reason: None,
+                kind: Kind::Preference,
+                scope: Scope::Project {
+                    repository: "acme/api".into(),
+                },
+                clients: Vec::new(),
+                models: Vec::new(),
+                state: State::Active,
+                source: Source::Developer,
+            },
+        }
+    }
+
+    /// A bug fix two agents ran, the first one's run kept: the second's
+    /// lines added and its tokens were not measured, and it removed none.
+    pub fn evaluated() -> telmoni_types::evaluation::Evaluation {
+        use telmoni_types::evaluation::{Ended, Evaluation, Run, Tests};
+        let run = |client: &str, model: &str, kept: bool| Run {
+            client: client.into(),
+            client_version: Some("2.1.0".into()),
+            model: Some(model.into()),
+            mode: Some("default".into()),
+            effort: None,
+            ended: Ended::Finished,
+            tests: Some(if kept { Tests::Passed } else { Tests::Failed }),
+            files: Some(2),
+            added: kept.then_some(14),
+            removed: Some(if kept { 3 } else { 0 }),
+            seconds: Some(312),
+            tokens: kept.then_some(51_234),
+            requests: Some(1),
+            score: None,
+            kept,
+        };
+        Evaluation {
+            id: telmoni_types::EvaluationId::generate(),
+            label: "Fix the flaky sign-in test".into(),
+            kind: "bug fix".into(),
+            repository: "acme/api".into(),
+            baseline: Some(Tests::Failed),
+            set: None,
+            new_release: false,
+            blind: true,
+            judge: None,
+            runs: vec![run("claude", "opus", true), run("codex", "gpt-5", false)],
+        }
     }
 
     /// Limits that leave the audit log out of the plan.

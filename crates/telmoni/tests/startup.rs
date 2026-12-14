@@ -57,6 +57,18 @@ fn startup_refuses_once_before_building_parts() {
         &[],
         &[
             ("PORT", "3000"),
+            ("HOST", "invalid host"),
+            ("PUBLIC_URL", "https://example.invalid"),
+            ("APP_DATABASE_URL", "postgres://app@localhost/db"),
+            ("TRUSTED_PROXY_HOPS", "private-marker"),
+        ],
+        "TRUSTED_PROXY_HOPS must be between 0 and 99",
+    );
+    refusal(
+        &working,
+        &[],
+        &[
+            ("PORT", "3000"),
             ("DATABASE_URL", "postgres://owner@localhost/db"),
             ("APP_DATABASE_URL", "postgres://app@localhost/db"),
             ("AGENT_MODEL_PROVIDER", "openai"),

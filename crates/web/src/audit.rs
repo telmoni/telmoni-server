@@ -18,8 +18,8 @@ use topcoat::{
 
 use crate::{
     components::{
-        BUTTON, CARD, EMPTY, SECONDARY_BUTTON, owner_billing_page, page_header, table_card,
-        utc_time,
+        BUTTON, CARD, EMPTY, SECONDARY_BUTTON, TABLE_HEAD, TH, TIME_CELL, owner_billing_page,
+        page_header, table_card, utc_time,
     },
     guard::{auth, page_error, require_me},
     links,
@@ -45,6 +45,10 @@ pub fn label(action: AuditAction) -> &'static str {
         AuditAction::MemberAccountDeleted => "Deleted their account",
         AuditAction::InviteRevoked => "Revoked an invitation",
         AuditAction::InviteDeclined => "Declined an invitation",
+        AuditAction::MemoryCreated => "Wrote a memory",
+        AuditAction::MemoryChanged => "Changed a memory",
+        AuditAction::MemoryRetired => "Retired a memory",
+        AuditAction::EvaluationRecorded => "Recorded an evaluation",
     }
 }
 
@@ -118,11 +122,11 @@ async fn audit_table(cx: &Cx, events: Vec<AuditEvent>) -> Result<impl View> {
             <p class=(class!(CARD, EMPTY))>"Nothing recorded yet."</p>
         } else {
             table_card(
-                <thead class="text-left text-xs text-muted-foreground">
+                <thead class=(TABLE_HEAD)>
                     <tr class="border-b border-border">
-                        <th class="px-gutter py-2 font-normal">"When"</th>
-                        <th class="px-gutter py-2 font-normal">"Who"</th>
-                        <th class="px-gutter py-2 font-normal">"What"</th>
+                        <th class=(TH)>"When"</th>
+                        <th class=(TH)>"Who"</th>
+                        <th class=(TH)>"What"</th>
                     </tr>
                 </thead>
                 <tbody class="divide-y divide-border">
@@ -130,11 +134,7 @@ async fn audit_table(cx: &Cx, events: Vec<AuditEvent>) -> Result<impl View> {
                     #[key(index)]
                     for (index, e) in events.into_iter().enumerate() {
                         <tr data-action=(e.action.as_str())>
-                            <td
-                                class="px-gutter py-2 whitespace-nowrap text-muted-foreground tabular-nums"
-                            >
-                                utc_time(at: &e.at)
-                            </td>
+                            <td class=(TIME_CELL)>utc_time(at: &e.at)</td>
                             <td class="px-gutter py-2">
                                 <bdi>(&e.actor)</bdi>
                                 if let Some(id) = e.actor_id {

@@ -3163,6 +3163,7 @@ dependencies = [
  "hyper-rustls",
  "reqwest",
  "rustls",
+ "telmoni-types",
 ]
 
 [[package]]

@@ -57,6 +57,11 @@ pub const CARD: StaticClass = class!("card rounded-menu bg-sidebar");
 pub const LIST_ROWS: StaticClass = class!("divide-y divide-border px-gutter");
 /// A card's words when its list is empty, with [`CARD`].
 pub const EMPTY: StaticClass = class!("px-gutter py-6 text-center text-sm text-muted-foreground");
+/// A data table's header row, its heading cells, and a cell holding a time.
+pub const TABLE_HEAD: StaticClass = class!("text-left text-xs text-muted-foreground");
+pub const TH: StaticClass = class!("px-gutter py-2 font-normal");
+pub const TIME_CELL: StaticClass =
+    class!("px-gutter py-2 whitespace-nowrap text-muted-foreground tabular-nums");
 // It turns up while the menu, the element after its button, is open.
 const CHEVRON: StaticClass = class!(
     "size-icon shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
@@ -1322,7 +1327,8 @@ async fn invite_panel(cx: &Cx, workspace: &WorkspaceSummary) -> Result<impl View
                         for role in Role::ASSIGNABLE {
                             <option
                                 value=(role.as_str())
-                                selected=(role == Role::Member)
+                                selected=(role.as_str()
+                                    == typed(cx, "role").unwrap_or(Role::Member.as_str()))
                             >
                                 (role.as_str())
                             </option>
@@ -1631,8 +1637,8 @@ pub async fn paper_shell(
                 <div
                     class=(class!(
                         "flex h-full items-center justify-between gap-8",
-                        SPLASH_FRAME if page == PaperPage::Splash else PUBLIC_SHELL,
-                        PUBLIC_GUTTER if page != PaperPage::Splash,
+                        SPLASH_FRAME if page.has_site_links() else PUBLIC_SHELL,
+                        PUBLIC_GUTTER if !page.has_site_links(),
                     ))
                 >
                     if page.has_site_links() {
@@ -1668,7 +1674,7 @@ pub async fn paper_shell(
                             >
                                 public_links(page: page)
                             </nav>
-                            if page != PaperPage::Splash {
+                            if !page.has_site_links() {
                                 footer_credits()
                             }
                         </div>
@@ -1692,8 +1698,8 @@ pub async fn paper_shell(
                 }
                 <div class="flex min-w-0 flex-1 flex-col">(child)</div>
             </div>
-            if page == PaperPage::Splash {
-                splash_footer()
+            if page.has_site_links() {
+                site_footer()
             } else if !docs {
                 <footer class=(class!(PUBLIC_SHELL, "hidden lg:block"))>
                     <div class=(PUBLIC_RAIL)>footer_credits()</div>
@@ -1739,7 +1745,7 @@ async fn footer_credits(
 }
 
 #[component]
-async fn splash_footer(cx: &Cx) -> Result<impl View> {
+async fn site_footer(cx: &Cx) -> Result<impl View> {
     Ok(view! {
         <footer class="border-t border-border">
             <div class=(class!(SPLASH_FRAME, "py-6"))>
@@ -1794,10 +1800,10 @@ async fn public_links(cx: &Cx, page: PaperPage) -> Result<impl View> {
                 <form method="post" action=(links::logout(cx))>
                     <button type="submit" class=(SECONDARY_BUTTON)>"Sign out"</button>
                 </form>
-                <a href=(links::home(cx)) class=(BUTTON)>"Console"</a>
+                <a href=(links::home(cx)) class=(SECONDARY_BUTTON)>"Console"</a>
             } else {
                 <a href=(links::login_plain(cx)) class=(SECONDARY_BUTTON)>"Sign in"</a>
-                <a href=(links::signup(cx)) class=(BUTTON)>"Sign up"</a>
+                <a href=(links::signup(cx)) class=(SECONDARY_BUTTON)>"Sign up"</a>
             }
         </div>
     })
@@ -2524,7 +2530,7 @@ pub use telmoni_types::name::isolate;
 
 /// A form's own id, sent with it: the server acts on a form sent twice once.
 #[component]
-async fn request_field(cx: &Cx) -> Result<impl View> {
+pub async fn request_field(cx: &Cx) -> Result<impl View> {
     Ok(view! {
         <input type="hidden" name="request" value=(RequestId::generate().to_string())>
     })

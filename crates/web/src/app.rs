@@ -353,7 +353,7 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
                         <div class="mt-8 flex flex-wrap items-center gap-gutter">
                             <a
                                 href=(links::doc(cx, "cli"))
-                                class=(class!(BUTTON, "min-h-11 px-5"))
+                                class=(class!(SECONDARY_BUTTON, "min-h-11 px-5"))
                             >
                                 "Set up the CLI"
                             </a>

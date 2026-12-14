@@ -1,10 +1,10 @@
 use telmoni_types::TokenHash;
 use topcoat::{
     Result,
-    context::{Cx, context},
+    context::Cx,
     router::{
         error::{internal_server_error, see_other, too_many_requests},
-        query_params, request,
+        query_params,
         response::Response,
         route,
     },
@@ -13,7 +13,7 @@ use topcoat::{
 
 use super::{
     Began,
-    login::{SignInLimits, Step, no_store},
+    login::{Step, no_store, retry_after},
     take_attempt,
 };
 use crate::{
@@ -110,12 +110,10 @@ pub async fn callback(cx: &Cx) -> Result<Response> {
         }
         return refused(cx, "The sign-in was cancelled, or the provider refused it.");
     };
-    if let Some(retry) = context::<SignInLimits>(cx).retry_after(
-        Step::Callback,
-        request::client_ip(cx),
-        std::time::Instant::now(),
-    )? {
-        return no_store(cx, too_many_requests(retry));
+    match retry_after(cx, Step::Callback).await {
+        Ok(Some(retry)) => return no_store(cx, too_many_requests(retry)),
+        Ok(None) => {}
+        Err(error) => return turned_away(cx, error),
     }
     let admitted = match auth.finish_login(&began.state, state, code.clone()).await {
         Ok(admitted) => admitted,

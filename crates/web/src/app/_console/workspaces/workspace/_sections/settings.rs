@@ -1,7 +1,7 @@
 //! `/workspaces/{workspace}/settings`: to rename the workspace or delete it.
 
 use serde::Deserialize;
-use telmoni_auth::service::deletion_phrase;
+use telmoni_auth::service::{DELETION_WORD, deletion_phrase};
 use telmoni_types::{Action, can};
 use topcoat::{
     Result,
@@ -107,7 +107,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 <label for="delete-workspace-confirm" class="text-sm">
                                     "Type "
                                     <code>
-                                        "delete "
+                                        (DELETION_WORD)
+                                        " "
                                         <bdi>(&workspace.name)</bdi>
                                     </code>
                                     " to confirm."
@@ -167,14 +168,14 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
             auth(cx)
                 .rename_workspace(me.id, workspace, &name)
                 .await
-                .map_err(|e| field_error(cx, e, "name", &[("name", &name)]))?;
+                .map_err(|e| field_error(cx, e, "name", &name))?;
             Err(back(cx, Notice::Saved))
         }
         Change::Delete { confirm } => {
             auth(cx)
                 .delete_workspace(me.id, workspace, &confirm)
                 .await
-                .map_err(|e| field_error(cx, e, "confirm", &[("confirm", &confirm)]))?;
+                .map_err(|e| field_error(cx, e, "confirm", &confirm))?;
             flash(cx, "Workspace deleted.");
             Ok(see_other(links::home(cx)))
         }

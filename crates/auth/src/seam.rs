@@ -41,15 +41,10 @@ pub trait Entitlements: Send + Sync {
         Ok(None)
     }
 
-    /// The caps, to show beside what is used. The checks below enforce them.
+    /// The caps: shown beside what is used, and enforced by the core, the
+    /// workspace made with an account counted in its owner's.
     fn limits(&self) -> Limits {
         Limits::default()
-    }
-
-    /// May this person own one more workspace? `current` is how many they
-    /// own. Not asked for the one made with their account.
-    async fn may_create_workspace(&self, _person: PersonId, _current: usize) -> Result<(), Error> {
-        Ok(())
     }
 
     /// Why this workspace may not read its audit log, said to its owner

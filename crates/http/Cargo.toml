@@ -13,6 +13,7 @@ license.workspace = true
 hyper-rustls.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+telmoni-types.workspace = true
 
 [lints]
 workspace = true

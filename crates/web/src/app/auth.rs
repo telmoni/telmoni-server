@@ -21,13 +21,15 @@ use crate::{guard::cookie_jar, links};
 /// start a sign-in as themselves and get a victim to finish it (login CSRF).
 const ATTEMPT_COOKIE: &str = "telmoni_login";
 
-/// Remember the OAuth attempt `state` this browser began, for ten minutes,
-/// sent only to the folder where its callback lives.
+/// Remember the OAuth attempt `state` this browser began, as long as the
+/// attempt lasts, sent only to the folder where its callback lives.
 pub(crate) fn remember_attempt(cx: &Cx, state: String) {
     cookie_jar(cx).add(
         Cookie::build((ATTEMPT_COOKIE, state))
             .path(links::auth_folder(cx))
-            .max_age(Duration::minutes(10)),
+            .max_age(Duration::minutes(
+                telmoni_auth::service::SIGN_IN_ATTEMPT_MINUTES,
+            )),
     );
 }
 

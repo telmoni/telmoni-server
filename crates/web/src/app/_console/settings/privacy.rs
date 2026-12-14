@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use telmoni_auth::service::deletion_phrase;
+use telmoni_auth::service::{DELETION_WORD, deletion_phrase};
 use telmoni_types::{WorkspaceId, dto::SessionHolder};
 use topcoat::{
     Result,
@@ -143,13 +143,15 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         value=(typed(cx, "confirm").unwrap_or_default())
                         required=""
                         autocomplete="off"
-                        placeholder="delete"
-                        aria-label="Type delete to confirm"
+                        placeholder=(DELETION_WORD)
+                        aria-label=(format!("Type {DELETION_WORD} to confirm"))
                         class=(class!(INPUT, "sm:max-w-xs"))
                     >
                 } else {
                     <p class="text-sm">
-                        "You own these workspaces, so they are deleted too: their invitations and audit log go with them, and their other members lose access. To confirm, type delete and each one's name, as it is shown."
+                        "You own these workspaces, so they are deleted too: their invitations and audit log go with them, and their other members lose access. To confirm, type "
+                        (DELETION_WORD)
+                        " and each one's name, as it is shown."
                     </p>
                     #[key(o.id.to_string())]
                     for o in &owned {
@@ -162,7 +164,8 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                 <span>
                                     "Type "
                                     <code>
-                                        "delete "
+                                        (DELETION_WORD)
+                                        " "
                                         <bdi>(&o.name)</bdi>
                                     </code>
                                 </span>

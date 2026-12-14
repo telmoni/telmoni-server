@@ -30,6 +30,15 @@ pub struct WorkspaceSummary {
     pub is_default: bool,
 }
 
+impl WorkspaceSummary {
+    /// Whether this is the caller's own default workspace: said to its
+    /// owner alone, as to everyone else it is a workspace like any.
+    #[must_use]
+    pub fn is_own_default(&self) -> bool {
+        self.is_default && self.role == Role::Owner
+    }
+}
+
 /// A workspace's dashboard: when it was made, and whose it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDetail {
@@ -49,6 +58,16 @@ pub struct Member {
     pub role: Role,
     /// When they joined.
     pub added_at: String,
+}
+
+/// What came after a machine's last read of a workspace's feed: a page of
+/// it, the place to read from next, and whether more waits there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feed<T> {
+    pub items: Vec<T>,
+    /// The place of the last item, or the one read from when none came.
+    pub cursor: i64,
+    pub more: bool,
 }
 
 /// The start of a list a page cuts short: the rows it shows, and how many

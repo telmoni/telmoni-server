@@ -12,7 +12,6 @@ pub mod memory;
 pub mod settings;
 pub mod usage;
 
-use telmoni_types::Role;
 use topcoat::{
     Result,
     context::{Cx, try_context},
@@ -77,8 +76,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .workspace_detail(me.id, *workspace(cx)?)
         .await
         .map_err(page_error)?;
-    // Said to its owner alone: to everyone else it is a workspace like any.
-    let default = workspace.is_default && workspace.role == Role::Owner;
+    let default = workspace.is_own_default();
     Ok(view! {
         page_header(title: &workspace.name)
         <dl

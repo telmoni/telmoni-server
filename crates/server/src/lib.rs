@@ -247,13 +247,17 @@ async fn migrate_as(owner: PgConnectOptions, build: Option<&Migrator>) -> anyhow
 }
 
 /// Connect to the database as the app and assemble the service from `parts`.
-/// The schema must be this build's already ([`migrate`]), and the login one
-/// that row-level security binds.
+/// The schema must be this build's already ([`migrate`]), its own tables
+/// (`build`) included, and the login one that row-level security binds.
 ///
 /// # Errors
 /// The database cannot be reached, is not migrated, or the login is the
 /// tables' owner or may bypass row-level security.
-pub async fn assemble(settings: Settings, parts: Parts) -> anyhow::Result<Auth> {
+pub async fn assemble(
+    settings: Settings,
+    parts: Parts,
+    build: Option<&Migrator>,
+) -> anyhow::Result<Auth> {
     let started = Instant::now();
     let pool = PgPoolOptions::new()
         .max_connections(settings.connections)
@@ -262,7 +266,7 @@ pub async fn assemble(settings: Settings, parts: Parts) -> anyhow::Result<Auth> 
         .map_err(database_failure)
         .context("connecting to the database as the app (APP_DATABASE_URL)")?;
     anyhow::ensure!(
-        telmoni_auth::schema_is_current(&pool)
+        telmoni_auth::schema_is_current(&pool, build)
             .await
             .map_err(database_failure)
             .context("reading the schema's version as the app")?,
@@ -437,7 +441,7 @@ mod tests {
     #[sqlx::test(migrations = false)]
     async fn the_migration_login_cannot_serve(_: PgPoolOptions, owner: PgConnectOptions) {
         migrate_as(owner.clone(), None).await.unwrap();
-        let error = assemble(serving(owner), Parts::default())
+        let error = assemble(serving(owner), Parts::default(), None)
             .await
             .err()
             .expect("the owner's login was accepted for serving");
@@ -476,7 +480,7 @@ mod tests {
         let extra = settings.app_pool(5);
         assert_eq!(extra.size(), 0);
         assert_eq!(extra.connect_options().get_username(), user);
-        let error = assemble(settings, Parts::default())
+        let error = assemble(settings, Parts::default(), None)
             .await
             .err()
             .expect("a rejected login");
@@ -498,7 +502,7 @@ mod tests {
     ) {
         let app = app_login(&owner);
         let refused = async || {
-            let error = assemble(serving(app.clone()), Parts::default())
+            let error = assemble(serving(app.clone()), Parts::default(), None)
                 .await
                 .err()
                 .expect("an unmigrated database was served");
@@ -515,7 +519,7 @@ mod tests {
         assert_eq!(tables().await, 0, "serving created tables");
         for _ in 0..2 {
             migrate_as(owner.clone(), None).await.unwrap();
-            assemble(serving(app.clone()), Parts::default())
+            assemble(serving(app.clone()), Parts::default(), None)
                 .await
                 .unwrap();
         }
@@ -526,7 +530,8 @@ mod tests {
         refused().await;
     }
 
-    /// A build's schema is applied after the core's, whose tables it may name.
+    /// A build's schema is applied after the core's, whose tables it may name,
+    /// and serving refuses a database without it.
     #[sqlx::test(migrations = false)]
     async fn a_builds_schema_follows_the_cores(_: PgPoolOptions, owner: PgConnectOptions) {
         let mut build = Migrator::with_migrations(vec![Migration::new(
@@ -534,15 +539,28 @@ mod tests {
             "notes".into(),
             MigrationType::Simple,
             SqlStr::from_static(
-                "CREATE TABLE extra.notes (person uuid NOT NULL REFERENCES public.persons (id))",
+                "CREATE TABLE extra.notes (person uuid NOT NULL REFERENCES public.persons (id));
+                 GRANT USAGE ON SCHEMA extra TO telmoni_app;
+                 GRANT SELECT (version, checksum, success) ON extra._sqlx_migrations TO telmoni_app;",
             ),
             false,
         )]);
         build.create_schema("extra");
         build.dangerous_set_table_name("extra._sqlx_migrations");
+        migrate_as(owner.clone(), None).await.unwrap();
+        let Err(error) = assemble(serving(app_login(&owner)), Parts::default(), Some(&build)).await
+        else {
+            panic!("served without the build's own tables");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("run the `migrate` command first"),
+            "{error:#}"
+        );
         for _ in 0..2 {
             migrate_as(owner.clone(), Some(&build)).await.unwrap();
-            assemble(serving(app_login(&owner)), Parts::default())
+            assemble(serving(app_login(&owner)), Parts::default(), Some(&build))
                 .await
                 .unwrap();
         }

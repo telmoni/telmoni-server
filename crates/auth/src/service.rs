@@ -4,6 +4,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
@@ -15,13 +16,14 @@ use futures_util::{StreamExt, stream};
 use sqlx::{PgConnection, PgPool};
 use telmoni_auth_provider::{Attempt, Email, Identity, Screen, SignIn, is_token, new_token};
 use telmoni_types::{
-    Action, AuditAction, Error, InviteId, PersonId, RequestId, Role, RoleChangeId, TokenHash,
-    WorkspaceId, can,
+    Action, AuditAction, Error, EvaluationId, InviteId, MemoryId, PersonId, RequestId, Role,
+    RoleChangeId, TokenHash, WorkspaceId, can,
     dto::{
-        AuditLog, Created, IncomingInvite, InvitePreview, InviteSummary, Matches, Me, Member,
+        AuditLog, Created, Feed, IncomingInvite, InvitePreview, InviteSummary, Matches, Me, Member,
         OwnedWorkspace, RoleChange, SessionSummary, Usage, WorkspaceDetail, WorkspaceSummary,
     },
-    name,
+    evaluation::{Evaluation, KindTally, Recorded, Uploaded},
+    memory, name,
 };
 
 use crate::{
@@ -109,11 +111,15 @@ async fn revoke_each(provider: &dyn SignIn, sessions: Vec<String>) -> Vec<String
         .await
 }
 
+/// What a deletion asks to be typed: alone for an account that owns no
+/// workspace, else before each workspace's name ([`deletion_phrase`]).
+pub const DELETION_WORD: &str = "delete";
+
 /// What deleting a workspace named `name` asks its owner to type, on its own
 /// or with their account: each run of spaces as one, as a page shows it.
 #[must_use]
 pub fn deletion_phrase(name: &str) -> String {
-    spaced(&format!("delete {name}"))
+    spaced(&format!("{DELETION_WORD} {name}"))
 }
 
 /// `text` trimmed, each run of whitespace (a no-break space too) one space.
@@ -200,6 +206,11 @@ impl Origin {
 /// How long an invitation link works: a week. The mail and the invite panel
 /// word it from here.
 pub const INVITE_TTL_HOURS: i64 = 7 * 24;
+/// How long a sign-in attempt waits for its callback: `app.save_login_attempt`'s
+/// interval, which the attempt's cookie lasts as long as.
+pub const SIGN_IN_ATTEMPT_MINUTES: i64 = 10;
+/// The most time an approved CLI has to claim its session, as set by `app.answer_device_request`.
+pub const DEVICE_CLAIM_WINDOW: &str = "two minutes";
 /// Billing calls in flight at once on one server, each holding a connection
 /// for its provider's round trip: a fifth of the app's ten, so reads go on.
 const BILLING_CALLS: u8 = 2;
@@ -210,6 +221,60 @@ const READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const CLI_TOKEN_PREFIX: &str = telmoni_types::prefix::CLI_TOKEN;
 /// User codes tried for a CLI's sign-in before too many are said to wait.
 const USER_CODE_TRIES: usize = 4;
+/// A form's edit of a memory that changed since the form was shown.
+pub const STALE_FORM: &str = "This memory changed since the page was opened. Its newest version is shown: try again to replace it.";
+/// The most memories, and records, one read of a feed gives.
+const MEMORY_PAGE: usize = 200;
+const EVALUATION_PAGE: usize = 100;
+/// The most memories, and records, a page lists.
+pub const LISTED: usize = 500;
+
+/// How a change made from an older version than a memory's newest is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stale {
+    /// Kept beside the newer versions until a change from the newest
+    /// settles them: an edit a machine made while another made its own.
+    Keep,
+    /// Refused, so the person sees the newer version before replacing it.
+    Refuse,
+}
+
+/// What a form changes in a memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryEdit {
+    /// Its fact, and the reason for it, if any.
+    Words {
+        fact: String,
+        reason: Option<String>,
+    },
+    Retire,
+}
+
+/// A feed's place to read from: 0, its start, or later.
+fn from(since: i64) -> Result<i64, Error> {
+    if since < 0 {
+        return Err(Error::Invalid(
+            "A feed is read from place 0 or later.".into(),
+        ));
+    }
+    Ok(since)
+}
+
+/// One more than a page, to learn whether more waits.
+fn ask(page: usize) -> i64 {
+    i64::try_from(page).map_or(i64::MAX, |n| n + 1)
+}
+
+/// A page of a feed read after `since`, from `rows` as [`ask`]ed.
+fn feed<T>(mut rows: Vec<(i64, T)>, since: i64, page: usize) -> Feed<T> {
+    let more = rows.len() > page;
+    rows.truncate(page);
+    Feed {
+        cursor: rows.last().map_or(since, |(place, _)| *place),
+        items: rows.into_iter().map(|(_, item)| item).collect(),
+        more,
+    }
+}
 
 /// A transaction on `pool` acting as `person` (or as nobody), under row-level
 /// security: it drops to the `telmoni_app` role, which the policies bind,
@@ -224,15 +289,7 @@ pub async fn scoped_on(pool: &PgPool, person: Option<PersonId>) -> Result<Tx<'st
         .begin_with(READ_COMMITTED)
         .await
         .map_err(database_error)?;
-    sqlx::query("SET LOCAL ROLE telmoni_app")
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
-    sqlx::query("SELECT set_config('app.person_id', $1, true)")
-        .bind(person.map_or_else(String::new, |p| p.0.to_string()))
-        .execute(&mut *tx)
-        .await
-        .map_err(database_error)?;
+    store::act_as(&mut tx, person).await?;
     Ok(tx)
 }
 
@@ -299,6 +356,19 @@ async fn end_account(mut tx: Tx<'_>, person: PersonId) -> Result<usize, Error> {
         store::remove_member(&mut tx, workspace.id, person).await?;
         left += 1;
     }
+    // Their row, held to the commit: an acceptance from here on waits, then
+    // finds nobody to join. One that committed since the list was read is
+    // refused here rather than removed without its audit event.
+    store::lock_person_row(&mut tx, person).await?;
+    if store::workspaces_of(&mut tx, person)
+        .await?
+        .iter()
+        .any(|workspace| workspace.role != Role::Owner)
+    {
+        return Err(Error::Conflict(
+            "You joined a workspace while deleting your account. Delete it again.".into(),
+        ));
+    }
     if store::delete_person(&mut tx, person).await? == 0 {
         return Err(Error::NotFound);
     }
@@ -339,13 +409,30 @@ async fn founding_checks(tx: &mut Tx<'_>, person: PersonId) -> Result<(), Error>
     Ok(())
 }
 
+fn require_assignable(role: Role) -> Result<(), Error> {
+    if !Role::ASSIGNABLE.contains(&role) {
+        return Err(Error::Invalid(
+            "A workspace's owner is the person who founded it.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A row can disappear or a policy can refuse the write after a demotion.
+fn require_change(affected: u64) -> Result<(), Error> {
+    if affected == 0 {
+        return Err(Error::Forbidden("That change is not allowed.".into()));
+    }
+    Ok(())
+}
+
 /// Refusals said in several places.
 const VERIFY_EMAIL: &str = "Verify your email address to continue.";
-const NOT_ALLOWED: &str = "That change is not allowed.";
 const INVITATION_GONE: &str = "That invitation is no longer available.";
 const MEMBERSHIP_GONE: &str = "That membership is no longer available.";
-const OWNER_FOUNDED: &str = "A workspace's owner is the person who founded it.";
 const DEFAULT_STAYS: &str = "Your default workspace is deleted with your account, not on its own.";
+/// Logged wherever a workspace ends, so one search finds every way it can.
+const WORKSPACE_DELETED: &str = "workspace.deleted";
 
 #[derive(Clone)]
 pub struct Auth {
@@ -365,11 +452,13 @@ struct Inner {
 
 struct BillingSlot<'a>(&'a AtomicU8);
 
-/// A new invitation: its link's token, shown once, and the address it was
-/// made for as auth stored and counted it, which is the one to mail.
+/// A new invitation: its link's token, shown once, the address it was
+/// made for as auth stored and counted it, which is the one to mail, and
+/// the workspace's name as it stood, for the mail.
 pub struct NewInvite {
     pub token: String,
     pub email: Option<String>,
+    pub workspace_name: String,
 }
 
 /// A live session: who holds it, and its whole seconds left.
@@ -549,17 +638,27 @@ impl Auth {
         }
     }
 
-    /// Whether `person`, held by their lock, may own one more workspace.
+    /// Whether `person`, held by their lock, may own one more workspace under
+    /// the build's cap. The cap counts the one made with their account, made
+    /// yet or not: founding needs sign-ups open, so their next visit makes it.
     async fn require_workspace_capacity(
         &self,
         db: &mut PgConnection,
         person: PersonId,
     ) -> Result<(), Error> {
-        let current = store::count_owned_workspaces(db, person).await?;
-        self.inner
-            .entitlements
-            .may_create_workspace(person, current)
-            .await
+        let Some(cap) = self.inner.entitlements.limits().workspaces_per_person else {
+            return Ok(());
+        };
+        let owned = store::count_owned_workspaces(db, person).await?;
+        let default_to_make = usize::from(!store::has_default_workspace(db, person).await?);
+        if owned + default_to_make < cap {
+            return Ok(());
+        }
+        Err(Error::Forbidden(if cap == 1 {
+            "An account can own 1 workspace.".into()
+        } else {
+            format!("An account can own {cap} workspaces.")
+        }))
     }
 
     pub async fn workspace_write_restriction(
@@ -594,6 +693,29 @@ impl Auth {
     }
 
     // ── sign-in ─────────────────────────────────────────────────────────────
+
+    /// Charge an attempt before contacting a provider. A refusal leaves the
+    /// window unchanged and returns the seconds until its next opening.
+    pub async fn sign_in_retry_after(
+        &self,
+        step: session::SignInStep,
+        source: Option<IpAddr>,
+    ) -> Result<Option<u64>, Error> {
+        let mut tx = self.scoped(None).await?;
+        let salt = store::sign_in_salt(&mut tx).await?;
+        let bucket = session::source_bucket(salt, source);
+        let retry = store::sign_in_retry_after(&mut tx, step, bucket).await?;
+        commit(tx, ()).await?;
+        if retry.is_some() {
+            tracing::info!(
+                target: "telmoni_security",
+                event = "auth.rate_limited",
+                step = step.name(),
+                "sign-in refused: too many from one source"
+            );
+        }
+        Ok(retry)
+    }
 
     /// Start a sign-in: the URL to send the browser to, and the `state` that the
     /// caller must also hand the browser in a cookie, so the callback can tell
@@ -1176,15 +1298,14 @@ impl Auth {
         email: Option<&str>,
     ) -> Result<String, Error> {
         self.create_invite_once(person, workspace, role, email, RequestId::generate())
-            .await?
+            .await
             .map(|made| made.token)
-            .ok_or(Error::Internal)
     }
 
     /// Make an invitation link's token. Shown once: only its hash is kept.
     /// Sent to `email` when one is given: its owner then also finds it in
     /// their account. The caller mails the link. Replaying a submitted
-    /// `request` never creates or mails a second invitation (`None`).
+    /// `request` never creates or mails a second invitation: it is refused.
     #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, %role))]
     pub async fn create_invite_once(
         &self,
@@ -1193,7 +1314,7 @@ impl Auth {
         role: Role,
         email: Option<&str>,
         request: RequestId,
-    ) -> Result<Option<NewInvite>, Error> {
+    ) -> Result<NewInvite, Error> {
         let mut tx = self.scoped(Some(person)).await?;
         let workspace = workspace_allowing(
             &mut tx,
@@ -1208,9 +1329,7 @@ impl Auth {
             .filter(|raw| !raw.is_empty())
             .map(invitation_email)
             .transpose()?;
-        if !Role::ASSIGNABLE.contains(&role) {
-            return Err(Error::Invalid(OWNER_FOUNDED.into()));
-        }
+        require_assignable(role)?;
         // Account deletion holds the sender before it closes billing.
         store::lock_person(&mut tx, person).await?;
         self.require_workspace_writable(&mut tx, workspace.id)
@@ -1226,7 +1345,12 @@ impl Auth {
         )
         .await?
         {
-            return commit(tx, None).await;
+            // Even on replay, admission clears old invitations and usage.
+            commit(tx, ()).await?;
+            return Err(Error::Conflict(
+                "That invitation was already created. Check pending invitations or create a new one."
+                    .into(),
+            ));
         }
         let detail = match &email {
             Some(e) => format!("{e}, as {role}"),
@@ -1240,7 +1364,11 @@ impl Auth {
             addressed = email.is_some(),
             "invitation made"
         );
-        Ok(Some(NewInvite { token, email }))
+        Ok(NewInvite {
+            token,
+            email,
+            workspace_name: workspace.name,
+        })
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, invite_id = %invite))]
@@ -1334,9 +1462,7 @@ impl Auth {
             "change roles",
         )
         .await?;
-        if !Role::ASSIGNABLE.contains(&role) {
-            return Err(Error::Invalid(OWNER_FOUNDED.into()));
-        }
+        require_assignable(role)?;
         if role == Role::Admin {
             self.require_workspace_writable(&mut tx, workspace.id)
                 .await?;
@@ -1360,9 +1486,7 @@ impl Auth {
         // A self-demotion gives up the authority that records this change.
         let detail = format!("{}, to {role}", name::isolate(&who));
         store::audit(&mut tx, workspace.id, action, &detail).await?;
-        if store::set_role(&mut tx, workspace.id, target, role).await? == 0 {
-            return Err(Error::Forbidden(NOT_ALLOWED.into()));
-        }
+        require_change(store::set_role(&mut tx, workspace.id, target, role).await?)?;
         commit(tx, ()).await?;
         tracing::info!(
             target: "telmoni_security",
@@ -1420,9 +1544,7 @@ impl Auth {
         };
         // Recorded first: a person leaving is still a member while they write it.
         store::audit(&mut tx, workspace.id, action, &detail).await?;
-        if store::remove_member(&mut tx, workspace.id, target).await? == 0 {
-            return Err(Error::Forbidden(NOT_ALLOWED.into()));
-        }
+        require_change(store::remove_member(&mut tx, workspace.id, target).await?)?;
         commit(tx, ()).await?;
         tracing::info!(
             target: "telmoni_security",
@@ -1457,10 +1579,7 @@ impl Auth {
         self.require_workspace_writable(&mut tx, workspace.id)
             .await?;
         let previous = store::locked_workspace_name(&mut tx, workspace.id).await?;
-        // Zero rows: the policies refused (a demotion since the check above).
-        if store::rename_workspace(&mut tx, workspace.id, &name).await? == 0 {
-            return Err(Error::Forbidden(NOT_ALLOWED.into()));
-        }
+        require_change(store::rename_workspace(&mut tx, workspace.id, &name).await?)?;
         let action = AuditAction::WorkspaceRenamed;
         if previous != name {
             let detail = format!("{} → {}", name::isolate(&previous), name::isolate(&name));
@@ -1504,14 +1623,11 @@ impl Auth {
                 name::isolate(&phrase)
             )));
         }
-        // Zero rows: gone meanwhile, or the policy refused.
-        if store::delete_workspace(&mut tx, workspace.id).await? == 0 {
-            return Err(Error::Forbidden(NOT_ALLOWED.into()));
-        }
+        require_change(store::delete_workspace(&mut tx, workspace.id).await?)?;
         commit(tx, ()).await?;
         tracing::info!(
             target: "telmoni_security",
-            event = "workspace.deleted",
+            event = WORKSPACE_DELETED,
             workspace_id = %workspace.id,
             "workspace deleted"
         );
@@ -1729,8 +1845,8 @@ impl Auth {
         // What they own now, each named as typed: one gained since the page
         // was shown is refused, never deleted unconfirmed.
         let owned = store::owned_workspaces(&mut tx, person).await?;
-        if owned.is_empty() && confirm.trim() != "delete" {
-            return Err(Error::Invalid("Type delete to confirm.".into()));
+        if owned.is_empty() && confirm.trim() != DELETION_WORD {
+            return Err(Error::Invalid(format!("Type {DELETION_WORD} to confirm.")));
         }
         for workspace in &owned {
             let phrase = deletion_phrase(&workspace.name);
@@ -1767,7 +1883,7 @@ impl Auth {
         for workspace in &owned {
             tracing::info!(
                 target: "telmoni_security",
-                event = "workspace.deleted",
+                event = WORKSPACE_DELETED,
                 workspace_id = %workspace.id,
                 "workspace deleted with its owner's account"
             );
@@ -1839,6 +1955,326 @@ impl Auth {
         commit(tx, (workspace, usage)).await
     }
 
+    // ── what machines share: memories and evaluations ──────────────────────
+
+    /// A missing workspace must give a 404 even for an empty feed or a bad cursor.
+    async fn sync_read(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+    ) -> Result<Tx<'static>, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        store::workspace(&mut tx, person, workspace).await?;
+        Ok(tx)
+    }
+
+    /// The transaction a write to the workspace's feed runs in, its locks in
+    /// one order for every writer: the workspace first, as its deletion
+    /// holds it, then the feed.
+    async fn sync_write(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+    ) -> Result<Tx<'static>, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        store::hold_workspace(&mut tx, workspace).await?;
+        self.require_workspace_writable(&mut tx, workspace).await?;
+        store::lock_sync(&mut tx, workspace).await?;
+        Ok(tx)
+    }
+
+    /// Apply one change to the person's memory there, once: sent again after
+    /// a lost reply, it answers what it came to the first time. A change from
+    /// an older version is kept or refused as `stale` says. A restricted
+    /// workspace refuses it, sent again or not; reading goes on.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, memory_id = %change.id))]
+    pub async fn write_memory(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        change: &memory::Change,
+        stale: Stale,
+    ) -> Result<memory::Written, Error> {
+        change.check()?;
+        let mut tx = self.sync_write(person, workspace).await?;
+        let (version, action) = match store::lock_memory(&mut tx, workspace, change.id).await? {
+            Some(head) => {
+                if let Some(made) =
+                    store::memory_made_by(&mut tx, workspace, change.id, change.change).await?
+                {
+                    if (made.base, &made.memory, head.audience)
+                        != (change.base, &change.memory, change.audience)
+                    {
+                        return Err(Error::Conflict(
+                            "That change was sent before with other contents.".into(),
+                        ));
+                    }
+                    let memory = store::memory(&mut tx, workspace, change.id)
+                        .await?
+                        .ok_or(Error::NotFound)?;
+                    let version = made.version;
+                    return commit(
+                        tx,
+                        memory::Written {
+                            version,
+                            replayed: true,
+                            memory,
+                        },
+                    )
+                    .await;
+                }
+                if head.audience != change.audience {
+                    return Err(Error::Invalid(
+                        "Whose agents a memory is for does not change.".into(),
+                    ));
+                }
+                if change.base > head.version {
+                    return Err(Error::Conflict(
+                        "That version of the memory is not here.".into(),
+                    ));
+                }
+                if change.base < head.version && stale == Stale::Refuse {
+                    return Err(Error::Conflict(STALE_FORM.into()));
+                }
+                let version = head.version + 1;
+                store::insert_memory_version(
+                    &mut tx,
+                    workspace,
+                    change.id,
+                    (version, change.base),
+                    change.change,
+                    &change.memory,
+                )
+                .await?;
+                if !store::advance_memory(&mut tx, workspace, change.id, version).await? {
+                    return Err(Error::NotFound);
+                }
+                let retired = change.memory.state == memory::State::Retired
+                    && head.state != memory::State::Retired;
+                let action = if retired {
+                    AuditAction::MemoryRetired
+                } else {
+                    AuditAction::MemoryChanged
+                };
+                (version, action)
+            }
+            None => {
+                if change.base != 0 {
+                    return Err(Error::Conflict(
+                        "That memory is not here: send it as a new one, from version 0.".into(),
+                    ));
+                }
+                if !store::insert_memory(&mut tx, workspace, change.id, person, change.audience)
+                    .await?
+                {
+                    return Err(Error::Conflict(
+                        "That memory's ID is taken: give it another.".into(),
+                    ));
+                }
+                store::insert_memory_version(
+                    &mut tx,
+                    workspace,
+                    change.id,
+                    (1, 0),
+                    change.change,
+                    &change.memory,
+                )
+                .await?;
+                (1, AuditAction::MemoryCreated)
+            }
+        };
+        let detail = format!("{}, version {version}", change.id);
+        store::audit(&mut tx, workspace, action, &detail).await?;
+        let memory = store::memory(&mut tx, workspace, change.id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let written = commit(
+            tx,
+            memory::Written {
+                version,
+                replayed: false,
+                memory,
+            },
+        )
+        .await?;
+        tracing::info!(
+            event = action.as_str(),
+            workspace_id = %workspace,
+            memory_id = %change.id,
+            version,
+            conflict = !written.memory.rivals.is_empty(),
+            "memory written"
+        );
+        Ok(written)
+    }
+
+    /// A form's edit of the person's memory, made from the version it showed:
+    /// its words, or its retirement. Refused, so the newer one is seen first,
+    /// when the memory changed since.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, memory_id = %id))]
+    pub async fn edit_memory(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        id: MemoryId,
+        (base, request): (i64, RequestId),
+        edit: MemoryEdit,
+    ) -> Result<memory::Written, Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let (audience, shown) = store::memory_version(&mut tx, workspace, id, base)
+            .await?
+            .ok_or(Error::NotFound)?;
+        commit(tx, ()).await?;
+        let mut memory = shown.memory;
+        match edit {
+            MemoryEdit::Words { fact, reason } => {
+                memory.fact = fact;
+                memory.reason = reason;
+            }
+            MemoryEdit::Retire => memory.state = memory::State::Retired,
+        }
+        memory.source = memory::Source::Developer;
+        let change = memory::Change {
+            id,
+            change: request,
+            base,
+            audience,
+            memory,
+        };
+        self.write_memory(person, workspace, &change, Stale::Refuse)
+            .await
+    }
+
+    /// The person's memories there changed after the feed's place `since`,
+    /// oldest change first: a page of them, and where to read on from.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn memories_since(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        since: i64,
+    ) -> Result<Feed<memory::View>, Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let page =
+            store::memories_since(&mut tx, workspace, from(since)?, ask(MEMORY_PAGE)).await?;
+        commit(tx, feed(page, since, MEMORY_PAGE)).await
+    }
+
+    /// The person's memories there, last changed first: at most [`LISTED`],
+    /// and `kept` before them when the list leaves it out (a refused edit's,
+    /// so its warning and what was typed are shown).
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn memories(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        kept: Option<MemoryId>,
+    ) -> Result<Vec<memory::View>, Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let mut memories = store::memories(&mut tx, workspace, LISTED as i64).await?;
+        if let Some(id) = kept
+            && !memories.iter().any(|m| m.id == id)
+            && let Some(memory) = store::memory(&mut tx, workspace, id).await?
+        {
+            memories.insert(0, memory);
+        }
+        commit(tx, memories).await
+    }
+
+    /// Record an evaluation there, once: sent again, from this machine or
+    /// another, it answers the record it made. A restricted workspace refuses
+    /// it, sent again or not; reading goes on.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, evaluation_id = %evaluation.id))]
+    pub async fn record_evaluation(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        evaluation: &Evaluation,
+    ) -> Result<Uploaded, Error> {
+        evaluation.check()?;
+        let mut tx = self.sync_write(person, workspace).await?;
+        if let Some(recorded) = store::evaluation(&mut tx, workspace, evaluation.id).await? {
+            if recorded.evaluation != *evaluation {
+                return Err(Error::Conflict(
+                    "That record was sent before with other contents.".into(),
+                ));
+            }
+            return commit(
+                tx,
+                Uploaded {
+                    replayed: true,
+                    evaluation: recorded,
+                },
+            )
+            .await;
+        }
+        store::insert_evaluation(&mut tx, workspace, person, evaluation).await?;
+        let action = AuditAction::EvaluationRecorded;
+        store::audit(&mut tx, workspace, action, &evaluation.id.to_string()).await?;
+        let recorded = store::evaluation(&mut tx, workspace, evaluation.id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let uploaded = commit(
+            tx,
+            Uploaded {
+                replayed: false,
+                evaluation: recorded,
+            },
+        )
+        .await?;
+        tracing::info!(
+            event = action.as_str(),
+            workspace_id = %workspace,
+            evaluation_id = %evaluation.id,
+            "evaluation recorded"
+        );
+        Ok(uploaded)
+    }
+
+    /// The records sent there after the feed's place `since`, oldest first:
+    /// a page of them, and where to read on from.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn evaluations_since(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        since: i64,
+    ) -> Result<Feed<Recorded>, Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let page = store::evaluations_since(&mut tx, workspace, from(since)?, ask(EVALUATION_PAGE))
+            .await?;
+        commit(tx, feed(page, since, EVALUATION_PAGE)).await
+    }
+
+    /// The records sent there, newest first, and for each kind of work how
+    /// often each agent's run was kept.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn evaluations(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+    ) -> Result<(Vec<Recorded>, Vec<KindTally>), Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let records = store::evaluations(&mut tx, workspace, LISTED as i64).await?;
+        let tallies = store::evaluation_tallies(&mut tx, workspace).await?;
+        commit(tx, (records, tallies)).await
+    }
+
+    /// One record sent there.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, evaluation_id = %id))]
+    pub async fn evaluation(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        id: EvaluationId,
+    ) -> Result<Recorded, Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let recorded = store::evaluation(&mut tx, workspace, id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        commit(tx, recorded).await
+    }
+
     // ── billing ─────────────────────────────────────────────────────────────
 
     fn billing_slot(&self) -> Result<BillingSlot<'_>, Error> {
@@ -1856,7 +2292,11 @@ impl Auth {
     async fn billing_action(&self, person: PersonId) -> Result<Tx<'static>, Error> {
         self.billing()?;
         let mut tx = self.scoped(Some(person)).await?;
-        store::try_billing_action(&mut tx, person).await?;
+        if !store::try_billing_action(&mut tx, person).await? {
+            return Err(Error::Conflict(
+                "A billing change is already in progress. Please try again shortly.".into(),
+            ));
+        }
         if !store::person_exists(&mut tx, person).await? {
             return Err(Error::NotFound);
         }

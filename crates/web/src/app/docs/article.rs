@@ -1,5 +1,6 @@
 //! `/docs/{article}`: one page of the docs, by its slug in `PAGES`.
 
+use telmoni_auth::service::{DELETION_WORD, DEVICE_CLAIM_WINDOW};
 use topcoat::{
     Result,
     context::{Cx, context},
@@ -48,7 +49,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     "Open the assistant from the button beside search in the console's header, or with ⌘J (Ctrl J), to ask about Telmoni. Its window floats over the page you are on and asks about that page's workspace; on your own settings pages it asks you to open a workspace first. It searches the documentation and lists the sources behind its response, which open in a new tab. It knows the current workspace's name and your role in it. Its answers draw on the documentation and your conversation."
                 </p>
                 <p>
-                    "The window stays open as you move between pages. Drag it by its title bar, size it from any edge or corner, or use Full size (or double-click the title bar) to fill the screen; it opens where you left it. On a small screen it fills the screen. Minimize closes it, as Escape does from inside it. Enter sends a question, and Shift+Enter starts a new line."
+                    "The window stays open as you move between pages. Drag it by its title bar, size it from any edge or corner, or use Full size (or double-click the title bar) to fill the screen; it opens where you left it. On a small screen it fills the screen. Minimize closes it, as Escape does from inside it. Enter sends a question, and Shift+Enter starts a new line. If a question is refused, the window keeps your text and shows the reason."
                 </p>
                 <h2>"Conversations and background responses"</h2>
                 <p>
@@ -81,7 +82,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     (telmoni_agent::FORM_DAYS)
                     " days; after that, reload the page before asking. Cleanup continues while the assistant is disabled. One response per person can run at once, and "
                     (telmoni_agent::SLOTS)
-                    " in all on each server; an hourly question limit applies across workspaces. Deleting history does not reset it. A question holds at most "
+                    " in all across this installation. Stopping a response or deleting its conversation frees its place when the worker stops. If a server exits unexpectedly or you delete your account, each reserved place becomes available at its deadline. The hourly question limit applies across workspaces. Deleting history does not reset it. A question holds at most "
                     (telmoni_agent::QUESTION_MAX_CHARS)
                     " characters, and a response can run for at most "
                     (telmoni_agent::TURN_TIMEOUT.as_secs() / 60)
@@ -142,7 +143,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 </p>
                 <p>
                     "Clone the "
-                    <a href=(links::CLI_REPO_URL)>"telmoni repository"</a>
+                    <a href=(links::REPO_URL)>"telmoni repository"</a>
                     ", then run "
                     <code>"cargo install --locked --path ."</code>
                     " from that folder."
@@ -150,7 +151,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 <h2>"Start a terminal chat"</h2>
                 <p>
                     "Run "
-                    <code>"telmoni agent install"</code>
+                    <code>"telmoni agent registry"</code>
                     " to list the agents in the public ACP registry, and "
                     <code>"telmoni agent install <ID>"</code>
                     " to install one and add it; Telmoni checks a downloaded build against the registry's checksum, or installs an npm package with npm. To use an agent already on your machine, run "
@@ -367,7 +368,9 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     " on this site and a code, such as BCDF-GHJK. Open the address in a browser and type the code in; capitals, spaces and hyphens make no difference. At a terminal, pressing Enter at the prompt opens that address for you. Choose Continue to review the code, request time and client information. Approve only the code on your own terminal. Choose Sign in the CLI to sign that terminal in as you, or Cancel to refuse."
                 </p>
                 <p>
-                    "A code expires after ten minutes and can be redeemed once. Approving it leaves at most two minutes for the CLI to claim the session. After ten correctly formatted codes in ten minutes that match no sign-in waiting, the page refuses codes for up to ten minutes. After too many sign-ins started from one network, this site refuses new ones from it for up to a minute, and the CLI stops and says to try again in a minute."
+                    "A code expires after ten minutes and can be redeemed once. Approving it leaves at most "
+                    (DEVICE_CLAIM_WINDOW)
+                    " for the CLI to claim the session. After ten correctly formatted codes in ten minutes that match no sign-in waiting, the page refuses codes for up to ten minutes. After too many sign-ins started from one network, this site refuses new ones from it for up to a minute, and the CLI stops and says to try again in a minute."
                 </p>
                 <h2>"Its session"</h2>
                 <p>
@@ -392,7 +395,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
             "workspaces" => {
                 <h1 class="text-2xl">"Workspaces"</h1>
                 <p>
-                    "Your account holds workspaces. A workspace is where things are kept and who they are shared with: it holds its audit log and the people invited to it. Everyone in it has a role ("
+                    "Your account holds workspaces. A workspace is where things are kept and who they are shared with: it holds its audit log, the people invited to it, and what their machines share with it. Everyone in it has a role ("
                     <a href=(links::doc(cx, "members"))>"Members and roles"</a>
                     "): everyone sees its members, and its owner and admins also its audit log, Usage and open invitations. Whoever creates it is its owner."
                 </p>
@@ -421,9 +424,27 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 <p>
                     "Signing in opens the workspace you choose under Settings → Account → Home workspace, otherwise your default workspace, otherwise the oldest one you own, otherwise the oldest one you belong to."
                 </p>
+                <h2>"Memory"</h2>
+                <p>
+                    "Memory, under Agents, lists the memories your machines send to the workspace through the CLI's routes ("
+                    <code>"/cli/v1"</code>
+                    "), the 500 last changed first: each one's words and the reason for it, its state (proposed, active, stale or retired), its kind, where it applies, and whether you wrote it or an agent saved it. Only you see your memories, one proposed for the team included."
+                </p>
+                <p>
+                    "Edit a memory's words, or retire it, on the page. The change is made from the version the page showed: if one of your machines changed the memory meanwhile, the page shows its newest version, keeping what you typed, to save again. When two machines changed a memory from the same version, both changes are shown until it is saved again from the newest. A change the page refuses is shown with what you typed, even for a memory past the 500 listed."
+                </p>
+                <h2>"Evaluations"</h2>
+                <p>
+                    "Evaluations, under Agents, shows every member the evaluation records shared with the workspace: for each kind of work, how often each agent's run was the one kept, counting every record, and the 500 newest records. Open a record to set its runs side by side. A measure that was not taken reads —, never 0, and a record sent twice counts once. Records hold the task's label, never its prompt, code or diffs."
+                </p>
+                <p>
+                    "Each label in a memory or evaluation can contain up to "
+                    (telmoni_types::name::LABEL_LEN)
+                    " characters. A read-only workspace still shows both pages, and takes no change from the page or a machine."
+                </p>
                 <h2>"Usage"</h2>
                 <p>
-                    "A workspace's Usage page (owners and admins) shows how many members it has, and how many workspaces you own beside the most this installation allows, if it sets a limit."
+                    "A workspace's Usage page (owners and admins) shows how many members it has, and how many workspaces you own beside the most this installation allows, if it sets a limit. The limit counts the workspace made with your account."
                 </p>
                 <h2>"Billing"</h2>
                 <p>
@@ -499,6 +520,9 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     </li>
                     <li>
                         "Members: invited, joined, role changed, removed, left, deleted their account; invitations revoked or declined."
+                    </li>
+                    <li>
+                        "What machines share: a memory written, changed or retired, by its ID and version, never its words; an evaluation record shared, by its ID."
                     </li>
                 </ul>
                 <h2>"Exporting it"</h2>
@@ -580,7 +604,11 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     "), in a table: each one's device, location, when it signed in and how long ago it was active. Activity is recorded at most once a minute and displayed in minutes, hours or days. The location is a rough place name that the proxy in front of this site reports for the network a session signed in through, kept as it was then; a dash (—) means no location was available. Sign out, in a session's … menu, ends it; on the one you are using, it signs this browser out. Sign out of all devices ends every Telmoni session, this browser's too, and signs you out. Ending a session also refuses any CLI sign-in you approved that has not happened yet. Local sessions end immediately. Providers that support remote revocation are contacted afterwards; if that fails, a notice asks you to sign out at the provider too."
                 </p>
                 <p>
-                    "Deleting your account permanently deletes every workspace you own, your default one included, and removes your memberships elsewhere. In Privacy, type delete followed by each workspace's name, one box per workspace. Match the capitalization shown. Leading, trailing and repeated whitespace are ignored. If you own none, type delete. If you gain another workspace after opening the page, reload it to confirm the new name. Where billing is enabled, it can refuse deletion and show the reason before your account or workspaces are removed. After deletion, your browser goes through provider logout if supported."
+                    "Deleting your account permanently deletes every workspace you own, your default one included, and removes your memberships elsewhere. In Privacy, type "
+                    (DELETION_WORD)
+                    " followed by each workspace's name, one box per workspace. Match the capitalization shown. Leading, trailing and repeated whitespace are ignored. If you own none, type "
+                    (DELETION_WORD)
+                    ". If you gain another workspace after opening the page, reload it to confirm the new name. Where billing is enabled, it can refuse deletion and show the reason before your account or workspaces are removed. After deletion, your browser goes through provider logout if supported."
                 </p>
             }
             "self-hosting" => {
@@ -635,7 +663,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                                 <code>"OIDC_REDIRECT_URL"</code>
                             </td>
                             <td>
-                                "Set all four values to enable sign-in. Leaving all four unset disables sign-in. A partial configuration stops startup. The provider must support discovery and return email and email_verified=true in the ID token. Use HTTPS for the issuer, provider endpoints and redirect. Local development may use loopback HTTP. Register "
+                                "Set all four values to enable sign-in. Leaving all four unset disables sign-in. A partial configuration stops startup. The provider must support discovery and return email and email_verified=true in the ID token. The discovery document, signing key set and token response must each fit within 1 MiB. Use HTTPS for the issuer, provider endpoints and redirect. Local development may use loopback HTTP. Register "
                                 <code>"{PUBLIC_URL}/auth/callback"</code>
                                 " with the provider. Startup checks the redirect's scheme, host and port against the site's public address. Signing out ends only Telmoni's session."
                             </td>
@@ -689,7 +717,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                             <td>
                                 "How many addresses the proxies in front of Telmoni add to "
                                 <code>"X-Forwarded-For"</code>
-                                ", usually one for each proxy, from 0 (the default) to 99. A positive count assumes every request passed through that chain. Restrict the HTTP listener to those proxies and have the edge replace client-supplied forwarding headers. At zero, visitors behind one proxy share its sign-in allowance. Each server process counts its own attempts."
+                                ", usually one for each proxy, from 0 (the default) to 99. A positive count assumes every request passed through that chain. Restrict the HTTP listener to those proxies and have the edge replace client-supplied forwarding headers. At zero, visitors behind one proxy share its sign-in allowance. All servers using the same database share the limits. In a rolling minute a network can start 60 browser sign-ins or sign-ups combined, return 30 sign-in codes and start 60 CLI sign-ins. An IPv6 /64 counts as one network. The counters store times and a bucket number. They never store the address. Different networks can share a bucket."
                             </td>
                         </tr>
                         <tr>
@@ -723,7 +751,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                                 <code>"smtp://host:587?tls=required"</code>
                                 ", "
                                 <code>"smtps://user:pass@host"</code>
-                                "). The host is a name or an IPv4 address. Remote SMTP requires encryption; plaintext is allowed only on loopback. A send has ten seconds; one that takes longer is shown as possibly not delivered. MAIL_FROM, read only with SMTP_URL, is the sender: a mailbox such as Telmoni <noreply@example.com>, and Telmoni <noreply@localhost> when unset. A value that is not a mailbox stops startup. Without a mail transport, invitations are links to pass on."
+                                "). The host is a name or an IPv4 address. A username requires a password. Omit both for anonymous mail. Remote SMTP requires encryption. Only loopback allows plaintext. A send has ten seconds; one that takes longer is shown as possibly not delivered. MAIL_FROM, read only with SMTP_URL, is the sender: a mailbox such as Telmoni <noreply@example.com>, and Telmoni <noreply@localhost> when unset. A value that is not a mailbox stops startup. Without a mail transport, invitations are links to pass on."
                             </td>
                         </tr>
                     </tbody>

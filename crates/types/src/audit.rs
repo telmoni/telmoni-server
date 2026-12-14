@@ -1,58 +1,31 @@
 //! What the audit log records: one name per kind of change, as stored and as
 //! the migration's CHECK lists it.
 
-macro_rules! actions {
-    ($($(#[$doc:meta])* $variant:ident = $name:literal,)*) => {
-        /// One kind of audited change.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-        pub enum AuditAction {
-            $($(#[$doc])* $variant,)*
-        }
-
-        impl AuditAction {
-            pub const ALL: &'static [AuditAction] = &[$(AuditAction::$variant,)*];
-
-            /// `area.verb`, as stored.
-            #[must_use]
-            pub fn as_str(self) -> &'static str {
-                match self {
-                    $(AuditAction::$variant => $name,)*
-                }
-            }
-        }
-    };
-}
-
-actions! {
-    WorkspaceCreated = "workspace.created",
-    /// The founder's own membership, recorded with the workspace.
-    MemberCreated = "member.created",
-    WorkspaceRenamed = "workspace.renamed",
-    MemberInvited = "member.invited",
-    MemberJoined = "member.joined",
-    MemberRoleChanged = "member.role_changed",
-    MemberRemoved = "member.removed",
-    MemberLeft = "member.left",
-    MemberAccountDeleted = "member.account_deleted",
-    InviteRevoked = "invite.revoked",
-    InviteDeclined = "invite.declined",
+names! {
+    /// One kind of audited change, `area.verb` as stored.
+    pub enum AuditAction {
+        WorkspaceCreated = "workspace.created",
+        /// The founder's own membership, recorded with the workspace.
+        MemberCreated = "member.created",
+        WorkspaceRenamed = "workspace.renamed",
+        MemberInvited = "member.invited",
+        MemberJoined = "member.joined",
+        MemberRoleChanged = "member.role_changed",
+        MemberRemoved = "member.removed",
+        MemberLeft = "member.left",
+        MemberAccountDeleted = "member.account_deleted",
+        InviteRevoked = "invite.revoked",
+        InviteDeclined = "invite.declined",
+        MemoryCreated = "memory.created",
+        MemoryChanged = "memory.changed",
+        MemoryRetired = "memory.retired",
+        EvaluationRecorded = "evaluation.recorded",
+    }
 }
 
 impl std::fmt::Display for AuditAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for AuditAction {
-    type Err = crate::error::Unknown;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .iter()
-            .copied()
-            .find(|a| a.as_str() == s)
-            .ok_or(crate::error::Unknown)
     }
 }
 

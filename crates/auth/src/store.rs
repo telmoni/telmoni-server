@@ -1,29 +1,56 @@
 //! Every SQL statement. Plain functions over a connection, so the service can
 //! run several in one transaction.
 
+use std::collections::HashMap;
+
 use sqlx::{FromRow, PgConnection};
 use telmoni_types::{
-    AuditAction, Error, InviteId, PersonId, RequestId, Role, RoleChangeId, TokenHash, WorkspaceId,
+    AuditAction, Error, EvaluationId, InviteId, MemoryId, PersonId, RequestId, Role, RoleChangeId,
+    TokenHash, WorkspaceId,
     dto::{
         AuditEvent, IncomingInvite, InvitePreview, InviteState, InviteSummary, Matches, Me, Member,
         OwnedWorkspace, RoleChange, SessionHolder, SessionSummary, WorkspaceDetail,
         WorkspaceSummary,
     },
+    evaluation::{AgentTally, Evaluation, KindTally, Recorded, Run, Tests},
+    memory::{Audience, Memory, Scope, Source, State as MemoryState, Version, View},
 };
 use uuid::Uuid;
 
 use crate::service::SignedIn;
 
 /// Whether the database holds exactly this build's tables, asked as the app:
-/// each migration applied, by its checksum, and none this build lacks. A
-/// database never migrated, or migrated before the app could ask, is not.
+/// the core's and then `build`'s own, each migration applied, by its
+/// checksum, and none this build lacks. A database never migrated, or
+/// migrated before the app could ask, is not.
 ///
 /// # Errors
-/// The migration log cannot be read for another reason.
-pub async fn schema_is_current(app: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
-    let applied: Vec<(i64, Vec<u8>)> = match sqlx::query_as(
-        "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
-    )
+/// A migration log cannot be read for another reason.
+pub async fn schema_is_current(
+    app: &sqlx::PgPool,
+    build: Option<&sqlx::migrate::Migrator>,
+) -> Result<bool, sqlx::Error> {
+    if !applied_as_built(app, &crate::migrator()).await? {
+        return Ok(false);
+    }
+    match build {
+        Some(build) => applied_as_built(app, build).await,
+        None => Ok(true),
+    }
+}
+
+/// Whether `migrator`'s log, which the app must be granted to read, holds
+/// exactly its migrations.
+async fn applied_as_built(
+    app: &sqlx::PgPool,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<bool, sqlx::Error> {
+    // The log's name is the build's own code, never input; sqlx keeps it
+    // only in this field.
+    let applied: Vec<(i64, Vec<u8>)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT version, checksum FROM {} WHERE success ORDER BY version",
+        migrator.table_name
+    )))
     .fetch_all(app)
     .await
     {
@@ -38,7 +65,6 @@ pub async fn schema_is_current(app: &sqlx::PgPool) -> Result<bool, sqlx::Error> 
         }
         Err(e) => return Err(e),
     };
-    let migrator = crate::migrator();
     let embedded: Vec<(i64, &[u8])> = migrator
         .iter()
         .filter(|migration| !migration.migration_type.is_down_migration())
@@ -113,9 +139,36 @@ pub(crate) fn unreadable(column: &'static str) -> Error {
     Error::Internal
 }
 
-/// A role as a row holds it: the `workspace_role` domain is `Role`'s.
-pub fn stored_role(column: &'static str, role: &str) -> Result<Role, Error> {
-    role.parse().map_err(|_| unreadable(column))
+/// A stored name (a role, a kind) read back as its type, or the column named
+/// as unreadable.
+fn stored<T: std::str::FromStr>(column: &'static str, text: &str) -> Result<T, Error> {
+    text.parse().map_err(|_| unreadable(column))
+}
+
+/// Drop to `telmoni_app`, which the policies bind, acting as `person` (or
+/// nobody) until the transaction ends: `Auth::scoped_on`'s first statements.
+pub async fn act_as(db: &mut PgConnection, person: Option<PersonId>) -> Result<(), Error> {
+    sqlx::query("SET LOCAL ROLE telmoni_app")
+        .execute(&mut *db)
+        .await
+        .map_err(database_error)?;
+    sqlx::query("SELECT set_config('app.person_id', $1, true)")
+        .bind(person.map_or_else(String::new, |p| p.0.to_string()))
+        .execute(db)
+        .await
+        .map_err(database_error)?;
+    Ok(())
+}
+
+/// Wait for the advisory lock `sql` takes on `id`, held until the
+/// transaction ends.
+async fn xact_lock(db: &mut PgConnection, sql: &'static str, id: Uuid) -> Result<(), Error> {
+    sqlx::query(sql)
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(database_error)?;
+    Ok(())
 }
 
 /// For the `app.*` functions, which raise errors meant for people: their
@@ -136,6 +189,30 @@ pub fn raised(e: sqlx::Error) -> Error {
 }
 
 // ── sign-in ─────────────────────────────────────────────────────────────────
+
+pub async fn sign_in_salt(db: &mut PgConnection) -> Result<Uuid, Error> {
+    sqlx::query_scalar("SELECT app.sign_in_salt()")
+        .fetch_one(db)
+        .await
+        .map_err(database_error)
+}
+
+pub async fn sign_in_retry_after(
+    db: &mut PgConnection,
+    step: crate::session::SignInStep,
+    bucket: i32,
+) -> Result<Option<u64>, Error> {
+    let seconds: Option<i32> = sqlx::query_scalar("SELECT app.sign_in_retry_after($1, $2)")
+        .bind(step.name())
+        .bind(bucket)
+        .fetch_one(db)
+        .await
+        .map_err(database_error)?;
+    seconds
+        .map(u64::try_from)
+        .transpose()
+        .map_err(|_| unreadable("sign_in_retry_after"))
+}
 
 pub async fn save_attempt(
     db: &mut PgConnection,
@@ -504,7 +581,7 @@ impl WorkspaceRow {
         Ok(WorkspaceSummary {
             id: self.id.into(),
             name: self.name,
-            role: stored_role("workspace_members.role", &self.role)?,
+            role: stored::<Role>("workspace_members.role", &self.role)?,
             is_default: self.is_default,
         })
     }
@@ -674,27 +751,22 @@ pub async fn locked_workspace_name(
 /// deleting their account) until the transaction ends, so an ownership check
 /// holds through commit.
 pub async fn lock_person(db: &mut PgConnection, person: PersonId) -> Result<(), Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(app.person_lock($1))")
-        .bind(person.0)
-        .execute(db)
-        .await
-        .map_err(database_error)?;
-    Ok(())
+    xact_lock(
+        db,
+        "SELECT pg_advisory_xact_lock(app.person_lock($1))",
+        person.0,
+    )
+    .await
 }
 
-/// Competing billing actions fail before waiting for a provider or a billing connection.
-pub async fn try_billing_action(db: &mut PgConnection, person: PersonId) -> Result<(), Error> {
-    let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(app.billing_lock($1))")
+/// Whether the account's billing lock was free and is now held: competing
+/// billing actions fail before waiting for a provider or a billing connection.
+pub async fn try_billing_action(db: &mut PgConnection, person: PersonId) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(app.billing_lock($1))")
         .bind(person.0)
         .fetch_one(db)
         .await
-        .map_err(database_error)?;
-    if !held {
-        return Err(Error::Conflict(
-            "A billing change is already in progress. Please try again shortly.".into(),
-        ));
-    }
-    Ok(())
+        .map_err(database_error)
 }
 
 // ── members ─────────────────────────────────────────────────────────────────
@@ -728,13 +800,19 @@ pub async fn members_of(
            AND ($2 = ''
                 OR strpos(lower(app.person_label(p.display_name, p.name, p.email)), lower($2)) > 0
                 OR strpos(lower(p.email), lower($2)) > 0)
-         ORDER BY array_position(ARRAY['owner', 'admin', 'member'], m.role), label,
-                  m.created_at
+         ORDER BY array_position($4::text[], m.role), label, m.created_at
          LIMIT $3",
     )
     .bind(workspace.0)
     .bind(search)
     .bind(limit)
+    // Owner, then admins, then members: `Role`'s own order.
+    .bind(
+        Role::ALL
+            .iter()
+            .map(|role| role.as_str())
+            .collect::<Vec<_>>(),
+    )
     .fetch_all(db)
     .await
     .map_err(database_error)?;
@@ -747,7 +825,7 @@ pub async fn members_of(
                 label: r.label,
                 has_name: r.has_name,
                 email: r.email,
-                role: stored_role("workspace_members.role", &r.role)?,
+                role: stored::<Role>("workspace_members.role", &r.role)?,
                 added_at: r.added_at,
             })
         })
@@ -771,7 +849,7 @@ pub async fn member_role(
     .fetch_optional(db)
     .await
     .map_err(database_error)?;
-    role.map(|role| stored_role("workspace_members.role", &role))
+    role.map(|role| stored::<Role>("workspace_members.role", &role))
         .transpose()
 }
 
@@ -854,7 +932,7 @@ pub async fn open_invites(
         .map(|r| {
             Ok(InviteSummary {
                 id: r.id.into(),
-                role: stored_role("invites.role", &r.role)?,
+                role: stored::<Role>("invites.role", &r.role)?,
                 email: r.email,
                 hours_left: r.hours_left,
             })
@@ -911,7 +989,7 @@ pub async fn invite_preview(
         Ok(InvitePreview {
             workspace_name: row.workspace_name,
             workspace_id: row.workspace_id.into(),
-            role: stored_role("invites.role", &row.role)?,
+            role: stored::<Role>("invites.role", &row.role)?,
             state,
         })
     })
@@ -1156,7 +1234,17 @@ pub async fn person_exists(db: &mut PgConnection, person: PersonId) -> Result<bo
 /// Wait for the account's billing action in flight, and hold off the next,
 /// until the transaction ends.
 pub async fn lock_billing(db: &mut PgConnection, person: PersonId) -> Result<(), Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(app.billing_lock($1))")
+    xact_lock(
+        db,
+        "SELECT pg_advisory_xact_lock(app.billing_lock($1))",
+        person.0,
+    )
+    .await
+}
+
+/// Hold the person's own row until the commit.
+pub async fn lock_person_row(db: &mut PgConnection, person: PersonId) -> Result<(), Error> {
+    sqlx::query("SELECT 1 FROM persons WHERE id = $1 FOR UPDATE")
         .bind(person.0)
         .execute(db)
         .await
@@ -1185,12 +1273,12 @@ pub async fn count_members(db: &mut PgConnection, workspace: WorkspaceId) -> Res
 /// The workspace's members lock, before a membership there is read to be
 /// ended: a removal and an account's deletion wait their turn.
 pub async fn lock_members(db: &mut PgConnection, workspace: WorkspaceId) -> Result<(), Error> {
-    sqlx::query("SELECT pg_advisory_xact_lock(app.members_lock($1))")
-        .bind(workspace.0)
-        .execute(db)
-        .await
-        .map_err(database_error)?;
-    Ok(())
+    xact_lock(
+        db,
+        "SELECT pg_advisory_xact_lock(app.members_lock($1))",
+        workspace.0,
+    )
+    .await
 }
 
 // ── audit log ───────────────────────────────────────────────────────────────
@@ -1256,10 +1344,7 @@ pub async fn audit_events(
     rows.into_iter()
         .map(|r| {
             Ok(AuditEvent {
-                action: r
-                    .action
-                    .parse()
-                    .map_err(|_| unreadable("audit_events.action"))?,
+                action: stored("audit_events.action", &r.action)?,
                 at: r.at,
                 actor_id: r.actor_id.map(Into::into),
                 actor: r.actor_label,
@@ -1295,8 +1380,8 @@ pub async fn role_changes(db: &mut PgConnection) -> Result<Vec<RoleChange>, Erro
             Ok(RoleChange {
                 id: r.id.into(),
                 workspace_name: r.workspace_name,
-                old_role: stored_role("role_changes.old_role", &r.old_role)?,
-                new_role: stored_role("role_changes.new_role", &r.new_role)?,
+                old_role: stored::<Role>("role_changes.old_role", &r.old_role)?,
+                new_role: stored::<Role>("role_changes.new_role", &r.new_role)?,
                 changed_at: r.changed_at,
             })
         })
@@ -1336,7 +1421,7 @@ pub async fn my_invites(db: &mut PgConnection) -> Result<Vec<IncomingInvite>, Er
             Ok(IncomingInvite {
                 id: r.id.into(),
                 workspace_name: r.workspace_name,
-                role: stored_role("invites.role", &r.role)?,
+                role: stored::<Role>("invites.role", &r.role)?,
                 invited_by: r.invited_by,
                 hours_left: r.hours_left,
             })
@@ -1393,6 +1478,708 @@ pub async fn person_label(db: &mut PgConnection, person: PersonId) -> Result<Str
     .map_err(database_error)
 }
 
+// ── what machines share: memories and evaluations ──────────────────────────
+
+/// Hold the workspace the acting person is in until the transaction ends
+/// (`app.hold_workspace_member`), before any row of it, the order its
+/// deletion takes them in: a deletion under way is waited out, then not found.
+pub async fn hold_workspace(db: &mut PgConnection, workspace: WorkspaceId) -> Result<(), Error> {
+    let held: bool = sqlx::query_scalar("SELECT app.hold_workspace_member($1)")
+        .bind(workspace.0)
+        .fetch_one(db)
+        .await
+        .map_err(database_error)?;
+    held.then_some(()).ok_or(Error::NotFound)
+}
+
+/// Hold the workspace's feed until the transaction ends (`app.sync_lock`).
+pub async fn lock_sync(db: &mut PgConnection, workspace: WorkspaceId) -> Result<(), Error> {
+    xact_lock(
+        db,
+        "SELECT pg_advisory_xact_lock(app.sync_lock($1))",
+        workspace.0,
+    )
+    .await
+}
+
+/// A memory of the acting person's as it stands: whose agents it is for, and
+/// its newest version and that version's state.
+pub struct MemoryHead {
+    pub audience: Audience,
+    pub version: i64,
+    pub state: MemoryState,
+}
+
+/// The acting person's memory, locked until the transaction ends; `None`
+/// when they hold none by that id there.
+pub async fn lock_memory(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+) -> Result<Option<MemoryHead>, Error> {
+    let row: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT m.audience, m.version, v.state
+         FROM memories m
+         JOIN memory_versions v
+           ON v.workspace_id = m.workspace_id AND v.memory_id = m.id AND v.version = m.version
+         WHERE m.workspace_id = $1 AND m.id = $2
+         FOR UPDATE OF m",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .fetch_optional(db)
+    .await
+    .map_err(database_error)?;
+    row.map(|(audience, version, state)| {
+        Ok(MemoryHead {
+            audience: stored("memories.audience", &audience)?,
+            version,
+            state: stored("memory_versions.state", &state)?,
+        })
+    })
+    .transpose()
+}
+
+/// A new memory of the acting person's, at its first version and the end of
+/// the feed; false when its id is taken in the workspace.
+pub async fn insert_memory(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    author: PersonId,
+    audience: Audience,
+) -> Result<bool, Error> {
+    sqlx::query(
+        "INSERT INTO memories (workspace_id, id, author_id, audience, version, seq)
+         VALUES ($1, $2, $3, $4, 1, nextval('sync_feed'))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .bind(author.0)
+    .bind(audience.as_str())
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected() == 1)
+    // Their membership ended while the write waited.
+    .map_err(|e| gone(e, "memories_workspace_id_author_id_fkey").unwrap_or_else(database_error))
+}
+
+/// Version `version` of a memory, made from `base` by the change `request`.
+pub async fn insert_memory_version(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    (version, base): (i64, i64),
+    request: RequestId,
+    memory: &Memory,
+) -> Result<(), Error> {
+    let (scope, repository, paths): (_, _, &[String]) = match &memory.scope {
+        Scope::Everywhere => ("everywhere", None, &[]),
+        Scope::Project { repository } => ("project", Some(repository), &[]),
+        Scope::Paths { repository, paths } => ("paths", Some(repository), paths),
+    };
+    let (source, client, model) = match &memory.source {
+        Source::Developer => ("developer", None, None),
+        Source::Agent { client, model } => ("agent", Some(client), model.as_ref()),
+    };
+    sqlx::query(
+        "INSERT INTO memory_versions (workspace_id, memory_id, version, base, request_id, fact,
+             reason, kind, scope, repository, paths, clients, models, state, source,
+             source_client, source_model)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .bind(version)
+    .bind(base)
+    .bind(request.0)
+    .bind(&memory.fact)
+    .bind(&memory.reason)
+    .bind(memory.kind.as_str())
+    .bind(scope)
+    .bind(repository)
+    .bind(paths)
+    .bind(&memory.clients)
+    .bind(&memory.models)
+    .bind(memory.state.as_str())
+    .bind(source)
+    .bind(client)
+    .bind(model)
+    .execute(db)
+    .await
+    .map_err(database_error)?;
+    Ok(())
+}
+
+/// Make `version` the memory's newest and move it to the end of the feed;
+/// false when it is no longer the acting person's to change.
+pub async fn advance_memory(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    version: i64,
+) -> Result<bool, Error> {
+    sqlx::query(
+        "UPDATE memories SET version = $3, seq = nextval('sync_feed')
+         WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .bind(version)
+    .execute(db)
+    .await
+    .map(|done| done.rows_affected() == 1)
+    .map_err(database_error)
+}
+
+#[derive(FromRow)]
+struct MemoryRow {
+    memory_id: Uuid,
+    audience: String,
+    head: i64,
+    seq: i64,
+    version: i64,
+    base: i64,
+    written_at: String,
+    fact: String,
+    reason: Option<String>,
+    kind: String,
+    scope: String,
+    repository: Option<String>,
+    paths: Vec<String>,
+    clients: Vec<String>,
+    models: Vec<String>,
+    state: String,
+    source: String,
+    source_client: Option<String>,
+    source_model: Option<String>,
+}
+
+impl MemoryRow {
+    fn version(self) -> Result<Version, Error> {
+        let scope = match (self.scope.as_str(), self.repository) {
+            ("everywhere", None) => Scope::Everywhere,
+            ("project", Some(repository)) => Scope::Project { repository },
+            ("paths", Some(repository)) => Scope::Paths {
+                repository,
+                paths: self.paths,
+            },
+            _ => return Err(unreadable("memory_versions.scope")),
+        };
+        let source = match (self.source.as_str(), self.source_client) {
+            ("developer", None) => Source::Developer,
+            ("agent", Some(client)) => Source::Agent {
+                client,
+                model: self.source_model,
+            },
+            _ => return Err(unreadable("memory_versions.source")),
+        };
+        Ok(Version {
+            version: self.version,
+            base: self.base,
+            written_at: self.written_at,
+            memory: Memory {
+                fact: self.fact,
+                reason: self.reason,
+                kind: stored("memory_versions.kind", &self.kind)?,
+                scope,
+                clients: self.clients,
+                models: self.models,
+                state: stored("memory_versions.state", &self.state)?,
+                source,
+            },
+        })
+    }
+}
+
+/// The columns of the version `v` a [`MemoryRow`] reads, once for both
+/// queries that fill one.
+macro_rules! memory_columns {
+    () => {
+        "v.version, v.base,
+         app.utc(v.written_at) AS written_at, v.fact, v.reason, v.kind, v.scope,
+         v.repository, v.paths, v.clients, v.models, v.state, v.source,
+         v.source_client, v.source_model"
+    };
+}
+
+/// The memories the query `$picked` names, as their author reads them, in
+/// its order (`ord`), each with its place in the feed: `$picked` selects
+/// `workspace_id, id, audience, version, seq, ord` from `memories`.
+macro_rules! memory_views {
+    ($picked:literal) => {
+        concat!(
+            "WITH p AS (",
+            $picked,
+            ")
+             SELECT p.id AS memory_id, p.audience, p.version AS head, p.seq, ",
+            memory_columns!(),
+            "
+             FROM p
+             JOIN memory_versions h
+               ON h.workspace_id = p.workspace_id AND h.memory_id = p.id AND h.version = p.version
+             JOIN memory_versions v
+               ON v.workspace_id = p.workspace_id AND v.memory_id = p.id
+              AND (v.version = p.version OR (v.version > h.base AND v.version < p.version))
+             ORDER BY p.ord, v.version DESC"
+        )
+    };
+}
+
+/// Rows grouped into views, each with its place in the feed: a memory's
+/// newest version comes first, its rivals after it.
+fn memory_views(rows: Vec<MemoryRow>) -> Result<Vec<(i64, View)>, Error> {
+    let mut views: Vec<(i64, View)> = Vec::new();
+    for row in rows {
+        let id = MemoryId::from(row.memory_id);
+        let (seq, head, audience) = (row.seq, row.head, row.audience.clone());
+        let version = row.version()?;
+        match views.last_mut() {
+            Some((_, view)) if view.id == id => view.rivals.push(version),
+            _ if version.version == head => views.push((
+                seq,
+                View {
+                    id,
+                    audience: stored("memories.audience", &audience)?,
+                    head: version,
+                    rivals: Vec::new(),
+                },
+            )),
+            _ => return Err(unreadable("memories.version")),
+        }
+    }
+    Ok(views)
+}
+
+/// The acting person's memories there changed after `since`, oldest change
+/// first: at most `limit`, each with its place in the feed.
+pub async fn memories_since(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<(i64, View)>, Error> {
+    let rows: Vec<MemoryRow> = sqlx::query_as(memory_views!(
+        "SELECT workspace_id, id, audience, version, seq, row_number() OVER (ORDER BY seq) AS ord
+         FROM memories WHERE workspace_id = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+    ))
+    .bind(workspace.0)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    memory_views(rows)
+}
+
+/// The acting person's memories there, last changed first: at most `limit`.
+pub async fn memories(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    limit: i64,
+) -> Result<Vec<View>, Error> {
+    let rows: Vec<MemoryRow> = sqlx::query_as(memory_views!(
+        "SELECT workspace_id, id, audience, version, seq,
+                row_number() OVER (ORDER BY seq DESC) AS ord
+         FROM memories WHERE workspace_id = $1 ORDER BY seq DESC LIMIT $2"
+    ))
+    .bind(workspace.0)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    Ok(memory_views(rows)?
+        .into_iter()
+        .map(|(_, view)| view)
+        .collect())
+}
+
+/// One memory of the acting person's, as they read it.
+pub async fn memory(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+) -> Result<Option<View>, Error> {
+    let rows: Vec<MemoryRow> = sqlx::query_as(memory_views!(
+        "SELECT workspace_id, id, audience, version, seq, 1 AS ord
+         FROM memories WHERE workspace_id = $1 AND id = $2"
+    ))
+    .bind(workspace.0)
+    .bind(id.0)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    Ok(memory_views(rows)?.pop().map(|(_, view)| view))
+}
+
+/// One version of the acting person's memory `$2` in the workspace `$1`,
+/// the one `$which` names, with whose agents the memory is for.
+macro_rules! memory_version {
+    ($which:literal) => {
+        concat!(
+            "SELECT m.id AS memory_id, m.audience, m.version AS head, m.seq, ",
+            memory_columns!(),
+            "
+             FROM memory_versions v
+             JOIN memories m ON m.workspace_id = v.workspace_id AND m.id = v.memory_id
+             WHERE v.workspace_id = $1 AND v.memory_id = $2 AND ",
+            $which
+        )
+    };
+}
+
+fn audience_and_version(row: MemoryRow) -> Result<(Audience, Version), Error> {
+    let audience = stored("memories.audience", &row.audience)?;
+    Ok((audience, row.version()?))
+}
+
+/// The version of the acting person's memory that the change `request` made,
+/// if it made one.
+pub async fn memory_made_by(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    request: RequestId,
+) -> Result<Option<Version>, Error> {
+    let row: Option<MemoryRow> = sqlx::query_as(memory_version!("v.request_id = $3"))
+        .bind(workspace.0)
+        .bind(id.0)
+        .bind(request.0)
+        .fetch_optional(db)
+        .await
+        .map_err(database_error)?;
+    row.map(MemoryRow::version).transpose()
+}
+
+/// Version `version` of the acting person's memory, and whose agents the
+/// memory is for.
+pub async fn memory_version(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    version: i64,
+) -> Result<Option<(Audience, Version)>, Error> {
+    let row: Option<MemoryRow> = sqlx::query_as(memory_version!("v.version = $3"))
+        .bind(workspace.0)
+        .bind(id.0)
+        .bind(version)
+        .fetch_optional(db)
+        .await
+        .map_err(database_error)?;
+    row.map(audience_and_version).transpose()
+}
+
+#[derive(FromRow)]
+struct EvaluationRow {
+    id: Uuid,
+    label: String,
+    kind: String,
+    repository: String,
+    baseline: Option<String>,
+    set_name: Option<String>,
+    new_release: bool,
+    blind: bool,
+    judge: Option<String>,
+    seq: i64,
+    recorded_at: String,
+}
+
+#[derive(FromRow)]
+struct RunRow {
+    evaluation_id: Uuid,
+    client: String,
+    client_version: Option<String>,
+    model: Option<String>,
+    mode: Option<String>,
+    effort: Option<String>,
+    ended: String,
+    tests: Option<String>,
+    files: Option<i64>,
+    added: Option<i64>,
+    removed: Option<i64>,
+    seconds: Option<i64>,
+    tokens: Option<i64>,
+    requests: Option<i64>,
+    score: Option<f64>,
+    kept: bool,
+}
+
+/// A stored count back as the record's, or the column named as unreadable.
+fn measure(column: &'static str, value: Option<i64>) -> Result<Option<u32>, Error> {
+    value
+        .map(|n| u32::try_from(n).map_err(|_| unreadable(column)))
+        .transpose()
+}
+
+impl RunRow {
+    fn run(self) -> Result<Run, Error> {
+        Ok(Run {
+            client: self.client,
+            client_version: self.client_version,
+            model: self.model,
+            mode: self.mode,
+            effort: self.effort,
+            ended: stored("evaluation_runs.ended", &self.ended)?,
+            tests: self
+                .tests
+                .map(|tests| stored("evaluation_runs.tests", &tests))
+                .transpose()?,
+            files: measure("evaluation_runs.files", self.files)?,
+            added: measure("evaluation_runs.added", self.added)?,
+            removed: measure("evaluation_runs.removed", self.removed)?,
+            seconds: measure("evaluation_runs.seconds", self.seconds)?,
+            tokens: measure("evaluation_runs.tokens", self.tokens)?,
+            requests: measure("evaluation_runs.requests", self.requests)?,
+            score: self.score,
+            kept: self.kept,
+        })
+    }
+}
+
+/// `rows`, each with its runs, in the order given, beside its place in the
+/// feed.
+async fn with_runs(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    rows: Vec<EvaluationRow>,
+) -> Result<Vec<(i64, Recorded)>, Error> {
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let runs: Vec<RunRow> = sqlx::query_as(
+        "SELECT evaluation_id, client, client_version, model, mode, effort, ended, tests, files,
+                added, removed, seconds, tokens, requests, score, kept
+         FROM evaluation_runs
+         WHERE workspace_id = $1 AND evaluation_id = ANY($2)
+         ORDER BY evaluation_id, position",
+    )
+    .bind(workspace.0)
+    .bind(&ids)
+    .fetch_all(&mut *db)
+    .await
+    .map_err(database_error)?;
+    let mut by_record: HashMap<Uuid, Vec<Run>> = HashMap::new();
+    for run in runs {
+        by_record
+            .entry(run.evaluation_id)
+            .or_default()
+            .push(run.run()?);
+    }
+    rows.into_iter()
+        .map(|row| {
+            let evaluation = Evaluation {
+                id: row.id.into(),
+                label: row.label,
+                kind: row.kind,
+                repository: row.repository,
+                baseline: row
+                    .baseline
+                    .map(|tests| stored("evaluations.baseline", &tests))
+                    .transpose()?,
+                set: row.set_name,
+                new_release: row.new_release,
+                blind: row.blind,
+                judge: row.judge,
+                runs: by_record.remove(&row.id).unwrap_or_default(),
+            };
+            Ok((
+                row.seq,
+                Recorded {
+                    evaluation,
+                    recorded_at: row.recorded_at,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The records `$rest` of the query picks from the workspace `$1`.
+macro_rules! evaluation_rows {
+    ($rest:literal) => {
+        concat!(
+            "SELECT id, label, kind, repository, baseline, set_name, new_release, blind, judge,
+                    seq, app.utc(recorded_at) AS recorded_at
+             FROM evaluations WHERE workspace_id = $1",
+            $rest
+        )
+    };
+}
+
+/// One record in the workspace.
+pub async fn evaluation(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: EvaluationId,
+) -> Result<Option<Recorded>, Error> {
+    let rows: Vec<EvaluationRow> = sqlx::query_as(evaluation_rows!(" AND id = $2"))
+        .bind(workspace.0)
+        .bind(id.0)
+        .fetch_all(&mut *db)
+        .await
+        .map_err(database_error)?;
+    Ok(with_runs(db, workspace, rows)
+        .await?
+        .pop()
+        .map(|(_, recorded)| recorded))
+}
+
+/// The records sent there after `since`, oldest first: at most `limit`, each
+/// with its place in the feed.
+pub async fn evaluations_since(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    since: i64,
+    limit: i64,
+) -> Result<Vec<(i64, Recorded)>, Error> {
+    let rows: Vec<EvaluationRow> =
+        sqlx::query_as(evaluation_rows!(" AND seq > $2 ORDER BY seq LIMIT $3"))
+            .bind(workspace.0)
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&mut *db)
+            .await
+            .map_err(database_error)?;
+    with_runs(db, workspace, rows).await
+}
+
+/// The records sent there, newest first: at most `limit`.
+pub async fn evaluations(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    limit: i64,
+) -> Result<Vec<Recorded>, Error> {
+    let rows: Vec<EvaluationRow> = sqlx::query_as(evaluation_rows!(" ORDER BY seq DESC LIMIT $2"))
+        .bind(workspace.0)
+        .bind(limit)
+        .fetch_all(&mut *db)
+        .await
+        .map_err(database_error)?;
+    Ok(with_runs(db, workspace, rows)
+        .await?
+        .into_iter()
+        .map(|(_, recorded)| recorded)
+        .collect())
+}
+
+/// A record the acting person sends, at the end of the feed, with its runs in
+/// their order.
+pub async fn insert_evaluation(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    sender: PersonId,
+    evaluation: &Evaluation,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO evaluations (workspace_id, id, sent_by, label, kind, repository, baseline,
+             set_name, new_release, blind, judge, seq)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, nextval('sync_feed'))",
+    )
+    .bind(workspace.0)
+    .bind(evaluation.id.0)
+    .bind(sender.0)
+    .bind(&evaluation.label)
+    .bind(&evaluation.kind)
+    .bind(&evaluation.repository)
+    .bind(evaluation.baseline.map(Tests::as_str))
+    .bind(&evaluation.set)
+    .bind(evaluation.new_release)
+    .bind(evaluation.blind)
+    .bind(&evaluation.judge)
+    .execute(&mut *db)
+    .await
+    .map_err(database_error)?;
+    for (position, run) in (0_i16..).zip(&evaluation.runs) {
+        sqlx::query(
+            "INSERT INTO evaluation_runs (workspace_id, evaluation_id, position, client,
+                 client_version, model, mode, effort, ended, tests, files, added, removed,
+                 seconds, tokens, requests, score, kept)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+                     $17, $18)",
+        )
+        .bind(workspace.0)
+        .bind(evaluation.id.0)
+        .bind(position)
+        .bind(&run.client)
+        .bind(&run.client_version)
+        .bind(&run.model)
+        .bind(&run.mode)
+        .bind(&run.effort)
+        .bind(run.ended.as_str())
+        .bind(run.tests.map(Tests::as_str))
+        .bind(run.files.map(i64::from))
+        .bind(run.added.map(i64::from))
+        .bind(run.removed.map(i64::from))
+        .bind(run.seconds.map(i64::from))
+        .bind(run.tokens.map(i64::from))
+        .bind(run.requests.map(i64::from))
+        .bind(run.score)
+        .bind(run.kept)
+        .execute(&mut *db)
+        .await
+        .map_err(database_error)?;
+    }
+    Ok(())
+}
+
+#[derive(FromRow)]
+struct TallyRow {
+    kind: String,
+    evaluations: i64,
+    none_kept: i64,
+    client: String,
+    model: Option<String>,
+    runs: i64,
+    kept: i64,
+}
+
+/// For each kind of work recorded there, how often each agent's run was
+/// kept: kinds by name, agents most often kept first.
+pub async fn evaluation_tallies(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+) -> Result<Vec<KindTally>, Error> {
+    let rows: Vec<TallyRow> = sqlx::query_as(
+        "WITH records AS (
+             SELECT e.id, e.kind, NOT EXISTS (SELECT 1 FROM evaluation_runs r
+                 WHERE r.workspace_id = e.workspace_id AND r.evaluation_id = e.id AND r.kept)
+                 AS none_kept
+             FROM evaluations e WHERE e.workspace_id = $1
+         ), kinds AS (
+             SELECT kind, count(*) AS evaluations, count(*) FILTER (WHERE none_kept) AS none_kept
+             FROM records GROUP BY kind
+         )
+         SELECT k.kind, k.evaluations, k.none_kept, r.client, r.model, count(*) AS runs,
+                count(*) FILTER (WHERE r.kept) AS kept
+         FROM kinds k
+         JOIN records e ON e.kind = k.kind
+         JOIN evaluation_runs r ON r.workspace_id = $1 AND r.evaluation_id = e.id
+         GROUP BY k.kind, k.evaluations, k.none_kept, r.client, r.model
+         ORDER BY k.kind, kept DESC, runs DESC, r.client, r.model NULLS FIRST",
+    )
+    .bind(workspace.0)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    let mut tallies: Vec<KindTally> = Vec::new();
+    for row in rows {
+        let agent = AgentTally {
+            client: row.client,
+            model: row.model,
+            runs: row.runs,
+            kept: row.kept,
+        };
+        match tallies.last_mut() {
+            Some(tally) if tally.kind == row.kind => tally.agents.push(agent),
+            _ => tallies.push(KindTally {
+                kind: row.kind,
+                evaluations: row.evaluations,
+                none_kept: row.none_kept,
+                agents: vec![agent],
+            }),
+        }
+    }
+    Ok(tallies)
+}
+
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
@@ -1423,7 +2210,7 @@ mod diagnostic_tests {
     fn an_unreadable_value_is_named_by_its_column_only() {
         let captured = Capture::start();
         assert_eq!(
-            stored_role("workspace_members.role", "private-role-fixture"),
+            stored::<Role>("workspace_members.role", "private-role-fixture"),
             Err(Error::Internal)
         );
         let output = captured.text();

@@ -7,13 +7,13 @@ use telmoni_auth::Auth;
 use telmoni_types::{ConversationId, Error, RequestId, TurnId};
 
 use crate::{
-    Access, Conversation, Source, State, Turn,
+    Access, Conversation, SLOTS, Source, State, Turn,
     config::TURN_TIMEOUT,
     model::{Message, Speaker},
 };
 
 pub(crate) use telmoni_auth::database_error as internal;
-use telmoni_auth::gone;
+use telmoni_auth::{gone, hold_workspace};
 
 /// How far past its worker's own timeout a turn's deadline falls, so a live
 /// worker always ends the turn itself.
@@ -26,6 +26,15 @@ pub(crate) const MAX_TURNS: i64 = 100;
 
 fn busy() -> Error {
     Error::Conflict("A response is already running. Stop it or wait for it to finish.".into())
+}
+
+pub(super) fn no_slots(access: &Access) -> Error {
+    tracing::info!(
+        event = "assistant.busy",
+        person_id = %access.person,
+        "a question was turned away: every assistant slot is in use"
+    );
+    Error::Forbidden("The assistant is busy. Please try again shortly.".into())
 }
 
 fn admission_error(error: sqlx::Error) -> Error {
@@ -122,14 +131,7 @@ impl Store {
         let mut tx = self.0.scoped(Some(access.person)).await?;
         // The workspace before the person's row, the order its deletion takes
         // them in: a deletion in flight is waited out, then not found.
-        let held: bool = sqlx::query_scalar("SELECT app.hold_workspace_member($1)")
-            .bind(access.workspace.0)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(internal)?;
-        if !held {
-            return Err(Error::NotFound);
-        }
+        hold_workspace(&mut tx, access.workspace).await?;
         // Shared by all conversations and server replicas. It leaves the key
         // alone, so the person's new sessions and memberships need not wait.
         sqlx::query("SELECT id FROM persons WHERE id = $1 FOR NO KEY UPDATE")
@@ -138,10 +140,7 @@ impl Store {
             .await
             .map_err(internal)?
             .ok_or(Error::Unauthenticated)?;
-        require_access(&mut tx, access).await?;
-        self.0
-            .require_workspace_writable(&mut tx, access.workspace)
-            .await?;
+        require_write(&self.0, &mut tx, access).await?;
         Ok(tx)
     }
 
@@ -161,7 +160,14 @@ impl Store {
             tx.commit().await.map_err(internal)?;
             return Ok(Admission::Existing(id));
         }
-        allowed(&mut tx, access, questions_per_hour, questions_per_day).await?;
+        allowed(
+            &self.0,
+            &mut tx,
+            access,
+            questions_per_hour,
+            questions_per_day,
+        )
+        .await?;
         let opening = conversation.is_none();
         let conversation = match conversation {
             Some(id) => continued(&mut tx, access, id).await?,
@@ -232,6 +238,9 @@ impl Store {
         .map_err(internal)?
         .rows_affected()
             == 1;
+        if !state.active() {
+            release_slot(&mut tx, turn).await?;
+        }
         tx.commit().await.map_err(internal)?;
         Ok(changed)
     }
@@ -239,10 +248,8 @@ impl Store {
     /// Whether the turn still runs, its session, workspace and write access
     /// checked again.
     pub async fn active(&self, access: &Access, turn: TurnId) -> Result<bool, Error> {
-        let mut tx = self.scoped(access).await?;
-        self.0
-            .require_workspace_writable(&mut tx, access.workspace)
-            .await?;
+        let mut tx = self.0.scoped(Some(access.person)).await?;
+        require_write(&self.0, &mut tx, access).await?;
         let active = sqlx::query_scalar(
             "SELECT EXISTS (
                SELECT 1 FROM agent_turns
@@ -310,12 +317,26 @@ impl Store {
             .execute(&mut *tx)
             .await
             .map_err(internal)?;
+        release_slot(&mut tx, turn).await?;
         tx.commit().await.map_err(internal)
     }
 }
 
-/// Rechecks the browser session and membership in the author's transaction.
-/// Admission takes the person's lock first, so a revocation while waiting counts.
+async fn release_slot(db: &mut PgConnection, turn: TurnId) -> Result<(), Error> {
+    sqlx::query("DELETE FROM agent_slots WHERE turn_id = $1")
+        .bind(turn.0)
+        .execute(db)
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+/// Session, membership and write restrictions may change during either lock wait.
+async fn require_write(auth: &Auth, db: &mut PgConnection, access: &Access) -> Result<(), Error> {
+    require_access(db, access).await?;
+    auth.require_workspace_writable(db, access.workspace).await
+}
+
 async fn require_access(db: &mut PgConnection, access: &Access) -> Result<(), Error> {
     let (live, belongs): (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM sessions WHERE token_hash = $1 AND kind = 'browser'
@@ -435,8 +456,9 @@ async fn replayed(
     Ok(Some(id))
 }
 
-/// Refuses a running turn and a spent hourly or daily allowance.
+/// A replay is free even when every slot or allowance is taken.
 async fn allowed(
+    auth: &Auth,
     db: &mut PgConnection,
     access: &Access,
     questions_per_hour: u16,
@@ -477,13 +499,21 @@ async fn allowed(
             "You have reached the assistant's hourly limit. Please try again later.".into(),
         ));
     }
+    // A new statement after waiting sees the previous holder's admission.
+    // Keep the lock through recording the turn and charging its question.
+    sqlx::query("SELECT pg_advisory_xact_lock(app.agent_questions_lock())")
+        .execute(&mut *db)
+        .await
+        .map_err(internal)?;
+    require_write(auth, db, access).await?;
+    let slots: i64 = sqlx::query_scalar("SELECT app.agent_slots_in_use()")
+        .fetch_one(&mut *db)
+        .await
+        .map_err(internal)?;
+    if slots >= i64::from(SLOTS) {
+        return Err(no_slots(access));
+    }
     if let Some(cap) = questions_per_day {
-        // One lock for every replica, held to commit; the count after it is a
-        // new statement, so it sees the last holder's question.
-        sqlx::query("SELECT pg_advisory_xact_lock(app.agent_questions_lock())")
-            .execute(&mut *db)
-            .await
-            .map_err(internal)?;
         let asked: i64 = sqlx::query_scalar("SELECT app.agent_questions_in_last_day()")
             .fetch_one(&mut *db)
             .await
@@ -603,10 +633,14 @@ async fn recorded(
     let turn = TurnId::generate();
     // Counted from this statement, after any wait on the locks above.
     sqlx::query(
-        "INSERT INTO agent_turns
+        "WITH admitted AS (
+         INSERT INTO agent_turns
            (id, conversation_id, person_id, opening, question, request_id, state, deadline)
          VALUES ($1, $2, $3, $7, $4, $5, 'searching',
-                 statement_timestamp() + $6 * interval '1 second')",
+                 statement_timestamp() + $6 * interval '1 second')
+         RETURNING id, person_id, request_id)
+         INSERT INTO agent_usage (id, person_id, request_id)
+         SELECT id, person_id, request_id FROM admitted",
     )
     .bind(turn.0)
     .bind(conversation.0)
@@ -618,13 +652,17 @@ async fn recorded(
     .execute(&mut *db)
     .await
     .map_err(admission_error)?;
-    sqlx::query("INSERT INTO agent_usage (id, person_id, request_id) VALUES ($1, $2, $3)")
-        .bind(turn.0)
-        .bind(access.person.0)
-        .bind(request.0)
-        .execute(&mut *db)
-        .await
-        .map_err(internal)?;
+    let reserved = sqlx::query(
+        "INSERT INTO agent_slots (turn_id, person_id, deadline)
+         SELECT id, person_id, deadline FROM agent_turns WHERE id = $1",
+    )
+    .bind(turn.0)
+    .execute(&mut *db)
+    .await
+    .map_err(internal)?;
+    if reserved.rows_affected() != 1 {
+        return Err(Error::NotFound);
+    }
     sqlx::query("UPDATE agent_conversations SET updated_at = statement_timestamp() WHERE id = $1")
         .bind(conversation.0)
         .execute(db)

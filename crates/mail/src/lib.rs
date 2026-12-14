@@ -15,6 +15,9 @@ const SEND_DEADLINE: Duration = Duration::from_secs(10);
 /// Each address's connect, well under the deadline so that a dead first
 /// address leaves time for the next.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const TIMED_OUT: MailError = MailError::Uncertain {
+    reason: "the mail server timed out",
+};
 /// `MAIL_FROM` when unset.
 const DEFAULT_SENDER: &str = "Telmoni <noreply@localhost>";
 
@@ -196,6 +199,11 @@ fn validate_smtp_url(raw: &str) -> anyhow::Result<()> {
         loopback || encrypted,
         "SMTP_URL: remote mail requires smtps:// or smtp:// with tls=required"
     );
+    // Without a password, lettre silently sends anonymously even with a username.
+    anyhow::ensure!(
+        url.username().is_empty() || url.password().is_some(),
+        "SMTP_URL: a username requires a password"
+    );
     Ok(())
 }
 
@@ -218,9 +226,7 @@ impl MailSender for SmtpSender {
         // No pool, so dropping a send midway leaves nothing behind.
         match tokio::time::timeout(self.deadline, self.transport.send(message)).await {
             Ok(sent) => sent.map(|_| ()).map_err(|e| failure(&e)),
-            Err(_) => Err(MailError::Uncertain {
-                reason: "the mail server timed out",
-            }),
+            Err(_) => Err(TIMED_OUT),
         }
     }
 }
@@ -247,9 +253,7 @@ fn failure(e: &lettre::transport::smtp::Error) -> MailError {
             }
         }
     } else if e.is_timeout() {
-        MailError::Uncertain {
-            reason: "the mail server timed out",
-        }
+        TIMED_OUT
     } else if e.is_client() {
         MailError::Misconfigured {
             reason: "the mail server lacks something this mail needs, such as STARTTLS, a login method, SMTPUTF8 or 8BITMIME",
@@ -430,6 +434,7 @@ mod tests {
             "smtp://127.0.0.1:1025",
             "smtp://localhost:1025",
             "smtp://LOCALHOST:1025",
+            "smtps://mail.example.test",
             "smtps://user:synthetic@mail.example.test",
             "smtp://user:synthetic@mail.example.test?tls=required",
         ] {
@@ -441,9 +446,11 @@ mod tests {
             "smtp://mail.example.test?tls=opportunistic&tls=required",
             "smtp://localhost.evil.test",
             "smtp://127.0.0.1@evil.test",
+            "smtp://127.0.0.1:synthetic@evil.test",
             "smtp://192.168.1.2",
             "smtp://[::1]:1025",
             "smtps://synthetic@[2001:db8::1]",
+            "smtps://user:synthetic@[2001:db8::1]",
         ] {
             let error = validate_smtp_url(url).unwrap_err().to_string();
             assert!(error.starts_with("SMTP_URL: "), "{error}");
@@ -476,6 +483,10 @@ mod tests {
             assert!(!error.contains("secret"), "{error}");
         };
         refused(&[("SMTP_URL", "smtp://secret.example.test")], "SMTP_URL: ");
+        refused(
+            &[("SMTP_URL", "smtps://secret@mail.example.test")],
+            "SMTP_URL: a username requires a password",
+        );
         refused(
             &[
                 ("SMTP_URL", "smtp://127.0.0.1:1025"),

@@ -3,17 +3,57 @@
 
 use std::time::Duration;
 
+/// An enum of names, each spelled once for serde, `as_str` and `FromStr`, so
+/// a payload and a row say the same.
+macro_rules! names {
+    ($(#[$doc:meta])* pub enum $name:ident {
+        $($(#[$variant_doc:meta])* $variant:ident = $text:literal,)*
+    }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+        pub enum $name {
+            $($(#[$variant_doc])* #[serde(rename = $text)] $variant,)*
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant,)*];
+
+            #[must_use]
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $($name::$variant => $text,)*
+                }
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = crate::error::Unknown;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Self::ALL
+                    .iter()
+                    .copied()
+                    .find(|value| value.as_str() == s)
+                    .ok_or(crate::error::Unknown)
+            }
+        }
+    };
+}
+
 pub mod audit;
 pub mod dto;
 pub mod error;
+pub mod evaluation;
 pub mod ids;
+pub mod memory;
 pub mod name;
 pub mod role;
 
 pub use audit::AuditAction;
 pub use error::Error;
 pub use ids::{
-    ConversationId, InviteId, PersonId, RequestId, RoleChangeId, TokenHash, TurnId, WorkspaceId,
+    ConversationId, EvaluationId, InviteId, MemoryId, PersonId, RequestId, RoleChangeId, TokenHash,
+    TurnId, WorkspaceId,
 };
 pub use role::{Action, Role, can};
 

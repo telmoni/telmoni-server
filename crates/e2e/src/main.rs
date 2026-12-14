@@ -1386,6 +1386,17 @@ async fn assistant(_: &Browser, page: &Page<'_>) -> Result<()> {
         "model HTML must remain text"
     );
     ensure!(
+        page.text()
+            .await?
+            .contains("<script>window.injected=true</script>"),
+        "model HTML is shown as its text, not stripped"
+    );
+    ensure!(
+        page.is("!document.querySelector('#assistant [data-assistant-answer] script')")
+            .await?,
+        "no script element is made from model HTML"
+    );
+    ensure!(
         page.exists("ol[aria-label=Sources] a[href^=\"/docs\"]")
             .await?,
         "the answer links to its documentation sources"
@@ -1399,6 +1410,13 @@ async fn assistant(_: &Browser, page: &Page<'_>) -> Result<()> {
     page.click("[data-assistant-send]").await?;
     page.wait_for_element("[data-assistant-state=answering]", "the second response")
         .await?;
+    // The model numbers what it is asked: a request repeated on reconnecting
+    // would make this the third.
+    page.wait_for(
+        "[...document.querySelectorAll('#assistant [data-assistant-answer]')].some(a => a.textContent.includes('Response 2'))",
+        "the second model request's answer",
+    )
+    .await?;
     page.click("[aria-label='Stop response']").await?;
     page.wait_for_element("[data-assistant-state=stopped]", "a stopped response")
         .await?;

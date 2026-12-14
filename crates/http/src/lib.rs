@@ -19,13 +19,44 @@ pub fn client() -> ClientBuilder {
 
 /// [`client`] for calls to `url`. Plain HTTP is allowed only to this
 /// machine, so it goes past any proxy the environment names, which would
-/// carry the secret off it in the clear.
+/// carry the secret off it in the clear; any other destination takes HTTPS
+/// alone.
 pub fn client_for(url: &Url) -> ClientBuilder {
     if url.scheme() == "http" {
         client().no_proxy()
     } else {
-        client()
+        client().https_only(true)
     }
+}
+
+/// Why an endpoint's URL is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsafeEndpoint {
+    /// Neither HTTPS nor, where allowed, plain HTTP to this machine.
+    Scheme,
+    /// No host, or credentials or a fragment in it.
+    Parts,
+}
+
+/// Whether the server may call `url`: HTTPS, or plain HTTP to this machine
+/// when `loopback` allows it, naming a host, with no credentials or
+/// fragment. One rule for every endpoint a setting or provider names.
+///
+/// # Errors
+/// What makes it unsafe to call.
+pub fn check_endpoint(url: &Url, loopback: bool) -> Result<(), UnsafeEndpoint> {
+    let local = loopback && url.host_str().is_some_and(telmoni_types::is_loopback_host);
+    if !(url.scheme() == "https" || (url.scheme() == "http" && local)) {
+        return Err(UnsafeEndpoint::Scheme);
+    }
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(UnsafeEndpoint::Parts);
+    }
+    Ok(())
 }
 
 /// Why a reply's body was not read whole.

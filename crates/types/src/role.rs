@@ -6,55 +6,32 @@
 //! controls ordinary reads: membership of the workspace, whatever the role.
 //! The audit log and the open invitations also require one.
 
-use std::{fmt, str::FromStr};
+use std::fmt;
 
-use serde::Deserialize;
+use crate::Error;
 
-use crate::{Error, error::Unknown};
-
-/// Exactly one owner per workspace (the database enforces it); the rest are
-/// admins and members.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    /// Every right. Whoever founded the workspace, for as long as it lasts.
-    Owner,
-    /// Runs the workspace: its people, and what it holds.
-    Admin,
-    /// Reads its members.
-    Member,
+names! {
+    /// Exactly one owner per workspace (the database enforces it); the rest
+    /// are admins and members.
+    pub enum Role {
+        /// Every right. Whoever founded the workspace, for as long as it lasts.
+        Owner = "owner",
+        /// Runs the workspace: its people, and what it holds.
+        Admin = "admin",
+        /// Reads its members.
+        Member = "member",
+    }
 }
 
 impl Role {
-    const ALL: [Self; 3] = [Self::Owner, Self::Admin, Self::Member];
     /// What an invitation or a role change may give: the owner is whoever
     /// founded the workspace, never a role handed out.
     pub const ASSIGNABLE: [Self; 2] = [Self::Member, Self::Admin];
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Owner => "owner",
-            Self::Admin => "admin",
-            Self::Member => "member",
-        }
-    }
 }
 
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Role {
-    type Err = Unknown;
-
-    fn from_str(s: &str) -> Result<Self, Unknown> {
-        Self::ALL
-            .into_iter()
-            .find(|r| r.as_str() == s)
-            .ok_or(Unknown)
     }
 }
 
@@ -119,6 +96,7 @@ mod tests {
     use serde::{Deserialize, de::IntoDeserializer};
 
     use super::*;
+    use crate::error::Unknown;
 
     /// Each action's row, owner, admin and member: members do none of them.
     #[test]
@@ -153,7 +131,7 @@ mod tests {
     /// `as_str`, `FromStr` and serde spell each role the same way.
     #[test]
     fn roles_round_trip() {
-        for role in Role::ALL {
+        for &role in Role::ALL {
             assert_eq!(role.as_str().parse(), Ok(role));
             let posted =
                 IntoDeserializer::<serde::de::value::Error>::into_deserializer(role.as_str());
@@ -165,7 +143,7 @@ mod tests {
     /// Every role but the owner's can be handed out.
     #[test]
     fn only_the_owner_is_not_assignable() {
-        for role in Role::ALL {
+        for &role in Role::ALL {
             assert_eq!(
                 Role::ASSIGNABLE.contains(&role),
                 role != Role::Owner,

@@ -31,6 +31,7 @@ use openidconnect::{
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use telmoni_auth_provider::{Attempt, Email, Identity, Screen, SignIn, refused};
+use telmoni_http::BodyError;
 use telmoni_types::Error;
 use tokio::sync::Mutex;
 
@@ -64,6 +65,9 @@ type Metadata = ProviderMetadata<
 /// stalled one fails the sign-in instead of holding it forever.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// The most a provider's reply may hold: its metadata, its keys or a token
+/// response, each a few KiB.
+const MAX_REPLY: usize = 1024 * 1024;
 /// The least time between two fetches of the provider's keys.
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
 
@@ -177,9 +181,7 @@ impl Oidc {
     pub async fn discover(config: OidcConfig) -> Result<Self, DiscoveryFailure> {
         // No redirects: following one opens the client to SSRF. Plain HTTP is
         // a loopback issuer's alone, past any proxy.
-        let issuer = config.issuer.url();
-        let http = telmoni_http::client_for(issuer)
-            .https_only(issuer.scheme() != "http")
+        let http = telmoni_http::client_for(config.issuer.url())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(TIMEOUT)
             .build()
@@ -233,16 +235,19 @@ impl Oidc {
         http: reqwest::Client,
         request: HttpRequest,
     ) -> Result<HttpResponse, Error> {
-        let response = call(&http, request).await.map_err(|failure| {
-            tracing::error!(
-                event = "oidc.unreachable",
-                timeout = failure.is_timeout(),
-                "the sign-in provider could not be reached"
-            );
-            Error::Internal
-        })?;
+        let (status, response) = match call(&http, request).await {
+            Ok(response) => (response.status(), Some(response)),
+            Err(Uncalled::TooLarge(status)) => (status, None),
+            Err(failure) => {
+                tracing::error!(
+                    event = "oidc.unreachable",
+                    timeout = failure.is_timeout(),
+                    "the sign-in provider could not be reached"
+                );
+                return Err(Error::Internal);
+            }
+        };
         // oauth2 discards the status when it decodes an OAuth error body.
-        let status = response.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             tracing::warn!(
                 event = "oidc.throttled",
@@ -258,7 +263,15 @@ impl Oidc {
             );
             return Err(Error::Internal);
         }
-        Ok(response)
+        response.ok_or_else(|| {
+            tracing::error!(
+                event = "oidc.failed",
+                status = status.as_u16(),
+                limit_bytes = MAX_REPLY,
+                "the sign-in provider's token reply exceeded the size limit"
+            );
+            Error::Internal
+        })
     }
 }
 
@@ -268,24 +281,50 @@ enum Unanswered {
     #[error("an endpoint without HTTPS")]
     Insecure,
     #[error("the request failed")]
-    Failed(#[source] reqwest::Error),
+    Failed(#[source] Uncalled),
+}
+
+/// Why one of the SDK's requests got no whole reply.
+#[derive(Debug, thiserror::Error)]
+enum Uncalled {
+    #[error("the request failed")]
+    Sent(#[source] reqwest::Error),
+    #[error("the reply ran past its size limit")]
+    TooLarge(StatusCode),
+    #[error("the reply was cut off")]
+    Interrupted { timeout: bool },
+}
+
+impl Uncalled {
+    fn is_timeout(&self) -> bool {
+        match self {
+            Self::Sent(e) => e.is_timeout(),
+            Self::TooLarge(_) => false,
+            Self::Interrupted { timeout } => *timeout,
+        }
+    }
 }
 
 /// One of the SDK's requests, sent on this crate's client: the SDK is built
 /// without an HTTP client of its own.
-async fn call(
-    http: &reqwest::Client,
-    request: HttpRequest,
-) -> Result<HttpResponse, reqwest::Error> {
+async fn call(http: &reqwest::Client, request: HttpRequest) -> Result<HttpResponse, Uncalled> {
     let (request, body) = request.into_parts();
     let answer = http
         .request(request.method, request.uri.to_string())
         .headers(request.headers)
         .body(body)
         .send()
-        .await?;
+        .await
+        .map_err(Uncalled::Sent)?;
     let (status, headers) = (answer.status(), answer.headers().clone());
-    let mut response = HttpResponse::new(answer.bytes().await?.to_vec());
+    let mut read = Vec::new();
+    telmoni_http::read_bounded(answer, MAX_REPLY, &mut read)
+        .await
+        .map_err(|e| match e {
+            BodyError::TooLarge => Uncalled::TooLarge(status),
+            BodyError::Interrupted { timeout } => Uncalled::Interrupted { timeout },
+        })?;
+    let mut response = HttpResponse::new(read);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
@@ -318,6 +357,9 @@ async fn fetch(issuer: &IssuerUrl, http: &reqwest::Client) -> Result<Metadata, D
     };
     discovered.map_err(|e| match e {
         DiscoveryError::Request(Unanswered::Insecure) => DiscoveryFailure::Insecure(fetched),
+        DiscoveryError::Request(Unanswered::Failed(Uncalled::TooLarge(_))) => {
+            DiscoveryFailure::Unreadable(fetched)
+        }
         DiscoveryError::Request(Unanswered::Failed(_)) => DiscoveryFailure::Unreachable(fetched),
         DiscoveryError::Response(StatusCode::TOO_MANY_REQUESTS, ..) => {
             DiscoveryFailure::Throttled(fetched)
@@ -332,12 +374,7 @@ async fn fetch(issuer: &IssuerUrl, http: &reqwest::Client) -> Result<Metadata, D
 }
 
 pub(crate) fn secure_endpoint(url: &reqwest::Url, allow_loopback: bool) -> bool {
-    let local = allow_loopback && url.host_str().is_some_and(telmoni_types::is_loopback_host);
-    (url.scheme() == "https" || (url.scheme() == "http" && local))
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
+    telmoni_http::check_endpoint(url, allow_loopback).is_ok()
 }
 
 fn identity(claims: &CoreIdTokenClaims) -> Identity {
@@ -777,6 +814,12 @@ mod tests {
                 DiscoveryFailure::Unreadable(Fetched::Keys),
                 "the sign-in provider's keys could not be read",
             ),
+            // Key sets read whole are refused past the limit, readable or not.
+            (
+                Reply::raw(200, format!(r#"{{"keys":[]}}{}"#, " ".repeat(MAX_REPLY))),
+                DiscoveryFailure::Unreadable(Fetched::Keys),
+                "the sign-in provider's keys could not be read",
+            ),
         ] {
             *provider.state.keys.lock().unwrap() = Some(keys);
             let failure = Oidc::discover(config(&provider.issuer))
@@ -995,10 +1038,43 @@ mod tests {
         let ours = "level=ERROR target=telmoni_oidc::oidc ";
         let answering = provider().await;
         let oidc = answering.oidc().await;
+        let refused_code =
+            r#"{"error":"invalid_grant","error_description":"synthetic private text"}"#;
+        let mib = 1024 * 1024;
+        let oversized = format!("{refused_code}{}", " ".repeat(mib + 1 - refused_code.len()));
         for (status, body, expected, origin, needle) in [
             (
                 400,
-                r#"{"error":"invalid_grant","error_description":"synthetic private text"}"#,
+                &oversized[..mib],
+                refused(),
+                "level=INFO target=telmoni_security ",
+                "stage=\"token exchange\"",
+            ),
+            (
+                200,
+                oversized.as_str(),
+                Error::Internal,
+                ours,
+                "exceeded the size limit",
+            ),
+            (
+                400,
+                oversized.as_str(),
+                Error::Internal,
+                ours,
+                "exceeded the size limit",
+            ),
+            (503, oversized.as_str(), Error::Internal, ours, "status=503"),
+            (
+                429,
+                oversized.as_str(),
+                Error::Internal,
+                "level=WARN target=telmoni_oidc::oidc ",
+                "event=\"oidc.throttled\"",
+            ),
+            (
+                400,
+                refused_code,
                 refused(),
                 "level=INFO target=telmoni_security ",
                 "stage=\"token exchange\"",
@@ -1074,7 +1150,7 @@ mod tests {
                 .finish("fixture-code".into(), &Attempt::start())
                 .await
                 .unwrap_err();
-            assert_eq!(error, expected, "{status} {body}");
+            assert_eq!(error, expected, "{status} {needle}");
             let logs = log.text();
             let line = logged_once(&logs);
             assert!(line.starts_with(origin) && line.contains(needle), "{logs}");

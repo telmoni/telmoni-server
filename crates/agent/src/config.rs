@@ -3,8 +3,12 @@
 use std::{fmt::Display, ops::RangeInclusive, str::FromStr, time::Duration};
 
 use anyhow::{Context, ensure};
-use reqwest::{Url, header::HeaderValue};
+use reqwest::{
+    Url,
+    header::{AUTHORIZATION, HeaderName, HeaderValue},
+};
 use serde::Serialize;
+use telmoni_http::UnsafeEndpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -57,7 +61,7 @@ impl FromStr for ReasoningEffort {
 pub(crate) struct Endpoint {
     pub(crate) url: Url,
     pub(crate) model: String,
-    pub(crate) key: Option<String>,
+    pub(crate) auth: Option<(HeaderName, HeaderValue)>,
 }
 
 /// The assistant's settings, read and checked before the database is
@@ -80,6 +84,8 @@ pub const DIMENSIONS: usize = 768;
 /// How long one answer may run.
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a provider has to accept the connection.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `AGENT_MAX_TOKENS` when unset.
 pub const DEFAULT_MAX_TOKENS: u32 = 2048;
 /// The most `AGENT_MAX_TOKENS` allows: more tokens than this can outgrow
@@ -89,6 +95,8 @@ pub const MAX_TOKENS: u32 = 4096;
 pub const DEFAULT_QUESTIONS_PER_HOUR: u16 = 30;
 /// The one vendor host the compatible protocol treats apart.
 pub(crate) const OPENAI_HOST: &str = "api.openai.com";
+/// The Anthropic protocol's own host, which serves only with a key.
+const ANTHROPIC_HOST: &str = "api.anthropic.com";
 
 impl Config {
     /// `None` when `AGENT_MODEL_PROVIDER` is unset: the assistant is off.
@@ -111,35 +119,43 @@ impl Config {
         let required = |key: &str| -> anyhow::Result<String> {
             get(key)?.with_context(|| format!("{key} is required when the assistant is enabled"))
         };
-        let endpoint = |prefix: &str, model_key: &str| -> anyhow::Result<Endpoint> {
-            let url_key = format!("{prefix}_URL");
-            let url = endpoint_url(&required(&url_key)?).with_context(|| url_key.clone())?;
-            let key_name = format!("{prefix}_API_KEY");
-            let key = get(&key_name)?;
-            ensure!(
-                key.is_some() || !requires_key(&url),
-                "{key_name} is required for this hosted endpoint"
-            );
-            // Found here rather than by every question failing.
-            ensure!(
-                key.as_deref()
-                    .is_none_or(|key| HeaderValue::from_str(key).is_ok()),
-                "{key_name} must be text a request header can carry"
-            );
-            Ok(Endpoint {
-                url,
-                model: required(model_key)?,
-                key,
-            })
-        };
+        let endpoint =
+            |prefix: &str, model_key: &str, protocol: Protocol| -> anyhow::Result<Endpoint> {
+                let url_key = format!("{prefix}_URL");
+                let url = endpoint_url(&required(&url_key)?).with_context(|| url_key.clone())?;
+                let key_name = format!("{prefix}_API_KEY");
+                let key = get(&key_name)?;
+                ensure!(
+                    key.is_some() || !requires_key(&url),
+                    "{key_name} is required for this hosted endpoint"
+                );
+                let auth = if let Some(key) = key {
+                    let (name, value) = match protocol {
+                        Protocol::OpenAi => (AUTHORIZATION, format!("Bearer {key}")),
+                        Protocol::Anthropic => (HeaderName::from_static("x-api-key"), key),
+                    };
+                    let mut header = HeaderValue::try_from(value).with_context(|| {
+                        format!("{key_name} must be text a request header can carry")
+                    })?;
+                    header.set_sensitive(true);
+                    Some((name, header))
+                } else {
+                    None
+                };
+                Ok(Endpoint {
+                    url,
+                    model: required(model_key)?,
+                    auth,
+                })
+            };
         let request_dimensions = get("EMBEDDINGS_REQUEST_DIMENSIONS")?
             .map(|value| value.parse::<bool>())
             .transpose()
             .context("EMBEDDINGS_REQUEST_DIMENSIONS must be true or false")?;
         Ok(Some(Self {
             protocol,
-            model: endpoint("AGENT_MODEL", "AGENT_MODEL")?,
-            embeddings: endpoint("EMBEDDINGS", "EMBEDDINGS_MODEL")?,
+            model: endpoint("AGENT_MODEL", "AGENT_MODEL", protocol)?,
+            embeddings: endpoint("EMBEDDINGS", "EMBEDDINGS_MODEL", Protocol::OpenAi)?,
             request_dimensions: request_dimensions.unwrap_or(false),
             reasoning_effort,
             max_tokens: bounded(&get, "AGENT_MAX_TOKENS", 1..=MAX_TOKENS)?
@@ -179,25 +195,21 @@ where
 
 /// The hosts of the two protocols the core implements serve only with a key.
 fn requires_key(url: &Url) -> bool {
-    matches!(url.host_str(), Some(OPENAI_HOST | "api.anthropic.com"))
+    matches!(url.host_str(), Some(OPENAI_HOST | ANTHROPIC_HOST))
 }
 
 fn endpoint_url(value: &str) -> anyhow::Result<Url> {
     let url =
         Url::parse(value).map_err(|_| anyhow::anyhow!("must be an absolute HTTP endpoint"))?;
-    let local = url.host_str().is_some_and(telmoni_types::is_loopback_host);
-    ensure!(
-        url.scheme() == "https" || (url.scheme() == "http" && local),
-        "requires HTTPS, or HTTP on loopback for a local model"
-    );
-    ensure!(
-        url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "credentials, queries and fragments do not belong in endpoint URLs"
-    );
+    let parts = "credentials, queries and fragments do not belong in endpoint URLs";
+    match telmoni_http::check_endpoint(&url, true) {
+        Err(UnsafeEndpoint::Scheme) => {
+            anyhow::bail!("requires HTTPS, or HTTP on loopback for a local model")
+        }
+        Err(UnsafeEndpoint::Parts) => anyhow::bail!(parts),
+        // A request's own query is the protocol's to write.
+        Ok(()) => ensure!(url.query().is_none(), parts),
+    }
     Ok(url)
 }
 
@@ -260,7 +272,7 @@ mod tests {
 
     #[test]
     fn known_hosted_endpoints_require_each_key_before_startup() {
-        for host in [OPENAI_HOST, "api.anthropic.com"] {
+        for host in ["api.openai.com", "api.anthropic.com"] {
             for (url_key, api_key) in [
                 ("AGENT_MODEL_URL", "AGENT_MODEL_API_KEY"),
                 ("EMBEDDINGS_URL", "EMBEDDINGS_API_KEY"),
@@ -350,7 +362,10 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(config.model.key.as_deref(), Some("fixture-key"));
+        let (name, value) = config.model.auth.unwrap();
+        assert_eq!(name, "authorization");
+        assert_eq!(value, "Bearer fixture-key");
+        assert!(value.is_sensitive());
         assert_eq!(
             (config.max_tokens, config.questions_per_hour),
             (MAX_TOKENS, 12)

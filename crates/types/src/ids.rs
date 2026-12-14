@@ -81,8 +81,17 @@ id!(
     RoleChangeId
 );
 id!(
-    /// A form's key: the same form sent twice is one request.
+    /// A form's key, or a change's from the CLI: the same one sent twice is
+    /// one request.
     RequestId
+);
+id!(
+    /// A memory, by the id the machine that first wrote it gave it.
+    MemoryId
+);
+id!(
+    /// An evaluation's record, by the id the machine that ran it gave it.
+    EvaluationId
 );
 id!(
     /// A person's conversation with the documentation assistant.

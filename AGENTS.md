@@ -2,7 +2,7 @@
 
 The open core of Telmoni, all Rust: accounts and their workspaces, members and roles, invitations, an audit log and a docs assistant, over Postgres with row-level security; sign-in through any OpenID Connect provider and the CLI's device flow. The web app is Topcoat: server-rendered, no wasm, no Node. A deployment adds its own sign-in, mail, entitlements and billing through `telmoni_server::Parts`.
 
-**A workspace holds its agents' work.** The rail's *Agents* pages (Memory, Evaluations, Clients, Guard) say they hold nothing until each is built; *Manage* holds the pages that run the workspace.
+**A workspace holds its agents' work.** The rail's *Agents* pages: Memory (each person's own memories) and Evaluations (every member's evaluation records) are built; Clients and Guard say they hold nothing until each is built. *Manage* holds the pages that run the workspace.
 
 ## Commands
 | What | Command |
@@ -47,8 +47,9 @@ The open core of Telmoni, all Rust: accounts and their workspaces, members and r
 - **Audited writes:** a write to a workspace records its audit event in the same transaction (`store::audit`, or the `app.*` function that records its own). `AuditAction`, the migration's CHECK and `crates/web/src/audit.rs` change together.
 - **Wrong states don't compile:** more than two cases is an enum with a CHECK in the migration; ids are their newtypes, never `String`.
 - **Credentials:** store only a token's hash and show a secret once. Machine routes never take a browser session; `/cli/v1` takes only a CLI session, which nothing else takes.
-- **Restricted workspaces:** a deployment may restrict writes, never reads, billing, account deletion, deleting the workspace, lowering an admin to member, deleting one's own assistant conversations, declining an invitation, or removing access; the restricted tests in `crates/auth/tests/console.rs`, `crates/web-tests/tests/routes.rs` and `crates/agent/src/tests.rs` pin what stays open, but for account deletion and declining an invitation, which none covers.
+- **Restricted workspaces:** a deployment may restrict writes, never reads, billing, account deletion, deleting the workspace, lowering an admin to member, deleting one's own assistant conversations, declining an invitation, or removing access; the restricted tests in `crates/auth/tests/console.rs`, `crates/web-tests/tests/routes.rs` and `crates/agent/src/tests.rs` pin what stays open.
 - **A new `Entitlements` question defaults to yes** (`crates/auth/src/seam.rs`), so each deployment answers it in the same change.
+- **The workspace cap is `Entitlements::limits`,** enforced by the core and shown on Usage: it counts the workspace made with the account, made yet or not.
 - **The core names no deployment's business:** no code, comment or test names a downstream deployment, its vendors, plans or prices; test doubles use neutral words, and a deployment's behaviour comes in through `Parts`.
 - **Outside routes** are their lane, then their version: `/webhooks/v1/…`, `/cli/v1/…`.
 - **Config only from the environment,** read through `telmoni_server::setting` (the logging settings through `telmoni-log`, which starts first) and listed in `.env.example`, but for the workspace sign-up switch, the newest `signup` row in `feature_flags`, which only the tables' owner writes; the server never migrates (`telmoni-server migrate` does). OIDC endpoints need HTTPS, loopback HTTP only locally; never follow discovery redirects.

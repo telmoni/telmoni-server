@@ -3,8 +3,45 @@
 //! token and gives `Auth` only its SHA-256 to record. Either way, only hashes
 //! are stored, so a leaked table cannot be replayed.
 
+use std::net::IpAddr;
+
 use sha2::{Digest, Sha256};
 use telmoni_auth_provider::{TOKEN_LEN, new_token};
+
+/// Sign-in and sign-up share a start allowance. A callback or a device
+/// request uses its own.
+#[derive(Clone, Copy)]
+pub enum SignInStep {
+    Start,
+    Callback,
+    Device,
+}
+
+impl SignInStep {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Callback => "callback",
+            Self::Device => "device",
+        }
+    }
+}
+
+const SOURCE_BUCKETS: i32 = 5_000;
+
+/// Only a salted bucket reaches Postgres. IPv6 privacy addresses in one
+/// /64 share it, and a collision never evicts another source's attempts.
+pub(crate) fn source_bucket(salt: uuid::Uuid, ip: Option<IpAddr>) -> i32 {
+    let mut hash = Sha256::new();
+    hash.update(salt.as_bytes());
+    match ip.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V4(ip)) => hash.update(ip.octets()),
+        Some(IpAddr::V6(ip)) => hash.update(&ip.octets()[..8]),
+        None => {}
+    }
+    let bytes = hash.finalize();
+    i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).rem_euclid(SOURCE_BUCKETS)
+}
 
 /// What the database stores in place of the token.
 #[must_use]
@@ -106,9 +143,205 @@ pub fn safe_return_to(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use sqlx::PgPool;
     use telmoni_auth_provider::new_token;
 
     use super::*;
+    use crate::test_support::{auth, blocked_waiters, repeatable_pool};
+    use SignInStep::{Callback, Device, Start};
+
+    async fn age(pool: &PgPool, seconds: f64) {
+        sqlx::query(
+            "UPDATE sign_in_windows SET attempts =
+                 array_fill(clock_timestamp() - $1 * interval '1 second', ARRAY[cardinality(attempts)])
+             WHERE cardinality(attempts) > 1",
+        )
+        .bind(seconds)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // The database clock keeps advancing while a test is descheduled. Take
+    // a fresh measurement if it crossed the retry header's one-second boundary.
+    async fn refused(
+        pool: &PgPool,
+        a: &crate::Auth,
+        step: SignInStep,
+        source: Option<IpAddr>,
+        seconds: u32,
+    ) {
+        let history = async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT attempts::text FROM sign_in_windows
+                 WHERE cardinality(attempts) > 1 ORDER BY step",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        };
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            age(pool, f64::from(60 - seconds)).await;
+            let before = history().await;
+            let retry = a.sign_in_retry_after(step, source).await.unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(history().await, before, "a refusal changed the window");
+            if elapsed.as_secs() == 0 {
+                assert_eq!(retry, Some(u64::from(seconds)));
+                return;
+            }
+        }
+        panic!("no measurement completed within one second");
+    }
+
+    async fn check_windows(pool: &PgPool, source: Option<IpAddr>, already_used: usize) {
+        let a = auth(pool);
+        for (step, limit) in [(Start, 60), (Callback, 30), (Device, 60)] {
+            for _ in already_used..limit {
+                assert_eq!(a.sign_in_retry_after(step, source).await.unwrap(), None);
+            }
+        }
+        for step in [Start, Callback, Device] {
+            refused(pool, &a, step, source, 60).await;
+            refused(pool, &a, step, source, 48).await;
+        }
+        age(pool, 60.0).await;
+        for step in [Start, Callback, Device] {
+            assert_eq!(a.sign_in_retry_after(step, source).await.unwrap(), None);
+        }
+    }
+
+    /// Each step's window slides, and a refused try never extends it.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn starts_share_a_sliding_window_without_charging_a_refusal(pool: PgPool) {
+        check_windows(&pool, None, 0).await;
+        let counts: Vec<i32> =
+            sqlx::query_scalar("SELECT cardinality(attempts) FROM sign_in_windows")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(counts, [1, 1, 1]);
+    }
+
+    /// A mapped IPv4 address and a temporary address in one IPv6 /64 cannot
+    /// start another window on a second server.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn sources_use_ipv6_prefixes_and_canonical_ipv4(pool: PgPool) {
+        let first = auth(&pool);
+        let second = auth(&pool);
+        for (source, alias) in [
+            ("2001:db8:1:2::1", "2001:db8:1:2::ffff"),
+            ("192.0.2.1", "::ffff:192.0.2.1"),
+        ] {
+            let source = Some(source.parse().unwrap());
+            for _ in 0..60 {
+                assert_eq!(
+                    first.sign_in_retry_after(Start, source).await.unwrap(),
+                    None
+                );
+            }
+            refused(&pool, &second, Start, Some(alias.parse().unwrap()), 60).await;
+            age(&pool, 60.0).await;
+        }
+    }
+
+    /// Filling every bucket cannot evict a live history or block unrelated sources.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn full_bucket_storage_still_admits_new_sources_without_losing_history(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO sign_in_windows (bucket, step, attempts)
+             SELECT n, step, ARRAY[clock_timestamp()] FROM generate_series(0, $1) n
+             CROSS JOIN unnest(ARRAY['start', 'callback', 'device']) step",
+        )
+        .bind(SOURCE_BUCKETS - 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let source = Some("2001:db8:1:2::1".parse().unwrap());
+        check_windows(&pool, source, 1).await;
+        let singles: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sign_in_windows WHERE cardinality(attempts) = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(singles, i64::from(SOURCE_BUCKETS) * 3);
+    }
+
+    /// Two sources in one bucket share it. Neither can erase the other's attempts.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn colliding_sources_share_limits_and_cannot_evict_a_live_counter(pool: PgPool) {
+        use std::{collections::HashMap, net::Ipv6Addr};
+
+        let a = auth(&pool);
+        let mut tx = a.scoped(None).await.unwrap();
+        let salt = crate::store::sign_in_salt(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut seen = HashMap::new();
+        let mut collision = None;
+        for n in 0..=u16::try_from(SOURCE_BUCKETS).unwrap() {
+            let source = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, n, 0, 0, 0, 1)));
+            let bucket = source_bucket(salt, source);
+            assert!((0..SOURCE_BUCKETS).contains(&bucket));
+            if let Some(previous) = seen.insert(bucket, source) {
+                collision.get_or_insert((previous, source, bucket));
+            }
+        }
+        let (first, second, bucket) = collision.expect("more prefixes than buckets must collide");
+        assert_ne!(first, second);
+        for _ in 0..59 {
+            assert_eq!(a.sign_in_retry_after(Start, first).await.unwrap(), None);
+        }
+        assert_eq!(a.sign_in_retry_after(Start, second).await.unwrap(), None);
+        for source in [first, second] {
+            refused(&pool, &a, Start, source, 60).await;
+        }
+        let other = seen.into_iter().find(|(key, _)| *key != bucket).unwrap().1;
+        assert_eq!(a.sign_in_retry_after(Start, other).await.unwrap(), None);
+        refused(&pool, &a, Start, first, 60).await;
+        assert_eq!(a.sign_in_retry_after(Callback, first).await.unwrap(), None);
+        let count: i32 = sqlx::query_scalar(
+            "SELECT cardinality(attempts) FROM sign_in_windows WHERE step = 'start' AND bucket = $1",
+        )
+        .bind(bucket)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 60);
+    }
+
+    /// A queued attempt must see the previous writer even under repeatable-read defaults.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn only_one_server_takes_the_last_sign_in_place(pool: PgPool) {
+        let strict = repeatable_pool(&pool);
+        let first = auth(&strict);
+        let second = auth(&strict);
+        let source = Some("192.0.2.1".parse().unwrap());
+        for _ in 0..59 {
+            assert_eq!(
+                first.sign_in_retry_after(Device, source).await.unwrap(),
+                None
+            );
+        }
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM sign_in_windows FOR UPDATE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let release = async {
+            blocked_waiters(&pool, &mut held, 2).await;
+            held.commit().await.unwrap();
+        };
+        let (a, b, ()) = tokio::join!(
+            first.sign_in_retry_after(Device, source),
+            second.sign_in_retry_after(Device, source),
+            release
+        );
+        let mut retries = [a.unwrap(), b.unwrap()];
+        retries.sort();
+        assert!(matches!(retries, [None, Some(1..=60)]));
+    }
 
     /// Distinct tokens hash to distinct 32-byte values (auth-provider pins their shape).
     #[test]

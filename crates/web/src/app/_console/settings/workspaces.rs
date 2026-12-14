@@ -64,7 +64,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         </code>
                     </div>
                     <div class="flex flex-wrap items-center justify-end gap-gutter">
-                        if o.is_default {
+                        if o.is_own_default() {
                             <span
                                 class=(BADGE)
                                 title="Made with your account, and deleted only with it"

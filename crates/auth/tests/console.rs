@@ -7,12 +7,14 @@ use std::{
 };
 
 use sqlx::PgPool;
+use telmoni_auth::service::{MemoryEdit, Stale};
 use telmoni_auth::test_support::{
-    ALL, NoAuditLog, auth, blocked_on_lock, lab, lock_person, person,
+    ALL, NoAuditLog, auth, blocked_on_lock, evaluated, lab, lock_person, open_invites, person,
+    remembered,
 };
 use telmoni_auth::{Auth, NoLimits};
 use telmoni_types::{
-    AuditAction, Error, PersonId, Role, TokenHash, WorkspaceId,
+    AuditAction, Error, MemoryId, PersonId, RequestId, Role, TokenHash, WorkspaceId,
     dto::{AuditEvent, AuditLog, SessionHolder},
 };
 use uuid::Uuid;
@@ -90,13 +92,7 @@ async fn a_demotion_waits_for_its_holders_write_in_flight(pool: PgPool) {
         assert!(recorded.contains(&action.to_owned()), "{action}");
     }
     assert_eq!(a.workspace(grace, lab).await.unwrap().role, Role::Member);
-    assert!(
-        a.members(ada, lab, "", ALL)
-            .await
-            .unwrap()
-            .invites
-            .is_empty()
-    );
+    assert!(open_invites(&a, ada, lab).await.is_empty());
 }
 
 /// A write holds its maker's membership: removing them waits for it, and
@@ -123,13 +119,7 @@ async fn a_removal_waits_for_its_members_write_in_flight(pool: PgPool) {
         assert!(recorded.contains(&action.to_owned()), "{action}");
     }
     assert_eq!(a.workspace(grace, lab).await.unwrap_err(), Error::NotFound);
-    assert!(
-        a.members(ada, lab, "", ALL)
-            .await
-            .unwrap()
-            .invites
-            .is_empty()
-    );
+    assert!(open_invites(&a, ada, lab).await.is_empty());
 }
 
 // ── audit log ───────────────────────────────────────────────────────────────
@@ -594,7 +584,7 @@ async fn an_invitation_waits_for_its_verified_address(pool: PgPool) {
         Error::Conflict("That invitation is no longer available.".into()),
         "not hers to accept"
     );
-    let open = a.members(ada, lab, "", ALL).await.unwrap().invites;
+    let open = open_invites(&a, ada, lab).await;
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].email.as_deref(), Some("eve@example.com"));
 }
@@ -609,7 +599,7 @@ async fn an_invitation_can_be_declined(pool: PgPool) {
     let id = a.my_invites(bob).await.unwrap()[0].id;
     a.decline_my_invite(bob, id).await.unwrap();
     assert!(a.my_invites(bob).await.unwrap().is_empty());
-    let open = a.members(ada, lab, "", ALL).await.unwrap().invites;
+    let open = open_invites(&a, ada, lab).await;
     assert!(open.is_empty(), "the invitation is gone");
 }
 
@@ -692,16 +682,15 @@ async fn usage_without_limits_shows_no_cap(pool: PgPool) {
     assert_eq!(usage.workspaces_cap, None);
 }
 
-/// A plan of one workspace a person.
-struct OneWorkspace;
+/// A plan of two workspaces a person, the one made with their account among them.
+struct TwoWorkspaces;
 
 #[async_trait::async_trait]
-impl telmoni_auth::Entitlements for OneWorkspace {
-    async fn may_create_workspace(&self, _person: PersonId, current: usize) -> Result<(), Error> {
-        if current >= 1 {
-            return Err(Error::Forbidden("The plan allows 1 workspace.".into()));
+impl telmoni_auth::Entitlements for TwoWorkspaces {
+    fn limits(&self) -> telmoni_auth::Limits {
+        telmoni_auth::Limits {
+            workspaces_per_person: Some(2),
         }
-        Ok(())
     }
 }
 
@@ -710,8 +699,10 @@ impl telmoni_auth::Entitlements for OneWorkspace {
 async fn workspace_admission_recounts_after_waiting(pool: PgPool) {
     let a = auth(&pool);
     let grace = person(&pool, "grace").await;
+    // Her default made, so only the workspace founded meanwhile fills the cap.
+    a.initialize_person(grace).await.unwrap();
     let requests = telmoni_auth::test_support::repeatable_pool(&pool);
-    let capped = Auth::new(requests, None, Arc::new(OneWorkspace));
+    let capped = Auth::new(requests, None, Arc::new(TwoWorkspaces));
     // As founding does: her lock, the workspace, then herself as its owner.
     let mut filling = a.scoped(Some(grace)).await.unwrap();
     lock_person(&mut filling, grace).await;
@@ -735,7 +726,7 @@ async fn workspace_admission_recounts_after_waiting(pool: PgPool) {
     filling.commit().await.unwrap();
     assert_eq!(
         pending.await.unwrap(),
-        Err(Error::Forbidden("The plan allows 1 workspace.".into()))
+        Err(Error::Forbidden("An account can own 2 workspaces.".into()))
     );
 }
 
@@ -1376,6 +1367,70 @@ async fn a_restricted_workspace_is_read_and_takes_no_write(pool: PgPool) {
     );
 }
 
+/// A restricted workspace takes no memory change or evaluation record, a
+/// change sent before included, and records nothing of the attempt; what
+/// is there is still read.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_restricted_workspace_takes_no_memory_or_record_and_reads_them(pool: PgPool) {
+    let (a, lab, _, _, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    let first = remembered(id, 0, "Use pnpm.");
+    a.write_memory(linus, lab, &first, Stale::Keep)
+        .await
+        .unwrap();
+    let restricted = Auth::new(pool.clone(), None, Arc::new(ReadOnly));
+    let refused = Error::Forbidden("Writes are restricted.".into());
+    for change in [&remembered(id, 1, "Use npm."), &first] {
+        assert_eq!(
+            restricted
+                .write_memory(linus, lab, change, Stale::Keep)
+                .await
+                .unwrap_err(),
+            refused
+        );
+    }
+    assert_eq!(
+        restricted
+            .edit_memory(
+                linus,
+                lab,
+                id,
+                (1, RequestId::generate()),
+                MemoryEdit::Retire
+            )
+            .await
+            .unwrap_err(),
+        refused
+    );
+    assert_eq!(
+        restricted
+            .record_evaluation(linus, lab, &evaluated())
+            .await
+            .unwrap_err(),
+        refused
+    );
+    let read = restricted.memories_since(linus, lab, 0).await.unwrap();
+    assert_eq!(read.items.len(), 1);
+    assert_eq!(read.items[0].head.version, 1);
+    assert!(
+        restricted
+            .evaluations(linus, lab)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let (versions, records, events): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM memory_versions), (SELECT count(*) FROM evaluations),
+                (SELECT count(*) FROM audit_events WHERE action IN ('memory.changed',
+                    'memory.retired', 'evaluation.recorded'))",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((versions, records, events), (1, 0, 0));
+}
+
 /// A workspace whose every write is restricted still lets its owner demote an admin.
 #[sqlx::test(migrations = "./migrations")]
 async fn a_restricted_workspace_can_demote_an_admin(pool: PgPool) {
@@ -1406,12 +1461,32 @@ async fn a_restricted_workspace_is_deleted_by_its_owner(pool: PgPool) {
     );
 }
 
-/// A workspace whose every write is restricted still revokes an invitation and lets a member leave.
+/// A workspace whose every write is restricted still revokes an invitation,
+/// lets a member leave, lets its addressee decline one, and lets a member
+/// delete their account.
 #[sqlx::test(migrations = "./migrations")]
 async fn a_restricted_workspace_still_ends_access(pool: PgPool) {
-    let (a, lab, ada, _, linus) = lab(&pool).await;
+    let (a, lab, ada, grace, linus) = lab(&pool).await;
     a.create_invite(ada, lab, Role::Member, None).await.unwrap();
-    let restricted = Auth::new(pool, None, Arc::new(ReadOnly));
+    let invited = person(&pool, "invited").await;
+    a.create_invite(ada, lab, Role::Member, Some("invited@example.com"))
+        .await
+        .unwrap();
+    let restricted = Auth::new(pool.clone(), None, Arc::new(ReadOnly));
+    let incoming = restricted.my_invites(invited).await.unwrap();
+    restricted
+        .decline_my_invite(invited, incoming[0].id)
+        .await
+        .unwrap();
+    assert!(restricted.my_invites(invited).await.unwrap().is_empty());
+    restricted
+        .delete_account(grace, "delete", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        restricted.workspace(grace, lab).await.unwrap_err(),
+        Error::NotFound
+    );
     let members = restricted.members(ada, lab, "", 100).await.unwrap();
     restricted
         .revoke_invite(ada, lab, members.invites[0].id)

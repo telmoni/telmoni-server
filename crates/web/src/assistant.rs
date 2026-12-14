@@ -29,9 +29,9 @@ use crate::{
         ARROW_RIGHT, ARROW_UP, BOT, INFO, MESSAGE_SQUARE, MUTED_ICON, SLIDERS, SQUARE, TRASH,
         USER_PLUS, USERS, confirm, maxlength,
     },
-    guard::{back_to, current_session, form_error, missing_workspace, page_error, require_me},
+    guard::{current_session, field_error_to, missing_workspace, page_error, require_me},
     links,
-    notice::{Notice, notice, typed},
+    notice::{field_notice, typed},
 };
 
 /// What `?assistant=` opens the window on when a page loads without the
@@ -354,14 +354,8 @@ async fn window_notice(cx: &Cx, #[into] text: Cow<'static, str>) -> Result<impl 
 #[component]
 async fn notices(cx: &Cx) -> Result<impl View> {
     let notice_signal = context::<Asking>(cx).window.notice.clone();
-    let refused = match notice(cx) {
-        Some(Notice::Rejected { message, .. }) => Some(message),
-        _ => None,
-    };
     Ok(view! {
-        if let Some(message) = refused {
-            <p role="alert" class="text-sm text-destructive">(message)</p>
-        }
+        field_notice(field: "question")
         <p
             role="alert"
             :hidden=$(notice_signal.get().is_empty())
@@ -880,21 +874,12 @@ pub(crate) async fn change(cx: &Cx, change: Change) -> Result<SeeOther> {
             return_to,
         } => {
             let selected = conversation.as_deref().unwrap_or_default();
-            let refused = |e| match e {
-                Error::NotFound | Error::Internal | Error::Unauthenticated => {
-                    form_error(cx, e, &[])
-                }
-                refusal => back_to(
-                    back(
-                        return_to.as_deref(),
-                        if selected.is_empty() { "new" } else { selected },
-                    ),
-                    Notice::Rejected {
-                        message: refusal.to_string(),
-                        field: None,
-                        typed: vec![("question".to_owned(), question.clone())],
-                    },
-                ),
+            let refused = |e| {
+                let path = back(
+                    return_to.as_deref(),
+                    if selected.is_empty() { "new" } else { selected },
+                );
+                field_error_to(cx, e, path, "question", &question)
             };
             let conversation = conversation_id(selected).map_err(page_error)?;
             let id = agent

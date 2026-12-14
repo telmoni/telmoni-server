@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 use telmoni_auth::{
-    service::DeviceRequest,
+    service::{DEVICE_CLAIM_WINDOW, DeviceRequest},
     session::{show_user_code, user_code},
 };
 use topcoat::{
@@ -51,7 +51,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .as_deref()
         .and_then(user_code)
         .map(|code| show_user_code(&code));
-    let refused = matches!(notice(cx), Some(Notice::Rejected { .. }));
+    let refused = matches!(notice(cx), Some(Notice::Rejected { field: None, .. }));
     let shown = match notice(cx) {
         Some(Notice::DeviceApproved(email)) => Shown::Answered(Some(email.clone())),
         Some(Notice::DeviceDenied) => Shown::Answered(None),
@@ -71,7 +71,9 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 <p role="status" class=(class!(CARD, "p-gutter text-sm"))>
                     "Approved: the CLI signs in as "
                     <bdi>(email)</bdi>
-                    " within two minutes. You can close this tab."
+                    " within "
+                    (DEVICE_CLAIM_WINDOW)
+                    ". You can close this tab."
                 </p>
             }
             Shown::Answered(None) => {

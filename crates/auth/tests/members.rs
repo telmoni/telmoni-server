@@ -2,7 +2,9 @@
 
 use sqlx::PgPool;
 use telmoni_auth::Auth;
-use telmoni_auth::test_support::{ALL, auth, blocked_on_lock, lab, person};
+use telmoni_auth::test_support::{
+    ALL, auth, blocked_on_lock, lab, logged, made, open_invites, person,
+};
 use telmoni_types::{Error, PersonId, Role, WorkspaceId, dto::InviteState};
 
 #[sqlx::test(migrations = "./migrations")]
@@ -32,31 +34,74 @@ async fn invitation_replays_share_one_admission_and_one_token(pool: PgPool) {
         a.create_invite_once(owner, workspace, Role::Member, None, request),
     );
     assert_eq!(
-        usize::from(first.unwrap().is_some()) + usize::from(second.unwrap().is_some()),
+        usize::from(made(first).is_some()) + usize::from(made(second).is_some()),
         1
     );
-    let invitations = a.members(owner, workspace, "", ALL).await.unwrap().invites;
+    let invitations = open_invites(&a, owner, workspace).await;
     assert_eq!(invitations.len(), 1);
     a.revoke_invite(owner, workspace, invitations[0].id)
         .await
         .unwrap();
     assert!(
-        a.create_invite_once(owner, workspace, Role::Member, None, request)
-            .await
-            .unwrap()
-            .is_none()
+        made(
+            a.create_invite_once(owner, workspace, Role::Member, None, request)
+                .await
+        )
+        .is_none()
     );
     assert!(matches!(
         a.create_invite_once(owner, workspace, Role::Admin, None, request)
             .await,
         Err(Error::Invalid(_))
     ));
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'member.invited'")
-            .fetch_one(&pool)
+    assert_eq!(logged(&pool, workspace, "member.invited").await, 1);
+}
+
+/// A replay can be the first request after older invitations and usage fall due for cleanup.
+#[sqlx::test(migrations = "./migrations")]
+async fn invitation_replays_still_clear_old_records(pool: PgPool) {
+    let a = auth(&pool);
+    let owner = person(&pool, "owner").await;
+    let workspace = a.create_workspace(owner, "Lab").await.unwrap().id;
+    let old = a
+        .create_invite(owner, workspace, Role::Member, Some("guest@example.com"))
+        .await
+        .unwrap();
+    let request = telmoni_types::RequestId::generate();
+    let send = || a.create_invite_once(owner, workspace, Role::Member, None, request);
+    let fresh = send().await.unwrap();
+    sqlx::query(
+        "UPDATE invites SET expires_at = now() - interval '8 days' WHERE email IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE invitation_usage SET created_at = now() - interval '25 hours'
+         WHERE recipient_hash IS NOT NULL",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert!(matches!(send().await, Err(Error::Conflict(_))));
+    assert_eq!(
+        a.invite_preview(owner, &old).await.unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        a.invite_preview(owner, &fresh.token)
             .await
-            .unwrap();
-    assert_eq!(count, 1);
+            .unwrap()
+            .workspace_id,
+        workspace
+    );
+    let remaining: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT request_id FROM invitation_usage")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, [request.0]);
+    assert_eq!(logged(&pool, workspace, "member.invited").await, 2);
 }
 
 /// Each sender's invitation form can be replayed independently of another sender's form.
@@ -68,10 +113,10 @@ async fn invitation_request_ids_belong_to_the_sender(pool: PgPool) {
         let owner = person(&pool, name).await;
         let workspace = a.create_workspace(owner, name).await.unwrap();
         for expected_new in [true, false] {
-            let invite = a
-                .create_invite_once(owner, workspace.id, Role::Member, None, request)
-                .await
-                .unwrap();
+            let invite = made(
+                a.create_invite_once(owner, workspace.id, Role::Member, None, request)
+                    .await,
+            );
             assert_eq!(invite.is_some(), expected_new);
         }
     }
@@ -87,7 +132,7 @@ async fn sender_allowance_survives_revocation_and_renews_after_an_hour(pool: PgP
             .await
             .unwrap();
     }
-    for invite in a.members(owner, lab, "", ALL).await.unwrap().invites {
+    for invite in open_invites(&a, owner, lab).await {
         a.revoke_invite(owner, lab, invite.id).await.unwrap();
     }
     assert!(
@@ -169,7 +214,6 @@ async fn invitations_take_only_a_bare_address(pool: PgPool) {
             telmoni_types::RequestId::generate(),
         )
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(made.email.as_deref(), Some("target+tag@example.com"));
     let stored: String = sqlx::query_scalar("SELECT email FROM invites WHERE email IS NOT NULL")
@@ -251,13 +295,9 @@ async fn accepted_invitations_cannot_be_revoked(pool: PgPool) {
     .await
     .unwrap();
     assert!(retained);
-    let revocations: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE action = 'invite.revoked'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
     assert_eq!(
-        revocations, 0,
+        logged(&pool, lab, "invite.revoked").await,
+        0,
         "a stale revoke records no successful revocation"
     );
     let mut tx = a.scoped(Some(owner)).await.unwrap();
@@ -351,13 +391,7 @@ async fn invitation_creation_waits_for_concurrent_demotion(pool: PgPool) {
             "That invitation is no longer available.".into()
         ))
     );
-    assert!(
-        a.members(owner, workspace, "", ALL)
-            .await
-            .unwrap()
-            .invites
-            .is_empty()
-    );
+    assert!(open_invites(&a, owner, workspace).await.is_empty());
 }
 
 async fn role_of(
@@ -416,7 +450,7 @@ async fn an_invitation_lets_one_person_in_once(pool: PgPool) {
     let lab = a.create_workspace(ada, "Lab").await.unwrap().id;
     let token = a.create_invite(ada, lab, Role::Member, None).await.unwrap();
     assert_eq!(
-        a.members(ada, lab, "", ALL).await.unwrap().invites.len(),
+        open_invites(&a, ada, lab).await.len(),
         1,
         "the invitation is listed as open"
     );
@@ -428,11 +462,7 @@ async fn an_invitation_lets_one_person_in_once(pool: PgPool) {
     assert_eq!(a.accept_invite(grace, &token).await.unwrap(), lab);
     assert_eq!(a.workspace(grace, lab).await.unwrap().role, Role::Member);
     assert!(
-        a.members(ada, lab, "", ALL)
-            .await
-            .unwrap()
-            .invites
-            .is_empty(),
+        open_invites(&a, ada, lab).await.is_empty(),
         "a used invitation is no longer open"
     );
 
@@ -467,7 +497,7 @@ async fn an_expired_or_revoked_or_made_up_invitation_lets_nobody_in(pool: PgPool
     );
 
     let revoked = a.create_invite(ada, lab, Role::Member, None).await.unwrap();
-    let id = a.members(ada, lab, "", ALL).await.unwrap().invites[0].id;
+    let id = open_invites(&a, ada, lab).await[0].id;
     a.revoke_invite(ada, lab, id).await.unwrap();
     assert_eq!(
         a.accept_invite(grace, &revoked).await.unwrap_err(),
@@ -500,7 +530,7 @@ async fn a_member_already_in_keeps_the_invitation_for_its_owner(pool: PgPool) {
         "unchanged"
     );
     assert_eq!(
-        a.members(ada, lab, "", ALL).await.unwrap().invites.len(),
+        open_invites(&a, ada, lab).await.len(),
         1,
         "still open for whoever it was for"
     );
@@ -531,11 +561,7 @@ async fn who_may_invite(pool: PgPool) {
         Err(Error::Invalid(_))
     ));
     assert!(
-        a.members(linus, lab, "", ALL)
-            .await
-            .unwrap()
-            .invites
-            .is_empty(),
+        open_invites(&a, linus, lab).await.is_empty(),
         "a member is not shown the invitations"
     );
 }
@@ -601,14 +627,7 @@ async fn role_changes_are_private_dismissible_and_end_with_membership(pool: PgPo
         a.dismiss_role_change(viewer, promotion).await.unwrap();
         assert_eq!(a.inbox(member).await.unwrap().changes.len(), 1);
     }
-    let recorded = || async {
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM audit_events WHERE action = 'member.role_changed'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-    };
+    let recorded = || logged(&pool, workspace, "member.role_changed");
     let before = recorded().await;
     a.change_role(owner, workspace, member, Role::Admin)
         .await

@@ -29,8 +29,10 @@ use crate::{
         cut_short, expires_in, isolate, leave_question, list_search, page_header, role_badge,
         utc_time,
     },
-    guard::{auth, back, field_error, form_error, mailer, page_error, private_headers, require_me},
-    links, load,
+    guard::{
+        auth, back, field_error_with, form_error, mailer, page_error, private_headers, require_me,
+    },
+    links,
     notice::{Delivery, Notice, field_notice, flash, form_notice},
 };
 
@@ -265,32 +267,25 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
             role,
             email,
         } => {
-            let email = Some(email.trim()).filter(|e| !e.is_empty());
-            let typed = [("email", email.unwrap_or_default())];
+            // Auth trims it, and reads a blank one as a link to share.
             let made = auth
-                .create_invite_once(me.id, workspace, role, email, request)
+                .create_invite_once(me.id, workspace, role, Some(&email), request)
                 .await
-                .map_err(|e| field_error(cx, e, "email", &typed))?;
-            let Some(made) = made else {
-                return Err(field_error(
-                    cx,
-                    telmoni_types::Error::Conflict(String::from(
-                        "That invitation was already created. Check pending invitations or create a new one.",
-                    )),
-                    "email",
-                    &typed,
-                ));
-            };
+                .map_err(|e| {
+                    let typed = [("email", email.trim()), ("role", role.as_str())];
+                    field_error_with(cx, e, "email", &typed)
+                })?;
             let link = links::invite_absolute(cx, &made.token);
             // The address auth stored and counted, never the text as typed.
             let to = match (made.email, mailer(cx)) {
                 (None, _) => None,
                 (Some(to), None) => Some((to, Delivery::NoTransport)),
                 (Some(to), Some(mailer)) => {
-                    let workspace = load::workspace(cx).await?;
+                    // Named by the invitation's own answer: no read after its
+                    // commit stands between it and its one-time link.
                     let invitation = Invitation {
                         to: &to,
-                        workspace: &workspace.name,
+                        workspace: &made.workspace_name,
                         invited_by: &me.label,
                         role,
                         link: &link,
@@ -301,7 +296,7 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
                         Ok(()) => {
                             tracing::info!(
                                 event = "invite.mailed",
-                                workspace_id = %workspace.id,
+                                workspace_id = %workspace,
                                 duration_ms = millis(started.elapsed()),
                                 "invitation mailed"
                             );
@@ -310,7 +305,7 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
                         Err(e @ MailError::Refused { .. }) => {
                             tracing::warn!(
                                 event = "invite.mail_failed",
-                                workspace_id = %workspace.id,
+                                workspace_id = %workspace,
                                 outcome = "refused",
                                 code = e.code(),
                                 error = %e,
@@ -321,7 +316,7 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
                         Err(e @ MailError::Uncertain { .. }) => {
                             tracing::warn!(
                                 event = "invite.mail_failed",
-                                workspace_id = %workspace.id,
+                                workspace_id = %workspace,
                                 outcome = "uncertain",
                                 error = %e,
                                 "an invitation may not have been mailed; its link is shown to pass on"
@@ -332,7 +327,7 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
                             // Every invitation fails this way until an operator acts.
                             tracing::error!(
                                 event = "invite.mail_failed",
-                                workspace_id = %workspace.id,
+                                workspace_id = %workspace,
                                 outcome = "misconfigured",
                                 code = e.code(),
                                 error = %e,

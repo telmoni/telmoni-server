@@ -2,29 +2,31 @@
 //! device flow, approved on the device page, then acts as its person with
 //! the session's bearer token alone: no cookie counts here.
 
-use std::time::Instant;
-
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use telmoni_auth::{
-    service::{DevicePoll, SignedIn},
+    service::{DevicePoll, SignedIn, Stale},
     session::show_user_code,
 };
-use telmoni_types::{Error, PersonId, WorkspaceId};
+use telmoni_types::{
+    Error, PersonId, WorkspaceId,
+    evaluation::{Evaluation, Recorded},
+    memory,
+};
 use topcoat::{
     Result,
-    context::{Cx, context},
+    context::Cx,
     router::{
         Body, HeaderValue, StatusCode,
         content::Json,
         error::bad_request,
-        header,
-        request::{client_ip, headers},
+        header, path_param, query_params,
+        request::{headers, uri},
         response::{IntoResponse, Response},
         route, to_bytes,
     },
 };
 
-use super::auth::login::{SignInLimits, Step};
+use super::auth::login::{Step, retry_after};
 use crate::{
     guard::{NO_STORE, auth, location, single_header, user_agent},
     links,
@@ -32,8 +34,20 @@ use crate::{
 
 /// The most a poll's body may hold: a device code, escaped.
 const POLL_LIMIT: usize = 1024;
+/// The most a memory's change or an evaluation's record may hold, escaped,
+/// in KiB as [`payload`]'s refusal says it.
+const SYNC_KIB: usize = 64;
 /// A workspace that is not there, and one the person is not in, alike.
 const NO_SUCH_WORKSPACE: &str = "No such workspace, or you are not a member of it.";
+
+// The workspace a sync route names, by its id as printed.
+path_param!(workspace: WorkspaceId);
+
+/// Where a pull reads its workspace's feed from.
+#[query_params]
+struct Since {
+    since: Option<i64>,
+}
 
 #[derive(Serialize)]
 struct Refusal<'a> {
@@ -137,9 +151,10 @@ struct Started<'a> {
 /// client on the device page and in the sessions list.
 #[route(POST "./v1/device")]
 pub async fn device(cx: &Cx) -> Result<Response> {
-    if let Some(retry) =
-        context::<SignInLimits>(cx).retry_after(Step::Device, client_ip(cx), Instant::now())?
-    {
+    let Ok(retry) = retry_after(cx, Step::Device).await else {
+        return failed(cx);
+    };
+    if let Some(retry) = retry {
         let mut response = refuse(
             cx,
             StatusCode::TOO_MANY_REQUESTS,
@@ -275,6 +290,9 @@ struct Workspaces<'a> {
 struct Belonging<'a> {
     id: WorkspaceId,
     name: &'a str,
+    /// The one made with the person's account: theirs, whatever else they
+    /// belong to.
+    default: bool,
 }
 
 /// The workspaces the bearer's person belongs to, whatever their role,
@@ -294,7 +312,142 @@ pub async fn workspaces(cx: &Cx) -> Result<Response> {
         .map(|workspace| Belonging {
             id: workspace.id,
             name: &workspace.name,
+            default: workspace.is_own_default(),
         })
         .collect();
     answer(cx, StatusCode::OK, Workspaces { workspaces })
+}
+
+// What a person's machines share through a workspace. Each write is one
+// change or record, applied once however often it is sent; each read gives
+// what came after the feed's place `since`, and the place to read on from.
+
+/// Authenticate before parsing the workspace ID. A percent escape would
+/// give the same workspace a second address.
+async fn sync_target(cx: &Cx) -> std::result::Result<(PersonId, WorkspaceId), Error> {
+    let person = signed_in(cx).await?.me.id;
+    if uri(cx).path().contains('%') {
+        return Err(Error::NotFound);
+    }
+    Ok((person, *workspace(cx).map_err(|_| Error::NotFound)?))
+}
+
+/// The place a pull reads after: its `since`, or the feed's start.
+fn since(cx: &Cx) -> std::result::Result<i64, Error> {
+    query_params::<Since>(cx)
+        .map(|query| query.since.unwrap_or(0))
+        .map_err(|_| Error::Invalid("Name the place to read after as a whole number.".into()))
+}
+
+/// The body as `T`, in the lane's words when it is not one: serde's could
+/// quote it.
+async fn payload<T: DeserializeOwned>(body: Body) -> std::result::Result<T, Error> {
+    json_object(body, SYNC_KIB * 1024).await.map_err(|_| {
+        Error::Invalid(format!(
+            "Expected a JSON object of at most {SYNC_KIB} KiB, of the documented fields and no others."
+        ))
+    })
+}
+
+/// The answer to a sync route: what it read or wrote, or its refusal.
+fn synced(cx: &Cx, done: std::result::Result<impl Serialize, Error>) -> Result<Response> {
+    match done {
+        Ok(body) => answer(cx, StatusCode::OK, body),
+        Err(error) => refused(cx, error),
+    }
+}
+
+#[derive(Serialize)]
+struct Memories {
+    memories: Vec<memory::View>,
+    cursor: i64,
+    more: bool,
+}
+
+/// The bearer's person's memories there changed after `since`, oldest
+/// change first, each with any versions standing beside its newest.
+#[route(GET "./v1/workspaces/{workspace}/memories")]
+pub async fn memories(cx: &Cx) -> Result<Response> {
+    let read = async {
+        let (person, workspace) = sync_target(cx).await?;
+        let feed = auth(cx)
+            .memories_since(person, workspace, since(cx)?)
+            .await?;
+        Ok(Memories {
+            memories: feed.items,
+            cursor: feed.cursor,
+            more: feed.more,
+        })
+    };
+    synced(cx, read.await)
+}
+
+#[derive(Serialize)]
+struct MemoryWritten {
+    /// The version the change made.
+    version: i64,
+    /// Sent before: nothing more was stored.
+    replayed: bool,
+    /// Versions made from one version on two machines both stand: the
+    /// memory's `rivals` hold the others until a change from its newest
+    /// version settles them.
+    conflict: bool,
+    memory: memory::View,
+}
+
+/// One change to the bearer's person's memory there. A change from an
+/// older version than the newest is kept beside it, and said to be.
+#[route(POST "./v1/workspaces/{workspace}/memories")]
+pub async fn write_memory(cx: &Cx, body: Body) -> Result<Response> {
+    let write = async {
+        let (person, workspace) = sync_target(cx).await?;
+        let change: memory::Change = payload(body).await?;
+        let written = auth(cx)
+            .write_memory(person, workspace, &change, Stale::Keep)
+            .await?;
+        Ok(MemoryWritten {
+            version: written.version,
+            replayed: written.replayed,
+            conflict: !written.memory.rivals.is_empty(),
+            memory: written.memory,
+        })
+    };
+    synced(cx, write.await)
+}
+
+#[derive(Serialize)]
+struct Evaluations {
+    evaluations: Vec<Recorded>,
+    cursor: i64,
+    more: bool,
+}
+
+/// The evaluations' records sent there after `since`, oldest first.
+#[route(GET "./v1/workspaces/{workspace}/evaluations")]
+pub async fn evaluations(cx: &Cx) -> Result<Response> {
+    let read = async {
+        let (person, workspace) = sync_target(cx).await?;
+        let feed = auth(cx)
+            .evaluations_since(person, workspace, since(cx)?)
+            .await?;
+        Ok(Evaluations {
+            evaluations: feed.items,
+            cursor: feed.cursor,
+            more: feed.more,
+        })
+    };
+    synced(cx, read.await)
+}
+
+/// One evaluation's record, sent there by the bearer's person.
+#[route(POST "./v1/workspaces/{workspace}/evaluations")]
+pub async fn record_evaluation(cx: &Cx, body: Body) -> Result<Response> {
+    let record = async {
+        let (person, workspace) = sync_target(cx).await?;
+        let evaluation: Evaluation = payload(body).await?;
+        auth(cx)
+            .record_evaluation(person, workspace, &evaluation)
+            .await
+    };
+    synced(cx, record.await)
 }

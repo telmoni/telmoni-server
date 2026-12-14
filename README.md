@@ -7,6 +7,7 @@ Telmoni puts the coding agents a developer already uses behind one chat in the t
 - accounts, each with a workspace made with it that its owner can rename, and as many more as they create, while workspace sign-ups are open;
 - workspaces: their members and roles, and invitations by link or email address;
 - an audit log and a documentation assistant, each a workspace's own;
+- what a developer's machines share with a workspace: memories, each its author's alone, and evaluation records every member reads, through `/cli/v1` and the console's Memory and Evaluations pages;
 - sign-in through OpenID Connect and browser approval for CLI device sign-in.
 
 It is one Rust server, `telmoni-server`, over Postgres, where row-level security keeps each workspace's data its own. The web app is server-rendered with Topcoat: no wasm, no Node. A deployment can bring its own sign-in, mail, limits and billing through `telmoni_server::Parts`, and its own migrations beside the core's.
@@ -60,9 +61,13 @@ APP_DATABASE_URL=postgresql://telmoni_app:…@db/telmoni telmoni-server # serves
 `migrate` signs in as the tables' owner, needs no sign-in, mail or assistant settings, and changes nothing when run again. The server never migrates and never reads `DATABASE_URL`, so leave the owner's login out of its environment; it refuses to start on a database that does not hold its version's schema. It needs:
 
 - Postgres 17 or later with the pgvector extension. New databases restrict CREATE on the public schema by default. If an upgrade, restore or custom grant gave PUBLIC that privilege, run `REVOKE CREATE ON SCHEMA public FROM PUBLIC`. `DATABASE_URL`, for `migrate` alone, signs in as the database's owner: the migrations create the `app` schema and, unless they are there already, the `vector` extension and the `telmoni_app` role, so it needs the rights to make those. `APP_DATABASE_URL` signs in as `telmoni_app`, the role every query runs as. The migration makes that role without a login, so create it first with one (`CREATE ROLE telmoni_app LOGIN PASSWORD '…' NOSUPERUSER NOBYPASSRLS`), and the migration keeps it. The server checks this login at start-up and refuses the tables' owner, a superuser or a role with `BYPASSRLS`.
-- For sign-in, an OpenID Connect provider that supports discovery and returns `email` and `email_verified=true` in the ID token. Register `{PUBLIC_URL}/auth/callback` with the provider.
+- For sign-in, an OpenID Connect provider that supports discovery and returns `email` and `email_verified=true` in the ID token. The discovery document, signing key set and token response must each fit within 1 MiB. Register `{PUBLIC_URL}/auth/callback` with the provider.
 - A TLS-terminating proxy and an explicit `PUBLIC_URL` set to the HTTPS address people visit. Bind `HOST` to loopback for a same-host proxy or tunnel, or to a private interface reachable by the proxy. A container can use `0.0.0.0` on an isolated network.
 - If you trust forwarding headers, restrict access to the HTTP listener to your proxy chain. Set `TRUSTED_PROXY_HOPS` to the number of addresses your trusted proxies append to `X-Forwarded-For`, usually one for each proxy. The edge must replace client-supplied forwarding and location headers. `LOCATION_HEADERS` should name only proxy-supplied place fields such as city or country.
+
+To email invitations, set `SMTP_URL`. A username in the URL requires a password. Omit both for anonymous SMTP. Without `SMTP_URL`, you can share invitation links yourself.
+
+Servers sharing one PostgreSQL database share sign-in limits and the assistant's eight response slots. A restart preserves the rolling sign-in windows. If a worker exits unexpectedly, its slot becomes available at the response deadline.
 
 ### In a container, and on Kubernetes
 

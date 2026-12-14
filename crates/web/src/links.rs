@@ -2,7 +2,7 @@
 //! moved module or a renamed parameter is a compile error, not a dead link.
 
 use serde::{Deserialize, Serialize};
-use telmoni_types::WorkspaceId;
+use telmoni_types::{EvaluationId, WorkspaceId};
 use topcoat::{
     context::{BaseUrl, Cx, context},
     router::{error::bad_request, href, query_params, request},
@@ -32,8 +32,7 @@ use crate::app::{
     docs, preferences,
 };
 
-pub const REPO_URL: &str = "https://github.com/telmoni/telmoni-server";
-pub const CLI_REPO_URL: &str = "https://github.com/telmoni/telmoni";
+pub const REPO_URL: &str = "https://github.com/telmoni/telmoni";
 
 /// A link within the app, as attributes to spread on an `<a>` (`href`
 /// included): the runtime opens it in place, without reloading the document,
@@ -331,6 +330,28 @@ pub fn memory(cx: &Cx, workspace: WorkspaceId) -> String {
 
 pub fn evaluations(cx: &Cx, workspace: WorkspaceId) -> String {
     href!(evaluations::page, workspace::workspace: workspace).resolve(cx)
+}
+
+/// The record the Evaluations page shows runs of side by side.
+#[query_params(error = bad_request)]
+#[derive(Serialize)]
+pub struct Shown {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<EvaluationId>,
+}
+
+/// The Evaluations page showing `record`'s runs side by side.
+pub fn evaluation(cx: &Cx, workspace: WorkspaceId, record: EvaluationId) -> String {
+    href!(evaluations::page, workspace::workspace: workspace)
+        .query(Shown {
+            record: Some(record),
+        })
+        .resolve(cx)
+}
+
+/// The record this page was asked to show; none when it was not.
+pub fn shown_record(cx: &Cx) -> topcoat::Result<Option<EvaluationId>> {
+    Ok(query_params::<Shown>(cx)?.record)
 }
 
 pub fn clients(cx: &Cx, workspace: WorkspaceId) -> String {

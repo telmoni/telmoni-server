@@ -3,6 +3,8 @@
 use crate::Error;
 
 pub const MAX_LEN: usize = 80;
+/// The most characters in one memory or evaluation label.
+pub const LABEL_LEN: usize = 200;
 
 /// A character that reorders or hides the text around it: bidi controls,
 /// zero-width and invisible marks, tags. The joiners U+200C and U+200D are
@@ -71,17 +73,31 @@ pub fn tidy(raw: &str) -> Result<String, Error> {
     if !visible(name) {
         return Err(Error::Invalid("Give it a name.".into()));
     }
-    if name.chars().count() > MAX_LEN {
+    line("A name", name, MAX_LEN)?;
+    Ok(name.to_owned())
+}
+
+pub(crate) fn label(what: &str, text: &str) -> Result<(), Error> {
+    line(what, text, LABEL_LEN)
+}
+
+/// One line others will read, kept as sent: something to see, at most `max`
+/// characters, and nothing that hides or turns the text. `what` names it.
+pub(crate) fn line(what: &str, text: &str, max: usize) -> Result<(), Error> {
+    if !visible(text) {
+        return Err(Error::Invalid(format!("{what} cannot be empty.")));
+    }
+    if text.chars().count() > max {
         return Err(Error::Invalid(format!(
-            "A name may be at most {MAX_LEN} characters."
+            "{what} may be at most {max} characters."
         )));
     }
-    if name.chars().any(|c| c.is_control() || hidden(c)) {
-        return Err(Error::Invalid(
-            "A name cannot hold control characters or invisible marks.".into(),
-        ));
+    if text.chars().any(|c| c.is_control() || hidden(c)) {
+        return Err(Error::Invalid(format!(
+            "{what} cannot hold control characters or invisible marks."
+        )));
     }
-    Ok(name.to_owned())
+    Ok(())
 }
 
 /// Words no name given here may hold ([`clean`]).

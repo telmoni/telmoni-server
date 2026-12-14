@@ -1,14 +1,17 @@
 //! Provider streams are bounded and never expose their raw errors.
 
 use async_trait::async_trait;
-use reqwest::{Client, RequestBuilder, Response, header::HeaderValue};
+use reqwest::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use telmoni_http::BodyError;
 use telmoni_types::{Error, millis};
 use tokio::sync::watch;
 
-use crate::config::{Config, DIMENSIONS, IDLE_TIMEOUT, OPENAI_HOST, Protocol, TURN_TIMEOUT};
+use crate::config::{
+    CONNECT_TIMEOUT, Config, DIMENSIONS, Endpoint, IDLE_TIMEOUT, OPENAI_HOST, Protocol,
+    TURN_TIMEOUT,
+};
 
 const MAX_ANSWER_BYTES: usize = 32_768;
 const MAX_EVENT_BYTES: usize = 65_536;
@@ -80,7 +83,7 @@ pub(crate) struct HttpModel {
 /// A client for `url`, with a turn's deadlines.
 fn client_for(url: &reqwest::Url) -> anyhow::Result<Client> {
     Ok(telmoni_http::client_for(url)
-        .connect_timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TURN_TIMEOUT)
         .read_timeout(IDLE_TIMEOUT)
         .build()?)
@@ -98,7 +101,7 @@ impl HttpModel {
     /// The chat request for this protocol, its key included.
     fn chat(&self, system: &str, history: &[Message]) -> Result<RequestBuilder, Error> {
         let config = &self.config;
-        let request = match config.protocol {
+        Ok(match config.protocol {
             Protocol::OpenAi => {
                 let mut messages = vec![json!({"role": "system", "content": system})];
                 for message in history {
@@ -113,13 +116,9 @@ impl HttpModel {
                 if let Some(effort) = config.reasoning_effort {
                     body["reasoning_effort"] = json!(effort);
                 }
-                self.chat
-                    .post(endpoint(&config.model.url, "/chat/completions"))
-                    .json(&body)
+                post(&self.chat, &config.model, "/chat/completions").json(&body)
             }
-            Protocol::Anthropic => self
-                .chat
-                .post(endpoint(&config.model.url, "/v1/messages"))
+            Protocol::Anthropic => post(&self.chat, &config.model, "/v1/messages")
                 .header("anthropic-version", "2023-06-01")
                 .json(&json!({
                     "model": config.model.model,
@@ -128,11 +127,6 @@ impl HttpModel {
                     "max_tokens": config.max_tokens,
                     "stream": true,
                 })),
-        };
-        Ok(match (&config.model.key, config.protocol) {
-            (None, _) => request,
-            (Some(key), Protocol::OpenAi) => request.bearer_auth(key),
-            (Some(key), Protocol::Anthropic) => request.header("x-api-key", secret(key)?),
         })
     }
 }
@@ -154,14 +148,21 @@ fn failed(call: &'static str, reason: &'static str) -> Error {
 }
 
 fn transport_failed(call: &'static str, e: &reqwest::Error) -> Error {
-    let reason = if e.is_timeout() {
-        "timed out"
-    } else if e.is_connect() {
+    let reason = if e.is_connect() && !e.is_timeout() {
         "could not connect"
     } else {
-        "the request failed"
+        interrupted(e.is_timeout())
     };
     failed(call, reason)
+}
+
+/// Why a call stopped partway, the same words before its reply and during it.
+fn interrupted(timeout: bool) -> &'static str {
+    if timeout {
+        "timed out"
+    } else {
+        "the request failed"
+    }
 }
 
 fn refused(call: &'static str, status: reqwest::StatusCode) -> Error {
@@ -174,16 +175,24 @@ fn refused(call: &'static str, status: reqwest::StatusCode) -> Error {
     unavailable()
 }
 
-/// A key as a header that debug output hides, as `bearer_auth` makes its own.
-fn secret(key: &str) -> Result<HeaderValue, Error> {
-    let mut value = HeaderValue::from_str(key)
-        .map_err(|_| failed("answer", "the API key is not a valid header value"))?;
-    value.set_sensitive(true);
-    Ok(value)
+async fn send(call: &'static str, request: RequestBuilder) -> Result<Response, Error> {
+    let response = request
+        .send()
+        .await
+        .map_err(|e| transport_failed(call, &e))?;
+    if !response.status().is_success() {
+        return Err(refused(call, response.status()));
+    }
+    Ok(response)
 }
 
-fn endpoint(base: &reqwest::Url, path: &str) -> String {
-    format!("{}{path}", base.as_str().trim_end_matches('/'))
+fn post(client: &Client, endpoint: &Endpoint, path: &str) -> RequestBuilder {
+    let base = endpoint.url.as_str().trim_end_matches('/');
+    let request = client.post(format!("{base}{path}"));
+    match &endpoint.auth {
+        Some((name, value)) => request.header(name, value.clone()),
+        None => request,
+    }
 }
 
 #[async_trait]
@@ -206,21 +215,9 @@ impl Model for HttpModel {
         if self.config.request_dimensions {
             body["dimensions"] = json!(DIMENSIONS);
         }
-        let mut request = self
-            .embed
-            .post(endpoint(&self.config.embeddings.url, "/embeddings"))
-            .json(&body);
-        if let Some(key) = &self.config.embeddings.key {
-            request = request.bearer_auth(key);
-        }
+        let request = post(&self.embed, &self.config.embeddings, "/embeddings").json(&body);
         let started = std::time::Instant::now();
-        let response = request
-            .send()
-            .await
-            .map_err(|e| transport_failed("embeddings", &e))?;
-        if !response.status().is_success() {
-            return Err(refused("embeddings", response.status()));
-        }
+        let response = send("embeddings", request).await?;
         #[derive(Deserialize)]
         struct Item {
             // Protobuf-backed endpoints leave index 0 out.
@@ -273,13 +270,7 @@ impl Model for HttpModel {
     ) -> Result<Answer, Error> {
         let request = self.chat(system, history)?;
         let started = std::time::Instant::now();
-        let mut response = request
-            .send()
-            .await
-            .map_err(|e| transport_failed("answer", &e))?;
-        if !response.status().is_success() {
-            return Err(refused("answer", response.status()));
-        }
+        let mut response = send("answer", request).await?;
         if !response
             .headers()
             .get("content-type")
@@ -411,8 +402,7 @@ async fn bounded(response: Response, max: usize) -> Result<Vec<u8>, Error> {
     let reason = match telmoni_http::read_bounded(response, max, &mut bytes).await {
         Ok(()) => return Ok(bytes),
         Err(BodyError::TooLarge) => "the reply ran past its size limit",
-        Err(BodyError::Interrupted { timeout: true }) => "timed out",
-        Err(BodyError::Interrupted { timeout: false }) => "the request failed",
+        Err(BodyError::Interrupted { timeout }) => interrupted(timeout),
     };
     Err(failed("embeddings", reason))
 }
@@ -501,7 +491,8 @@ mod tests {
                 }),
                 "AGENT_MODEL_URL" | "EMBEDDINGS_URL" => Some(url.to_string()),
                 "AGENT_MODEL" | "EMBEDDINGS_MODEL" => Some("test-model".into()),
-                "AGENT_MODEL_API_KEY" | "EMBEDDINGS_API_KEY" => Some("test-key".into()),
+                "AGENT_MODEL_API_KEY" => Some("test-key".into()),
+                "EMBEDDINGS_API_KEY" => Some("embedding-key".into()),
                 "AGENT_MAX_TOKENS" => Some("123".into()),
                 _ => None,
             })
@@ -625,7 +616,10 @@ mod tests {
             [embedding(1.0)]
         );
         let request = request.only();
-        assert_eq!(request.header("authorization"), Some("Bearer test-key"));
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer embedding-key")
+        );
         assert_eq!(
             (request.method.as_str(), request.route()),
             ("POST", "/embeddings")
@@ -689,14 +683,15 @@ mod tests {
     fn keys_are_sensitive_headers() {
         let url = reqwest::Url::parse("http://localhost:11434/v1").unwrap();
         for protocol in [Protocol::OpenAi, Protocol::Anthropic] {
-            let request = client(url.clone(), protocol)
-                .chat("System", &[])
-                .unwrap()
-                .build()
-                .unwrap();
+            let model = client(url.clone(), protocol);
+            let request = model.chat("System", &[]).unwrap().build().unwrap();
             let shown = format!("{:?}", request.headers());
             assert!(!shown.contains("test-key"), "{shown}");
             assert!(shown.contains("Sensitive"), "{shown}");
+            let (name, value) = model.config.embeddings.auth.unwrap();
+            assert_eq!(name, "authorization");
+            assert_eq!(value, "Bearer embedding-key");
+            assert!(value.is_sensitive());
         }
     }
 

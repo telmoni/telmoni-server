@@ -2,15 +2,21 @@
 //! own empty database with the migrations applied, so they cannot disturb each
 //! other or the dev data. Needs `cargo xtask db` and DATABASE_URL.
 
-use std::sync::Arc;
+use std::{slice, sync::Arc};
 
 use async_trait::async_trait;
 use sqlx::PgPool;
+use telmoni_auth::service::{MemoryEdit, STALE_FORM, Stale};
 use telmoni_auth::test_support::{
-    auth, blocked_on_lock, blocked_waiters, join, lock_person, person, repeatable_pool,
+    auth, blocked_on_lock, blocked_waiters, evaluated, join, lab, lock_person, logged, person,
+    remembered, repeatable_pool,
 };
 use telmoni_auth::{Auth, Entitlements, NoLimits};
-use telmoni_types::{Error, PersonId, Role, TokenHash, WorkspaceId};
+use telmoni_types::{
+    Error, MemoryId, PersonId, RequestId, Role, TokenHash, WorkspaceId,
+    evaluation::{AgentTally, KindTally},
+    memory::{Source, State},
+};
 
 struct VerifiedIdentity {
     name: Option<String>,
@@ -414,7 +420,10 @@ async fn simultaneous_invitation_replays_issue_one_token(pool: PgPool) {
             .await
     })
     .await;
-    let issued: Vec<_> = results.into_iter().filter_map(Result::unwrap).collect();
+    let issued: Vec<_> = results
+        .into_iter()
+        .filter_map(telmoni_auth::test_support::made)
+        .collect();
     assert_eq!(issued.len(), 1);
     let preview = a.invite_preview(who, &issued[0].token).await.unwrap();
     assert_eq!(preview.workspace_id, workspace);
@@ -898,34 +907,37 @@ impl Entitlements for AtMostTwoWorkspaces {
             workspaces_per_person: Some(2),
         }
     }
-
-    async fn may_create_workspace(&self, _person: PersonId, current: usize) -> Result<(), Error> {
-        if current >= 2 {
-            return Err(Error::Forbidden("Your plan allows two workspaces.".into()));
-        }
-        Ok(())
-    }
 }
 
 /// A cap counts what a person owns, never what they belong to, and the
-/// workspace made with their account is not asked about.
+/// workspace made with their account among it, made yet or not: founding
+/// first leaves it room, and it never takes a person past the cap.
 #[sqlx::test(migrations = "./migrations")]
 async fn a_build_s_limits_can_cap_workspaces_through_the_seam(pool: PgPool) {
     let (ada, grace) = (person(&pool, "ada").await, person(&pool, "grace").await);
     let capped = Auth::new(pool.clone(), None, Arc::new(AtMostTwoWorkspaces));
+    let refused = Err(Error::Forbidden("An account can own 2 workspaces.".into()));
     let one = capped.create_workspace(ada, "One").await.unwrap();
-    capped.create_workspace(ada, "Two").await.unwrap();
-    assert!(
-        matches!(capped.create_workspace(ada, "Three").await, Err(Error::Forbidden(m)) if m.contains("two workspaces"))
+    assert_eq!(
+        capped.create_workspace(ada, "Two").await.map(|_| ()),
+        refused
     );
     capped.initialize_person(ada).await.unwrap();
-    assert_eq!(capped.workspaces(ada).await.unwrap().len(), 3);
+    assert_eq!(capped.workspaces(ada).await.unwrap().len(), 2);
     let usage = capped.usage(ada, one.id).await.unwrap().1;
-    assert_eq!((usage.owned_workspaces, usage.workspaces_cap), (3, Some(2)));
+    assert_eq!((usage.owned_workspaces, usage.workspaces_cap), (2, Some(2)));
+    assert_eq!(
+        capped.create_workspace(ada, "Three").await.map(|_| ()),
+        refused
+    );
     // Belonging to Ada's uses none of Grace's.
     join(&pool, one.id, grace, Role::Admin).await;
+    capped.initialize_person(grace).await.unwrap();
     capped.create_workspace(grace, "Hers").await.unwrap();
-    capped.create_workspace(grace, "Hers too").await.unwrap();
+    assert_eq!(
+        capped.create_workspace(grace, "Hers too").await.map(|_| ()),
+        refused
+    );
     let usage = capped.usage(grace, one.id).await.unwrap().1;
     assert_eq!(
         (usage.members, usage.owned_workspaces, usage.workspaces_cap),
@@ -951,17 +963,22 @@ async fn sessions_resolve_to_their_person_until_they_end(pool: PgPool) {
     let ada = person(&pool, "ada").await;
     let a = auth(&pool);
     let live = TokenHash::from([7u8; 32]);
+    let kept = "é".repeat(400);
     a.record_session(
         ada,
         live,
         SystemTime::now() + Duration::from_secs(3600),
         None,
-        None,
+        Some(&format!("{kept}x")),
         None,
     )
     .await
     .unwrap();
 
+    assert_eq!(
+        a.sessions(ada, live).await.unwrap()[0].user_agent,
+        Some(kept)
+    );
     assert_eq!(a.person(Some(live)).await.unwrap().unwrap().id, ada);
     assert!(
         a.person(Some(TokenHash::from([0u8; 32])))
@@ -998,4 +1015,510 @@ async fn sessions_resolve_to_their_person_until_they_end(pool: PgPool) {
     .await
     .unwrap();
     assert!(a.person(Some(old)).await.unwrap().is_none());
+}
+
+// ── what machines share: memories and evaluations ───────────────────────────
+
+/// How many versions of the memory `id` are kept, read past the policies.
+async fn versions(pool: &PgPool, id: MemoryId) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM memory_versions WHERE memory_id = $1")
+        .bind(id.0)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A change sent again after its reply was lost answers what it came to the
+/// first time: no second version and no second event, even after a newer
+/// change. Its id sent with other words is no retry.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_change_sent_again_is_applied_once(pool: PgPool) {
+    let (a, lab, _, _, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    let first = remembered(id, 0, "Use pnpm.");
+    let made = a
+        .write_memory(linus, lab, &first, Stale::Keep)
+        .await
+        .unwrap();
+    assert_eq!((made.version, made.replayed), (1, false));
+    let again = a
+        .write_memory(linus, lab, &first, Stale::Keep)
+        .await
+        .unwrap();
+    assert_eq!((again.version, again.replayed), (1, true));
+    assert_eq!(again.memory, made.memory);
+    let edit = remembered(id, 1, "Use pnpm 9.");
+    let edited = a
+        .write_memory(linus, lab, &edit, Stale::Keep)
+        .await
+        .unwrap();
+    let resent = a
+        .write_memory(linus, lab, &edit, Stale::Keep)
+        .await
+        .unwrap();
+    assert_eq!(
+        (edited.version, resent.version, resent.replayed),
+        (2, 2, true)
+    );
+    let late = a
+        .write_memory(linus, lab, &first, Stale::Keep)
+        .await
+        .unwrap();
+    assert_eq!((late.version, late.replayed), (1, true));
+    assert_eq!(late.memory.head.memory.fact, "Use pnpm 9.");
+    let mut forged = edit.clone();
+    forged.memory.fact = "Use npm.".into();
+    assert!(matches!(
+        a.write_memory(linus, lab, &forged, Stale::Keep).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(versions(&pool, id).await, 2);
+    assert_eq!(logged(&pool, lab, "memory.created").await, 1);
+    assert_eq!(logged(&pool, lab, "memory.changed").await, 1);
+}
+
+/// Two machines edit from the same version: both edits stand, each machine
+/// reads the same, and a change from the newest settles them for both. A
+/// version that was never sent is a conflict, not lost access.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_stale_edit_keeps_both_versions_until_one_from_the_newest(pool: PgPool) {
+    let (a, lab, _, _, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &remembered(id, 0, "Tabs."), Stale::Keep)
+        .await
+        .unwrap();
+    let from_one = a.memories_since(linus, lab, 0).await.unwrap();
+    let first_machine = remembered(id, 1, "Spaces.");
+    a.write_memory(linus, lab, &first_machine, Stale::Keep)
+        .await
+        .unwrap();
+    let resent = a
+        .write_memory(linus, lab, &first_machine, Stale::Keep)
+        .await
+        .unwrap();
+    assert!(resent.replayed);
+    let both = a
+        .write_memory(linus, lab, &remembered(id, 1, "Two spaces."), Stale::Keep)
+        .await
+        .unwrap();
+    assert_eq!(both.version, 3);
+    assert_eq!(both.memory.head.memory.fact, "Two spaces.");
+    let rivals: Vec<_> = both
+        .memory
+        .rivals
+        .iter()
+        .map(|v| (v.version, v.memory.fact.as_str()))
+        .collect();
+    assert_eq!(rivals, [(2, "Spaces.")]);
+    for since in [0, from_one.cursor] {
+        let read = a.memories_since(linus, lab, since).await.unwrap();
+        assert_eq!(read.items, slice::from_ref(&both.memory), "since {since}");
+    }
+    let conflict = a.memories_since(linus, lab, from_one.cursor).await.unwrap();
+    let settled = a
+        .write_memory(linus, lab, &remembered(id, 3, "Two spaces."), Stale::Keep)
+        .await
+        .unwrap();
+    assert!(settled.memory.rivals.is_empty());
+    for since in [0, conflict.cursor] {
+        let read = a.memories_since(linus, lab, since).await.unwrap();
+        assert_eq!(
+            read.items,
+            slice::from_ref(&settled.memory),
+            "since {since}"
+        );
+    }
+    let unsent = a
+        .write_memory(linus, lab, &remembered(id, 9, "Tabs."), Stale::Keep)
+        .await
+        .unwrap_err();
+    assert!(matches!(unsent, Error::Conflict(_)), "{unsent:?}");
+    let unknown = a
+        .write_memory(
+            linus,
+            lab,
+            &remembered(MemoryId::generate(), 2, "x"),
+            Stale::Keep,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown, Error::Conflict(_)), "{unknown:?}");
+    assert_eq!(versions(&pool, id).await, 4);
+    assert_eq!(logged(&pool, lab, "memory.changed").await, 3);
+}
+
+/// A retirement is a change like any other: sent again it retires once, an
+/// edit another machine made from before it stands beside it, and a change
+/// from the newest settles the two for both machines.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_retirement_and_an_edit_from_before_it_both_stand(pool: PgPool) {
+    let (a, lab, _, _, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &remembered(id, 0, "Tabs."), Stale::Keep)
+        .await
+        .unwrap();
+    let from_one = a.memories_since(linus, lab, 0).await.unwrap();
+    let mut retirement = remembered(id, 1, "Tabs.");
+    retirement.memory.state = State::Retired;
+    for again in [false, true] {
+        let retired = a
+            .write_memory(linus, lab, &retirement, Stale::Keep)
+            .await
+            .unwrap();
+        assert_eq!((retired.version, retired.replayed), (2, again));
+    }
+    let both = a
+        .write_memory(linus, lab, &remembered(id, 1, "Spaces."), Stale::Keep)
+        .await
+        .unwrap();
+    assert_eq!(both.memory.head.memory.state, State::Active);
+    let rivals: Vec<_> = both
+        .memory
+        .rivals
+        .iter()
+        .map(|v| (v.version, v.memory.state))
+        .collect();
+    assert_eq!(rivals, [(2, State::Retired)]);
+    for since in [0, from_one.cursor] {
+        let read = a.memories_since(linus, lab, since).await.unwrap();
+        assert_eq!(read.items, slice::from_ref(&both.memory), "since {since}");
+    }
+    let mut settled = remembered(id, 3, "Spaces.");
+    settled.memory.state = State::Retired;
+    let settled = a
+        .write_memory(linus, lab, &settled, Stale::Keep)
+        .await
+        .unwrap();
+    assert!(settled.memory.rivals.is_empty());
+    for since in [0, from_one.cursor] {
+        let read = a.memories_since(linus, lab, since).await.unwrap();
+        assert_eq!(
+            read.items,
+            slice::from_ref(&settled.memory),
+            "since {since}"
+        );
+    }
+    assert_eq!(versions(&pool, id).await, 4);
+    let mut events = Vec::new();
+    for action in ["memory.created", "memory.retired", "memory.changed"] {
+        events.push(logged(&pool, lab, action).await);
+    }
+    assert_eq!(events, [1, 2, 1]);
+}
+
+/// A write holds its workspace before anything in it, the order a deletion
+/// takes them in: one that comes during a deletion waits it out and finds
+/// nothing, never holding a memory the deletion needs while it waits.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_write_waits_out_its_workspaces_deletion(pool: PgPool) {
+    let (a, lab, _, _, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &remembered(id, 0, "Tabs."), Stale::Keep)
+        .await
+        .unwrap();
+    // As a deletion does: the workspace first, then what it holds.
+    let mut deleting = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM workspaces WHERE id = $1 FOR UPDATE")
+        .bind(lab.0)
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let (change, record) = (remembered(id, 1, "Spaces."), evaluated());
+    let (written, recorded, ()) = tokio::join!(
+        a.write_memory(linus, lab, &change, Stale::Keep),
+        a.record_evaluation(linus, lab, &record),
+        async {
+            blocked_waiters(&pool, &mut deleting, 2).await;
+            sqlx::query("DELETE FROM workspaces WHERE id = $1")
+                .bind(lab.0)
+                .execute(&mut *deleting)
+                .await
+                .unwrap();
+            deleting.commit().await.unwrap();
+        }
+    );
+    assert_eq!(written.unwrap_err(), Error::NotFound);
+    assert_eq!(recorded.unwrap_err(), Error::NotFound);
+}
+
+/// A form made from an older version is refused, so the person sees the
+/// newest first; saved again from it, it replaces it as the developer's
+/// words. A retirement is a version too, and a form sent twice acts once.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_form_from_an_older_version_shows_the_newest_first(pool: PgPool) {
+    let (a, lab, _, grace, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    let mut learned = remembered(id, 0, "Tabs.");
+    learned.memory.source = Source::Agent {
+        client: "claude".into(),
+        model: Some("opus".into()),
+    };
+    a.write_memory(linus, lab, &learned, Stale::Keep)
+        .await
+        .unwrap();
+    // The page shows version 1 while a machine makes version 2.
+    a.write_memory(linus, lab, &remembered(id, 1, "Spaces."), Stale::Keep)
+        .await
+        .unwrap();
+    let words = |fact: &str| MemoryEdit::Words {
+        fact: fact.into(),
+        reason: Some("The formatter says so.".into()),
+    };
+    assert_eq!(
+        a.edit_memory(
+            linus,
+            lab,
+            id,
+            (1, RequestId::generate()),
+            words("Tabs, always.")
+        )
+        .await
+        .unwrap_err(),
+        Error::Conflict(STALE_FORM.into())
+    );
+    assert_eq!(versions(&pool, id).await, 2);
+    let saved = a
+        .edit_memory(
+            linus,
+            lab,
+            id,
+            (2, RequestId::generate()),
+            words("Tabs, always."),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.version, 3);
+    let said = &saved.memory.head.memory;
+    assert_eq!(
+        (said.fact.as_str(), said.reason.as_deref(), &said.source),
+        (
+            "Tabs, always.",
+            Some("The formatter says so."),
+            &Source::Developer
+        )
+    );
+    let read = a.memories_since(linus, lab, 0).await.unwrap();
+    assert_eq!(read.items, slice::from_ref(&saved.memory));
+    let request = RequestId::generate();
+    let retired = a
+        .edit_memory(linus, lab, id, (3, request), MemoryEdit::Retire)
+        .await
+        .unwrap();
+    let twice = a
+        .edit_memory(linus, lab, id, (3, request), MemoryEdit::Retire)
+        .await
+        .unwrap();
+    assert_eq!(
+        (retired.version, twice.version, twice.replayed),
+        (4, 4, true)
+    );
+    assert_eq!(twice.memory.head.memory.state, State::Retired);
+    assert_eq!(logged(&pool, lab, "memory.retired").await, 1);
+    assert_eq!(
+        a.edit_memory(
+            grace,
+            lab,
+            id,
+            (4, RequestId::generate()),
+            MemoryEdit::Retire
+        )
+        .await
+        .unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(versions(&pool, id).await, 4);
+}
+
+/// The two public label limits agree with what the database can round-trip.
+#[sqlx::test(migrations = "./migrations")]
+async fn both_sync_feeds_keep_a_full_length_label(pool: PgPool) {
+    use telmoni_types::{evaluation, memory};
+
+    let (a, lab, ada, ..) = lab(&pool).await;
+    assert_eq!(memory::LABEL_LEN, evaluation::LABEL_LEN);
+    let mut change = remembered(MemoryId::generate(), 0, "Use pnpm.");
+    let mut record = evaluated();
+    let label = "é".repeat(memory::LABEL_LEN);
+    change.memory.scope = memory::Scope::Project {
+        repository: format!("{label}x"),
+    };
+    record.repository = format!("{label}x");
+    assert!(matches!(
+        a.write_memory(ada, lab, &change, Stale::Keep).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        a.record_evaluation(ada, lab, &record).await,
+        Err(Error::Invalid(_))
+    ));
+    change.memory.scope = memory::Scope::Project {
+        repository: label.clone(),
+    };
+    record.repository = label;
+    a.write_memory(ada, lab, &change, Stale::Keep)
+        .await
+        .unwrap();
+    a.record_evaluation(ada, lab, &record).await.unwrap();
+    assert_eq!(
+        a.memories_since(ada, lab, 0).await.unwrap().items[0]
+            .head
+            .memory,
+        change.memory
+    );
+    assert_eq!(
+        a.evaluations_since(ada, lab, 0).await.unwrap().items[0].evaluation,
+        record
+    );
+    assert_eq!(logged(&pool, lab, "memory.created").await, 1);
+    assert_eq!(logged(&pool, lab, "evaluation.recorded").await, 1);
+}
+
+/// Removed from the workspace, a person's memories there go with their
+/// membership, and their machines' writes are told the workspace is gone,
+/// not that they conflict.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_removed_member_keeps_no_memory_and_writes_none(pool: PgPool) {
+    let (a, lab, ada, _, linus) = lab(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &remembered(id, 0, "Use pnpm."), Stale::Keep)
+        .await
+        .unwrap();
+    a.remove_member(ada, lab, linus).await.unwrap();
+    assert_eq!(
+        a.write_memory(linus, lab, &remembered(id, 1, "Use npm."), Stale::Keep)
+            .await
+            .unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        a.memories_since(linus, lab, 0).await.unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(versions(&pool, id).await, 0);
+    assert_eq!(logged(&pool, lab, "memory.changed").await, 0);
+}
+
+/// A record sent again, from its machine or another, counts once in the
+/// workspace's comparison; every member reads it as it was sent. Its id sent
+/// with other contents is refused, and an outsider learns nothing.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_evaluation_sent_again_counts_once(pool: PgPool) {
+    let (a, lab, ada, grace, linus) = lab(&pool).await;
+    let record = evaluated();
+    let sent = a.record_evaluation(linus, lab, &record).await.unwrap();
+    assert!(!sent.replayed);
+    let again = a.record_evaluation(linus, lab, &record).await.unwrap();
+    assert!(again.replayed);
+    assert_eq!(again.evaluation, sent.evaluation);
+    let mut none_kept = evaluated();
+    for run in &mut none_kept.runs {
+        run.kept = false;
+    }
+    a.record_evaluation(grace, lab, &none_kept).await.unwrap();
+    let read = a.evaluations_since(ada, lab, 0).await.unwrap();
+    assert_eq!(read.items.len(), 2);
+    assert_eq!(read.items[0], sent.evaluation);
+    assert_eq!(read.items[0].evaluation, record);
+    let (records, tallies) = a.evaluations(ada, lab).await.unwrap();
+    assert_eq!(records.len(), 2);
+    let agent = |client: &str, model: &str, runs, kept| AgentTally {
+        client: client.into(),
+        model: Some(model.into()),
+        runs,
+        kept,
+    };
+    assert_eq!(
+        tallies,
+        [KindTally {
+            kind: "bug fix".into(),
+            evaluations: 2,
+            none_kept: 1,
+            agents: vec![agent("claude", "opus", 2, 1), agent("codex", "gpt-5", 2, 0)],
+        }]
+    );
+    assert_eq!(logged(&pool, lab, "evaluation.recorded").await, 2);
+    let mut other = record.clone();
+    other.label = "Fix the sign-in test".into();
+    assert!(matches!(
+        a.record_evaluation(linus, lab, &other).await,
+        Err(Error::Conflict(_))
+    ));
+    let mallory = person(&pool, "mallory").await;
+    assert_eq!(
+        a.evaluations_since(mallory, lab, 0).await.unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(
+        a.record_evaluation(mallory, lab, &evaluated())
+            .await
+            .unwrap_err(),
+        Error::NotFound
+    );
+    assert_eq!(logged(&pool, lab, "evaluation.recorded").await, 2);
+}
+
+/// A feed is read in pages: each says whether more waits, and the next is
+/// read from its cursor. A place before the start is refused.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_feed_is_read_on_from_its_cursor(pool: PgPool) {
+    let (a, lab, _, _, linus) = lab(&pool).await;
+    for n in 0..3 {
+        let mut record = evaluated();
+        record.label = format!("Task {n}");
+        a.record_evaluation(linus, lab, &record).await.unwrap();
+    }
+    let all = a.evaluations_since(linus, lab, 0).await.unwrap();
+    let labels: Vec<_> = all
+        .items
+        .iter()
+        .map(|r| r.evaluation.label.as_str())
+        .collect();
+    assert_eq!(labels, ["Task 0", "Task 1", "Task 2"]);
+    assert!(!all.more);
+    let rest = a.evaluations_since(linus, lab, all.cursor).await.unwrap();
+    assert!(rest.items.is_empty());
+    assert_eq!(rest.cursor, all.cursor);
+    assert!(matches!(
+        a.evaluations_since(linus, lab, -1).await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        a.memories_since(linus, lab, -1).await,
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// An invitation accepted while its person's account is being deleted
+/// never joins unrecorded: a join that committed first refuses the
+/// deletion, which then goes again and records the departure.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_join_during_account_deletion_is_never_left_unrecorded(pool: PgPool) {
+    let a = auth(&pool);
+    let (owner, joining) = (person(&pool, "owner").await, person(&pool, "joining").await);
+    let lab = a.create_workspace(owner, "Lab").await.unwrap().id;
+    let token = a
+        .create_invite(owner, lab, Role::Member, None)
+        .await
+        .unwrap();
+    let mut accepting = a.scoped(Some(joining)).await.unwrap();
+    sqlx::query("SELECT app.accept_invite($1)")
+        .bind(telmoni_auth::session::hash(&token).as_slice())
+        .execute(&mut *accepting)
+        .await
+        .unwrap();
+    let deleting = tokio::spawn({
+        let a = a.clone();
+        async move {
+            a.delete_account(joining, "delete", &Default::default())
+                .await
+        }
+    });
+    blocked_on_lock(&pool, &mut accepting).await;
+    accepting.commit().await.unwrap();
+    assert!(matches!(deleting.await.unwrap(), Err(Error::Conflict(_))));
+    assert_eq!(logged(&pool, lab, "member.joined").await, 1);
+    a.delete_account(joining, "delete", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(logged(&pool, lab, "member.account_deleted").await, 1);
 }

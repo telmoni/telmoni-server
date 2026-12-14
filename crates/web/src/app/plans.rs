@@ -7,7 +7,7 @@ use topcoat::{
 };
 
 use crate::{
-    components::{CARD, PUBLIC_FRAME, PaperPage, paper_shell},
+    components::{CARD, PaperPage, SPLASH_FRAME, paper_shell},
     guard::auth,
 };
 
@@ -24,7 +24,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             page: PaperPage::Plans,
             <main
                 class=(class!(
-                    PUBLIC_FRAME,
+                    SPLASH_FRAME,
                     "flex flex-1 flex-col justify-center gap-6 py-12",
                 ))
             >
@@ -35,12 +35,12 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     </p>
                 } else {
                     <p class="text-muted-foreground">"Prices are per account."</p>
-                    <dl class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                    <dl class="plan-cards grid grid-cols-1 gap-page sm:grid-cols-3">
                         #[key(plan.key.as_str())]
                         for plan in &plans {
-                            <div class=(class!(CARD, "flex flex-col gap-2 p-6"))>
-                                <dt class="text-lg font-medium">(&plan.name)</dt>
-                                <dd class="text-2xl font-medium tabular-nums">
+                            <div class=(class!(CARD, "flex flex-col gap-gutter px-gutter py-gutter"))>
+                                <dt class="text-base font-medium">(&plan.name)</dt>
+                                <dd class="text-sm tabular-nums">
                                     (&plan.price)
                                 </dd>
                             </div>

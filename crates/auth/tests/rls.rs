@@ -3,8 +3,14 @@
 //! database itself.
 
 use sqlx::{PgPool, Postgres, Transaction};
-use telmoni_auth::test_support::{auth, blocked_on_lock, join, lock_person, person, session};
-use telmoni_types::{Error, PersonId, Role, TokenHash, WorkspaceId};
+use telmoni_auth::service::{SIGN_IN_ATTEMPT_MINUTES, Stale};
+use telmoni_auth::test_support::{
+    auth, blocked_on_lock, evaluated, join, lock_person, person, remembered, session,
+};
+use telmoni_types::{
+    Error, MemoryId, PersonId, Role, TokenHash, WorkspaceId,
+    memory::{Audience, State},
+};
 
 /// A transaction as the app acting for `person` (or for nobody), as the
 /// service opens every one.
@@ -259,6 +265,92 @@ async fn identity_helpers_require_an_unscoped_transaction(pool: PgPool) {
             .await
             .unwrap();
         assert_eq!(remaining, if allowed { 0 } else { 3 });
+    }
+}
+
+/// The app may charge a network before authentication, never inspect or clear its history.
+#[sqlx::test(migrations = "./migrations")]
+async fn sign_in_windows_are_private_and_charged_only_before_sign_in(pool: PgPool) {
+    let ada = person(&pool, "ada").await;
+    for scope in [None, Some(ada)] {
+        let mut tx = acting_as(&pool, scope).await;
+        for table in ["sign_in_salt", "sign_in_windows"] {
+            for query in ["SELECT * FROM", "DELETE FROM"] {
+                let err = affected(&mut tx, &format!("{query} {table}"))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.as_database_error().unwrap().code().as_deref(),
+                    Some("42501")
+                );
+            }
+        }
+        let salt: Option<uuid::Uuid> = sqlx::query_scalar("SELECT app.sign_in_salt()")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(salt.is_some(), scope.is_none());
+        let charge = affected(&mut tx, "SELECT app.sign_in_retry_after('start', 4999)").await;
+        if scope.is_none() {
+            charge.unwrap();
+            for invalid in ["'unknown', 0", "'start', -1", "'start', 5000"] {
+                let err = affected(
+                    &mut tx,
+                    &format!("SELECT app.sign_in_retry_after({invalid})"),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    err.as_database_error().unwrap().code().as_deref(),
+                    Some("23514")
+                );
+            }
+        } else {
+            assert_eq!(
+                charge
+                    .unwrap_err()
+                    .as_database_error()
+                    .unwrap()
+                    .code()
+                    .as_deref(),
+                Some("42501")
+            );
+        }
+        tx.commit().await.unwrap();
+    }
+    let count: i32 = sqlx::query_scalar("SELECT cardinality(attempts) FROM sign_in_windows")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+/// Only the signed-out scope may start an attempt, and its cookie and verifier expire together.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_login_attempt_lasts_as_long_as_its_cookie(pool: PgPool) {
+    let ada = person(&pool, "ada").await;
+    for scope in [Some(ada), None] {
+        let mut tx = acting_as(&pool, scope).await;
+        let started: i64 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM now())::bigint
+             FROM app.save_login_attempt('state', 'nonce', 'verifier')",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let expires: Option<i64> = sqlx::query_scalar(
+            "SELECT extract(epoch FROM expires_at)::bigint FROM login_attempts WHERE state = 'state'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            expires,
+            scope
+                .is_none()
+                .then_some(started + SIGN_IN_ATTEMPT_MINUTES * 60)
+        );
     }
 }
 
@@ -817,12 +909,79 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
             "write_audit",
         ]
     );
+    // And the open ones are exactly those granted, by signature: a function
+    // made after the migration's revoke, or an overload, would be open.
+    let mut open: Vec<String> = sqlx::query_scalar(
+        "SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'app' AND has_function_privilege('telmoni_app', p.oid, 'EXECUTE')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    open.sort();
+    let mut granted = [
+        "app.accept_invite(bytea)",
+        "app.accept_my_invite(uuid)",
+        "app.address_lock(text)",
+        "app.address_taken(text,text,text)",
+        "app.admit_invitation(uuid,uuid,text,text,bytea)",
+        "app.agent_form_fresh(uuid)",
+        "app.agent_form_lifetime()",
+        "app.agent_form_skew()",
+        "app.agent_history_window()",
+        "app.agent_questions_in_last_day()",
+        "app.agent_questions_lock()",
+        "app.agent_slots_in_use()",
+        "app.answer_device_request(bytea,text,boolean)",
+        "app.audit(uuid,text,text)",
+        "app.billing_lock(uuid)",
+        "app.cli_session(bytea)",
+        "app.decline_my_invite(uuid)",
+        "app.device_request(text)",
+        "app.end_cli_session(bytea)",
+        "app.end_session(bytea)",
+        "app.fail_agent_turn(uuid)",
+        "app.forget_expired_sessions()",
+        "app.has_members(uuid)",
+        "app.hold_workspace_member(uuid)",
+        "app.hours_left(timestamp with time zone)",
+        "app.identity_known(text,text)",
+        "app.identity_lock(text,text)",
+        "app.invite_preview(bytea)",
+        "app.invited_email(text)",
+        "app.is_founding(uuid)",
+        "app.managed_workspaces()",
+        "app.manages(uuid)",
+        "app.members_lock(uuid)",
+        "app.my_invites()",
+        "app.person_id()",
+        "app.person_label(text,text,text)",
+        "app.person_lock(uuid)",
+        "app.poll_device_sign_in(bytea,bytea,text)",
+        "app.prune_agent()",
+        "app.role_in(uuid)",
+        "app.runs(uuid,uuid)",
+        "app.save_login_attempt(text,text,text)",
+        "app.session(bytea)",
+        "app.session_held(bytea)",
+        "app.shares_workspace(uuid)",
+        "app.sign_in(uuid,text,text,text,boolean,text)",
+        "app.sign_in_retry_after(text,integer)",
+        "app.sign_in_salt()",
+        "app.start_device_sign_in(bytea,text,text)",
+        "app.sync_lock(uuid)",
+        "app.take_login_attempt(text)",
+        "app.utc(timestamp with time zone)",
+        "app.void_device_approvals()",
+    ];
+    granted.sort_unstable();
+    assert_eq!(open, granted);
 }
 
 /// The roles a row may hold are `Role`'s, name for name.
 #[sqlx::test(migrations = "./migrations")]
 async fn the_role_domain_is_the_role_type(pool: PgPool) {
-    for role in [Role::Owner, Role::Admin, Role::Member] {
+    for role in Role::ALL {
         let ok = sqlx::query("SELECT $1::workspace_role")
             .bind(role.as_str())
             .execute(&pool)
@@ -1012,7 +1171,8 @@ async fn the_app_role_cannot_switch_security_off(pool: PgPool) {
 async fn internal_tables_have_row_security_on(pool: PgPool) {
     let mut tx = acting_as(&pool, None).await;
     let missing: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM unnest(ARRAY['agent_passages', 'login_attempts', 'device_authorizations',
+        "SELECT name FROM unnest(ARRAY['sign_in_salt', 'sign_in_windows',
+                                       'agent_passages', 'login_attempts', 'device_authorizations',
                                        'device_code_misses']) AS name
          WHERE NOT row_security_active(name::regclass) ORDER BY name",
     )
@@ -1044,7 +1204,10 @@ async fn assistant_writes_are_granted_by_column(pool: PgPool) {
     let extra: Vec<String> = sqlx::query_scalar(
         "SELECT t || '.' || a FROM (VALUES
          ('agent_conversations','workspace_id','UPDATE'), ('agent_turns','conversation_id','UPDATE'),
-         ('agent_usage','asked_at','INSERT'), ('agent_passages','body','UPDATE')) v(t,a,p)
+         ('agent_usage','asked_at','INSERT'), ('agent_usage','asked_at','UPDATE'),
+         ('agent_usage','person_id','UPDATE'), ('agent_usage','request_id','UPDATE'),
+         ('agent_slots','deadline','UPDATE'), ('agent_slots','person_id','UPDATE'),
+         ('agent_passages','body','UPDATE')) v(t,a,p)
          WHERE has_column_privilege('telmoni_app', t, a, p) ORDER BY 1",
     )
     .fetch_all(&pool)
@@ -1159,4 +1322,264 @@ async fn invitations_require_admission(pool: PgPool) {
             .await
             .unwrap();
     assert!(!direct, "direct insertion skips invitation admission");
+}
+
+// ── what machines share: memories and evaluations ───────────────────────────
+
+/// A memory is its author's alone: their other machines read it, and no other
+/// member, the owner included, reads or changes it, even by raw SQL; an
+/// outsider is not told the workspace is there.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_memory_is_its_authors_alone(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let id = MemoryId::generate();
+    let mut proposal = remembered(
+        MemoryId::generate(),
+        0,
+        "Migrations edit the creating file.",
+    );
+    proposal.audience = Audience::Team;
+    proposal.memory.state = State::Proposed;
+    for change in [remembered(id, 0, "Use pnpm."), proposal] {
+        a.write_memory(w.linus, w.workspace, &change, Stale::Keep)
+            .await
+            .unwrap();
+    }
+    // His other machine reads both.
+    let read = a.memories_since(w.linus, w.workspace, 0).await.unwrap();
+    assert_eq!(read.items.len(), 2);
+    for peer in [w.grace, w.ada] {
+        let read = a.memories_since(peer, w.workspace, 0).await.unwrap();
+        assert!(read.items.is_empty(), "{peer}");
+        assert_eq!(read.cursor, 0);
+        let mut tx = acting_as(&pool, Some(peer)).await;
+        for table in ["memories", "memory_versions"] {
+            assert_eq!(count(&mut tx, table).await, 0, "{table}");
+        }
+        for (what, sql) in [
+            (
+                "move it on",
+                format!("UPDATE memories SET version = 9 WHERE id = '{id}'"),
+            ),
+            (
+                "take it",
+                format!("UPDATE memories SET seq = 0 WHERE id = '{id}'"),
+            ),
+        ] {
+            assert_eq!(affected(&mut tx, &sql).await.unwrap(), 0, "{what}");
+        }
+        let written = affected(
+            &mut tx,
+            &format!(
+                "INSERT INTO memory_versions (workspace_id, memory_id, version, base, request_id,
+                     fact, kind, scope, repository, paths, clients, models, state, source)
+                 VALUES ('{}', '{id}', 2, 1, gen_random_uuid(), 'Use npm.', 'preference',
+                     'project', 'acme/api', '{{}}', '{{}}', '{{}}', 'active', 'developer')",
+                w.workspace
+            ),
+        )
+        .await;
+        assert!(written.is_err(), "{written:?}");
+        // Its id is taken, and nothing of it is said.
+        let taken = a
+            .write_memory(
+                peer,
+                w.workspace,
+                &remembered(id, 0, "Mine now."),
+                Stale::Keep,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&taken, Error::Conflict(m) if !m.contains("pnpm")),
+            "{taken:?}"
+        );
+    }
+    assert_eq!(
+        a.memories_since(w.mallory, w.workspace, 0)
+            .await
+            .unwrap_err(),
+        Error::NotFound
+    );
+    let mut tx = acting_as(&pool, Some(w.mallory)).await;
+    for table in ["memories", "memory_versions"] {
+        assert_eq!(count(&mut tx, table).await, 0, "{table}");
+    }
+    let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_versions")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(versions, 2, "no one else's write was kept");
+}
+
+/// A machine that last read before a memory was retired learns of it on its
+/// next read; then it is up to date.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_retirement_reaches_a_machine_that_read_before_it(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let id = MemoryId::generate();
+    a.write_memory(
+        w.linus,
+        w.workspace,
+        &remembered(id, 0, "Use pnpm."),
+        Stale::Keep,
+    )
+    .await
+    .unwrap();
+    let before = a.memories_since(w.linus, w.workspace, 0).await.unwrap();
+    assert_eq!(before.items[0].head.memory.state, State::Active);
+    let mut retirement = remembered(id, 1, "Use pnpm.");
+    retirement.memory.state = State::Retired;
+    a.write_memory(w.linus, w.workspace, &retirement, Stale::Keep)
+        .await
+        .unwrap();
+    let after = a
+        .memories_since(w.linus, w.workspace, before.cursor)
+        .await
+        .unwrap();
+    assert_eq!(after.items.len(), 1);
+    assert_eq!(after.items[0].head.memory.state, State::Retired);
+    assert_eq!(after.items[0].head.version, 2);
+    assert!(after.cursor > before.cursor);
+    let then = a
+        .memories_since(w.linus, w.workspace, after.cursor)
+        .await
+        .unwrap();
+    assert!(then.items.is_empty());
+    assert_eq!((then.cursor, then.more), (after.cursor, false));
+}
+
+/// Every member reads the workspace's evaluation records, and only their
+/// sender's machine adds one; nobody changes one once sent, and an
+/// outsider reads none.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_evaluation_is_every_members_to_read_and_its_senders_to_send(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let record = evaluated();
+    a.record_evaluation(w.linus, w.workspace, &record)
+        .await
+        .unwrap();
+    for member in [w.ada, w.grace, w.linus] {
+        let read = a.evaluations_since(member, w.workspace, 0).await.unwrap();
+        assert_eq!(read.items.len(), 1, "{member}");
+        assert_eq!(read.items[0].evaluation, record);
+    }
+    assert_eq!(
+        a.evaluations_since(w.mallory, w.workspace, 0)
+            .await
+            .unwrap_err(),
+        Error::NotFound
+    );
+    let mut tx = acting_as(&pool, Some(w.mallory)).await;
+    for table in ["evaluations", "evaluation_runs"] {
+        assert_eq!(count(&mut tx, table).await, 0, "{table}");
+    }
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    let (workspace, evaluation) = (w.workspace, record.id);
+    for (what, sql) in [
+        (
+            "send one as another",
+            format!(
+                "INSERT INTO evaluations (workspace_id, id, sent_by, label, kind, repository,
+                     new_release, blind, seq)
+                 VALUES ('{workspace}', gen_random_uuid(), '{}', 'x', 'x', 'x', false, false, 1)",
+                w.linus
+            ),
+        ),
+        (
+            "add a run to another's",
+            format!(
+                "INSERT INTO evaluation_runs (workspace_id, evaluation_id, position, client, ended,
+                     kept)
+                 VALUES ('{workspace}', '{evaluation}', 5, 'x', 'finished', false)"
+            ),
+        ),
+        (
+            "relabel one",
+            format!("UPDATE evaluations SET label = 'x' WHERE id = '{evaluation}'"),
+        ),
+        (
+            "unkeep a run",
+            format!("UPDATE evaluation_runs SET kept = false WHERE evaluation_id = '{evaluation}'"),
+        ),
+        (
+            "remove one",
+            format!("DELETE FROM evaluations WHERE id = '{evaluation}'"),
+        ),
+    ] {
+        assert!(affected(&mut tx, &sql).await.is_err(), "{what}");
+    }
+    // Its sender neither, once it is sent: a run goes in with its record.
+    let mut tx = acting_as(&pool, Some(w.linus)).await;
+    let late = format!(
+        "INSERT INTO evaluation_runs (workspace_id, evaluation_id, position, client, ended, kept)
+         VALUES ('{workspace}', '{evaluation}', 19, 'x', 'finished', false)"
+    );
+    let refused = affected(&mut tx, &late).await.unwrap_err();
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("42501"),
+        "a run added to one's own record after it was sent"
+    );
+}
+
+/// A member's write holds their membership: a removal waits for it to
+/// commit, so nothing is written by someone no longer there.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_removal_waits_for_the_members_write(pool: PgPool) {
+    let w = world(&pool).await;
+    let mut writing = acting_as(&pool, Some(w.linus)).await;
+    let held: bool = sqlx::query_scalar("SELECT app.hold_workspace_member($1)")
+        .bind(w.workspace.0)
+        .fetch_one(&mut *writing)
+        .await
+        .unwrap();
+    assert!(held);
+    let a = auth(&pool);
+    let removing = tokio::spawn({
+        let (ada, workspace, linus) = (w.ada, w.workspace, w.linus);
+        async move { a.remove_member(ada, workspace, linus).await }
+    });
+    blocked_on_lock(&pool, &mut writing).await;
+    writing.commit().await.unwrap();
+    removing.await.unwrap().unwrap();
+}
+
+/// What machines share is under row security, and the app changes a memory
+/// only by moving it to its next version: no version is changed, and nothing
+/// is removed but with its author's membership or its workspace.
+#[sqlx::test(migrations = "./migrations")]
+async fn what_machines_share_is_kept_as_written(pool: PgPool) {
+    let mut tx = acting_as(&pool, None).await;
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM unnest(ARRAY['memories', 'memory_versions', 'evaluations',
+                                       'evaluation_runs']) AS name
+         WHERE NOT row_security_active(name::regclass) ORDER BY name",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(open.is_empty(), "missing row security: {open:?}");
+    let granted: Vec<String> = sqlx::query_scalar(
+        "SELECT t || ' ' || p FROM (VALUES
+             ('memories', 'DELETE'), ('memory_versions', 'UPDATE'), ('memory_versions', 'DELETE'),
+             ('evaluations', 'UPDATE'), ('evaluations', 'DELETE'), ('evaluation_runs', 'UPDATE'),
+             ('evaluation_runs', 'DELETE')) v(t, p)
+         WHERE CASE p WHEN 'UPDATE' THEN has_any_column_privilege('telmoni_app', t, p)
+                      ELSE has_table_privilege('telmoni_app', t, p) END
+         UNION ALL
+         SELECT 'memories.' || a FROM unnest(ARRAY['workspace_id', 'id', 'author_id', 'audience']) a
+         WHERE has_column_privilege('telmoni_app', 'memories', a, 'UPDATE')
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(granted.is_empty(), "unexpected grants: {granted:?}");
 }

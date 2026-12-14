@@ -32,7 +32,7 @@ pub const HISTORY_DAYS: u32 = 30;
 /// How long a form the assistant holds no record of may still be sent
 /// (`app.agent_form_lifetime()`, which a test holds to this).
 pub const FORM_DAYS: u32 = 30;
-/// Answers running at once in one process.
+/// Answers running at once across the installation.
 pub const SLOTS: u16 = 8;
 /// How long a stopping server waits for its running answers to record their end.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -209,6 +209,7 @@ struct Inner {
     model: Option<Arc<dyn Model>>,
     questions_per_hour: u16,
     questions_per_day: Option<u32>,
+    // Track local workers through shutdown. Admission also reserves a shared slot.
     slots: Arc<Semaphore>,
     index: Mutex<()>,
     /// Set when the server stops, which ends every running turn.
@@ -356,14 +357,7 @@ impl Agent {
             {
                 return Ok(id);
             }
-            tracing::info!(
-                event = "assistant.busy",
-                person_id = %access.person,
-                "a question was turned away: every assistant slot is in use"
-            );
-            return Err(Error::Forbidden(
-                "The assistant is busy. Please try again shortly.".into(),
-            ));
+            return Err(store::no_slots(&access));
         };
         let admission = self
             .0

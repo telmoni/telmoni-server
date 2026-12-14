@@ -194,11 +194,10 @@ impl telmoni_auth::Entitlements for WriteAccess {
     }
 }
 
-#[sqlx::test(migrations = "../auth/migrations")]
-async fn restricted_access_stops_model_work_but_preserves_history_and_cleanup(pool: PgPool) {
+async fn restrictable(pool: &PgPool) -> (Agent, Arc<Fake>, Access, Arc<WriteAccess>) {
     let limits = Arc::new(WriteAccess(std::sync::atomic::AtomicBool::new(false)));
     let auth = Auth::new(pool.clone(), None, limits.clone());
-    let (owner, hash) = person(&pool, "owner").await;
+    let (owner, hash) = person(pool, "owner").await;
     let lab = auth.create_workspace(owner, "Lab").await.unwrap().id;
     let model = Arc::new(Fake {
         delay: true,
@@ -206,6 +205,40 @@ async fn restricted_access_stops_model_work_but_preserves_history_and_cleanup(po
     });
     let agent = Agent::with_model(auth, model.clone(), 30);
     let access = agent.access(hash, lab).await.unwrap();
+    (agent, model, access, limits)
+}
+
+/// The restriction can change while a different server admits a question.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_question_waiting_for_a_slot_rechecks_write_access(pool: PgPool) {
+    let (agent, model, access, limits) = restrictable(&pool).await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(app.agent_questions_lock())")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let restrict = async {
+        telmoni_auth::test_support::blocked_on_lock(&pool, &mut held).await;
+        limits.0.store(true, Ordering::SeqCst);
+        held.commit().await.unwrap();
+    };
+    let (response, ()) = tokio::join!(
+        agent.ask(access, RequestId::generate(), None, "Question", documents()),
+        restrict
+    );
+    assert_eq!(
+        response,
+        Err(Error::Forbidden("Workspace access expired.".into()))
+    );
+    assert_eq!(records(&pool).await, (0, 0, 0));
+    assert_eq!(occupied_slots(&pool).await, 0);
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(model.passage_calls.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn restricted_access_stops_model_work_but_preserves_history_and_cleanup(pool: PgPool) {
+    let (agent, model, access, limits) = restrictable(&pool).await;
     let request = RequestId::generate();
     let conversation = agent
         .ask(access.clone(), request, None, "A question", documents())
@@ -581,6 +614,164 @@ async fn the_daily_cap_counts_everybody_and_lifts_as_the_day_rolls_on(pool: PgPo
         )
         .await
         .unwrap();
+}
+
+async fn occupied_slots(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT app.agent_slots_in_use()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// An unsuccessful reservation rolls back the charge, the turn and its conversation.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_failed_reservation_can_be_retried_without_a_second_charge(pool: PgPool) {
+    let (agent, model, access, _) = setup(&pool, false, 1).await;
+    let request = RequestId::generate();
+    let ask = async || {
+        agent
+            .ask(access.clone(), request, None, "Question", documents())
+            .await
+    };
+    sqlx::query("REVOKE INSERT ON agent_slots FROM telmoni_app")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ask().await, Err(Error::Internal));
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(records(&pool).await, (0, 0, 0));
+    assert_eq!(occupied_slots(&pool).await, 0);
+    sqlx::query("GRANT INSERT ON agent_slots TO telmoni_app")
+        .execute(&pool)
+        .await
+        .unwrap();
+    finished(&agent, &access, ask().await.unwrap()).await;
+    assert_eq!(model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(records(&pool).await, (1, 1, 1));
+    assert_eq!(occupied_slots(&pool).await, 0);
+}
+
+/// Independent workers with no daily cap still share the last response slot.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_last_response_slot_is_shared_across_servers(pool: PgPool) {
+    let strict = telmoni_auth::test_support::repeatable_pool(&pool);
+    let model = Arc::new(Streaming::default());
+    let server = || Agent::with_model(telmoni_auth::test_support::auth(&strict), model.clone(), 30);
+    let (first, second) = (server(), server());
+    let asker = async |name: &str| {
+        let (id, hash) = person(&pool, name).await;
+        let workspace = first.0.store.0.create_workspace(id, "Lab").await.unwrap();
+        first.access(hash, workspace.id).await.unwrap()
+    };
+    let mut reserved = Vec::new();
+    for n in 1..SLOTS {
+        let access = asker(&format!("waiting{n}")).await;
+        let store::Admission::Started {
+            conversation, turn, ..
+        } = first
+            .0
+            .store
+            .begin(&access, RequestId::generate(), None, "Waiting", 30, None)
+            .await
+            .unwrap()
+        else {
+            panic!("a new turn")
+        };
+        reserved.push((access, conversation, turn));
+    }
+    let a = asker("first").await;
+    let b = asker("second").await;
+    let request = RequestId::generate();
+    let ask = async |agent: &Agent, access: &Access| {
+        agent
+            .ask(access.clone(), request, None, "Question", documents())
+            .await
+    };
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(app.agent_questions_lock())")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let release = async {
+        telmoni_auth::test_support::blocked_waiters(&pool, &mut held, 2).await;
+        held.commit().await.unwrap();
+    };
+    let (one, two, ()) = tokio::join!(ask(&first, &a), ask(&second, &b), release);
+    let (other, admitted, refused, id, error) = match (one, two) {
+        (Ok(id), Err(error)) => (&second, &a, &b, id, error),
+        (Err(error), Ok(id)) => (&first, &b, &a, id, error),
+        pair => panic!("expected one admission: {pair:?}"),
+    };
+    assert!(matches!(&error, Error::Forbidden(why) if why.contains("assistant is busy")));
+    assert_eq!(ask(other, admitted).await.unwrap(), id);
+    let total = i64::from(SLOTS);
+    assert_eq!(records(&pool).await, (total, total, total));
+    wait_for(Duration::from_secs(5), || {
+        model.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    // A remote deletion can reach the database before the worker drops its call.
+    let (access, conversation, turn) = reserved.pop().unwrap();
+    second.delete(&access, conversation).await.unwrap();
+    assert_eq!(ask(other, refused).await, Err(error));
+    first.0.store.abandon(&access, turn).await.unwrap();
+    ask(other, refused).await.unwrap();
+    wait_for(Duration::from_secs(5), || {
+        model.started.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    first.shutdown().await;
+    second.shutdown().await;
+    assert_eq!(model.dropped.load(Ordering::SeqCst), 2);
+    assert_eq!(occupied_slots(&pool).await, total - 2);
+}
+
+/// A different author cannot give back a worker's slot. Account deletion
+/// removes its owner, and the deadline frees it even before cleanup runs.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_workers_slot_survives_account_deletion_without_identifying_the_author(pool: PgPool) {
+    let (agent, _, access, owner) = setup(&pool, false, 30).await;
+    let store = &agent.0.store;
+    let store::Admission::Started { turn, .. } = store
+        .begin(&access, RequestId::generate(), None, "Question", 30, None)
+        .await
+        .unwrap()
+    else {
+        panic!("a new turn")
+    };
+    let (other, _) = person(&pool, "other").await;
+    let mut tx = store.0.scoped(Some(other)).await.unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM agent_slots WHERE turn_id = $1")
+            .bind(turn.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected(),
+        0
+    );
+    tx.commit().await.unwrap();
+    let phrases = telmoni_auth::test_support::deletion_phrases(&store.0, owner).await;
+    store.0.delete_account(owner, "", &phrases).await.unwrap();
+    assert_eq!(records(&pool).await, (0, 0, 0));
+    let status: (bool, i64) =
+        sqlx::query_as("SELECT person_id IS NULL, app.agent_slots_in_use() FROM agent_slots")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, (true, 1));
+    sqlx::query("UPDATE agent_slots SET deadline = now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(occupied_slots(&pool).await, 0);
+    store.prune().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_slots")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
 
 /// Two askers queued together on the daily cap's lock, at its last place:
@@ -1187,6 +1378,15 @@ async fn an_expired_turn_reads_failed_and_frees_its_author(pool: PgPool) {
     .unwrap();
     let bound = (TURN_TIMEOUT + store::DEADLINE_MARGIN).as_secs_f64();
     assert!(left > TURN_TIMEOUT.as_secs_f64() && left <= bound, "{left}");
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT s.deadline = t.deadline FROM agent_turns t
+         JOIN agent_slots s ON s.turn_id = t.id WHERE t.id = $1",
+    )
+    .bind(turn.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(reserved);
     let overdue = agent
         .drive(&access, turn, Instant::now(), async {
             panic!("a worker dispatched after its deadline contacted the model")
@@ -1199,6 +1399,11 @@ async fn an_expired_turn_reads_failed_and_frees_its_author(pool: PgPool) {
             .execute(&pool)
             .await
             .unwrap();
+        sqlx::query("UPDATE agent_slots SET deadline = now() - interval '1 second'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(occupied_slots(&pool).await, 0);
     };
     expire().await;
     assert_eq!(

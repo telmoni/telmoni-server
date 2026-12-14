@@ -132,12 +132,24 @@ pub fn router(
     assistant: telmoni_agent::Agent,
     proxies: Proxies,
 ) -> anyhow::Result<Router> {
+    let base = checked_base_url(base_url)?;
+    Ok(build_router(auth, assets, base, mail, assistant, proxies))
+}
+
+fn build_router(
+    auth: Auth,
+    assets: AssetBundle,
+    base: BaseUrl,
+    mail: Mail,
+    assistant: telmoni_agent::Agent,
+    proxies: Proxies,
+) -> Router {
     tracing::debug!(trusted_proxy_hops = proxies.hops, "router configured");
-    Ok(app::router()
+    app::router()
         .layer(request_log::RequestLog)
         .trusted_proxies(TrustedProxies::new().nearest(usize::from(proxies.hops)))
         .assets(assets)
-        .with(checked_base_url(base_url)?)
+        .with(base)
         // Topcoat carries the session token in a `__Host-` cookie (Secure,
         // HttpOnly, SameSite=Lax); `telmoni-auth` keeps only its hash.
         .with(SessionTokenStore::new(
@@ -145,11 +157,10 @@ pub fn router(
         ))
         .with(auth)
         .with(assistant)
-        .with(app::auth::login::SignInLimits::default())
         .with(Locations::trusted(proxies))
         .with(app::docs::Corpus::default())
         .with(mail)
-        .build())
+        .build()
 }
 
 /// `PORT`: 3000 when unset; refused when set to something that is no port,
@@ -182,7 +193,7 @@ pub fn main(
         .and_then(|()| command(std::env::args_os()))
         .and_then(|command| Ok((command, runtime()?)))
         .and_then(|(command, runtime)| match command {
-            Command::Serve => runtime.block_on(start(parts)),
+            Command::Serve => runtime.block_on(start(migrations.as_ref(), parts)),
             Command::Migrate => runtime.block_on(telmoni_server::migrate(migrations.as_ref())),
         });
     telmoni_log::finish(done)
@@ -245,19 +256,19 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// The core's settings first, then the build's parts, then the database: a
 /// setting refused stops the server before anything is connected or called.
 async fn start(
+    build: Option<&Migrator>,
     parts: impl AsyncFnOnce(&telmoni_server::Settings) -> anyhow::Result<Parts>,
 ) -> anyhow::Result<()> {
     let settings = Settings::from_env().await?;
     let parts = parts(&settings.server).await?;
-    serve(settings, parts).await
+    serve(settings, parts, build).await
 }
 
 /// Every setting the core reads, checked together.
 struct Settings {
     addresses: Vec<SocketAddr>,
-    public: String,
-    hops: u8,
-    locations: Vec<HeaderName>,
+    base: BaseUrl,
+    proxies: Proxies,
     assets: AssetBundle,
     assistant: Option<telmoni_agent::Config>,
     server: telmoni_server::Settings,
@@ -268,23 +279,27 @@ impl Settings {
         let host = setting("HOST")?.unwrap_or_else(|| "127.0.0.1".into());
         let port = port(setting("PORT")?.as_deref())?;
         let public = public_url(setting("PUBLIC_URL")?, &host, port)?;
-        checked_base_url(&public)?;
-        let server = telmoni_server::Settings::from_env(public.clone())?;
+        let base = checked_base_url(&public)?;
+        let server = telmoni_server::Settings::from_env(public)?;
+        let proxies = Proxies {
+            hops: proxy_hops(setting("TRUSTED_PROXY_HOPS")?.as_deref())?,
+            location_headers: location_headers(setting("LOCATION_HEADERS")?.as_deref())?,
+        };
+        let assistant = telmoni_agent::Config::from_settings(setting)?;
         let addresses = tokio::net::lookup_host((host.as_str(), port))
             .await
             .map_err(|_| anyhow::anyhow!("HOST could not be resolved"))?
             .collect::<Vec<_>>();
         anyhow::ensure!(!addresses.is_empty(), "HOST has no addresses");
         Ok(Self {
-            hops: proxy_hops(setting("TRUSTED_PROXY_HOPS")?.as_deref())?,
-            locations: location_headers(setting("LOCATION_HEADERS")?.as_deref())?,
-            assistant: telmoni_agent::Config::from_settings(setting)?,
+            base,
+            proxies,
+            assistant,
             // Last: every setting is refused before the filesystem is read.
             assets: AssetBundle::load()
                 .context("the asset bundle beside the binary (run `topcoat asset bundle`)")?,
             server,
             addresses,
-            public,
         })
     }
 }
@@ -301,17 +316,20 @@ fn checked_base_url(value: &str) -> anyhow::Result<BaseUrl> {
 
 /// Assemble the backend with `parts` and serve until stopped, on `HOST` and
 /// `PORT` (default 127.0.0.1:3000).
-async fn serve(settings: Settings, mut parts: Parts) -> anyhow::Result<()> {
+async fn serve(
+    settings: Settings,
+    mut parts: Parts,
+    build: Option<&Migrator>,
+) -> anyhow::Result<()> {
     let Settings {
         addresses,
-        public,
-        hops,
-        locations,
+        base,
+        proxies,
         assets,
         assistant,
         server,
     } = settings;
-    if hops == 0 && !locations.is_empty() {
+    if proxies.hops == 0 && !proxies.location_headers.is_empty() {
         tracing::warn!(
             event = "server.location_headers_ignored",
             "LOCATION_HEADERS is set but TRUSTED_PROXY_HOPS is 0: no proxy is trusted to set them"
@@ -329,21 +347,16 @@ async fn serve(settings: Settings, mut parts: Parts) -> anyhow::Result<()> {
             "no mail transport: invitations are links to pass on"
         );
     }
-    let auth = telmoni_server::assemble(server, parts).await?;
+    let auth = telmoni_server::assemble(server, parts, build).await?;
     let assistant = telmoni_agent::Agent::configured(auth.clone(), assistant)?;
-    assistant.maintain();
-    let answering = assistant.clone();
-    let proxies = Proxies {
-        hops,
-        location_headers: locations,
-    };
-    let router = router(auth, assets, &public, mail, assistant, proxies)?;
+    let router = build_router(auth, assets, base, mail, assistant.clone(), proxies);
     let listener = tokio::net::TcpListener::bind(addresses.as_slice())
         .await
         .map_err(|e| anyhow::anyhow!("binding the server socket: {}", e.kind()))?;
     let bound = listener
         .local_addr()
         .map_err(|e| anyhow::anyhow!("reading the server socket: {}", e.kind()))?;
+    assistant.maintain();
     tracing::info!(
         event = "server.listening",
         port = bound.port(),
@@ -355,7 +368,7 @@ async fn serve(settings: Settings, mut parts: Parts) -> anyhow::Result<()> {
     topcoat::dev::notify_ready(Some(bound)).await;
     let served = topcoat::router::internal_serve(listener, router.into(), shutdown()).await;
     // Answers outlive their requests; end them before the runtime drops them.
-    answering.shutdown().await;
+    assistant.shutdown().await;
     served?;
     tracing::info!(
         event = "server.stopped",
@@ -445,6 +458,25 @@ mod tests {
         listen_url, load_env_file, location_headers, port, proxy_hops, public_url,
     };
     use telmoni_log::test_support::{passed, rerun};
+
+    /// The template copied to a first `.env` must start the server: its
+    /// assistant settings are read as `setting` reads them.
+    #[test]
+    fn the_env_template_starts_the_assistant_settings() {
+        let template = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example");
+        let settings = dotenvy::from_path_iter(template)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let get = |name: &str| {
+            Ok(settings
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.trim().to_owned())
+                .filter(|value| !value.is_empty()))
+        };
+        telmoni_agent::Config::from_settings(get).unwrap();
+    }
 
     /// `LOCATION_HEADERS` names one to five headers, and is read only behind a trusted proxy.
     #[test]

@@ -1,6 +1,6 @@
 -- Telmoni's schema: people and their sessions, workspaces and who belongs
--- to them, invitations, the audit log and the assistant's conversations,
--- under row-level security.
+-- to them, invitations, the audit log, the assistant's conversations, and
+-- the memories and evaluations machines share, under row-level security.
 --
 -- One file until 0.1.0: a change edits the table where it is created here.
 --
@@ -77,8 +77,9 @@ CREATE TABLE sessions (
     created_at       timestamptz NOT NULL DEFAULT now(),
     expires_at       timestamptz NOT NULL,
     provider_session text,
-    -- The browser or the CLI, for the list of active sessions.
-    user_agent       text,
+    -- The browser or the CLI, for the list of active sessions; cut to 400
+    -- characters as it is stored, by whichever way the session began.
+    user_agent       text        CHECK (char_length(user_agent) <= 400),
     kind             text        NOT NULL DEFAULT 'browser' CHECK (kind IN ('browser', 'cli')),
     -- Touched at most once a minute as it is used (`app.live_session`).
     last_active_at   timestamptz NOT NULL DEFAULT now(),
@@ -101,6 +102,21 @@ CREATE TABLE login_attempts (
 );
 CREATE INDEX login_attempts_expires_idx ON login_attempts (expires_at);
 
+-- A common, unpredictable mapping across replicas. A window keeps only its
+-- bucket and the attempts that took a place, never an address or its hash.
+CREATE TABLE sign_in_salt (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    salt uuid NOT NULL DEFAULT gen_random_uuid()
+);
+CREATE TABLE sign_in_windows (
+    step text NOT NULL CHECK (step IN ('start', 'callback', 'device')),
+    bucket integer NOT NULL CHECK (bucket BETWEEN 0 AND 4999),
+    attempts timestamptz[] NOT NULL DEFAULT '{}',
+    PRIMARY KEY (step, bucket)
+);
+ALTER TABLE sign_in_salt ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sign_in_windows ENABLE ROW LEVEL SECURITY;
+
 -- A CLI's sign-in in flight (RFC 8628): the CLI polls with its device code,
 -- of which only the SHA-256 is stored, and a person signed in here approves
 -- or denies it by its user code on the device page. Ten minutes long; the
@@ -110,8 +126,9 @@ CREATE TABLE device_authorizations (
     device_code_hash bytea       PRIMARY KEY CHECK (octet_length(device_code_hash) = 32),
     -- Unique while it lasts: starting one first forgets those expired.
     user_code        text        NOT NULL UNIQUE CHECK (user_code ~ '^[BCDFGHJKLMNPQRSTVWXZ]{8}$'),
-    -- The client that asked, for the device page and the session it becomes.
-    user_agent       text,
+    -- The client that asked, for the device page and the session it becomes:
+    -- as long as a session's may be.
+    user_agent       text        CHECK (char_length(user_agent) <= 400),
     created_at       timestamptz NOT NULL DEFAULT now(),
     expires_at       timestamptz NOT NULL,
     -- Seconds between polls: each poll sooner adds five (§3.5), up to a minute.
@@ -244,7 +261,8 @@ CREATE TABLE audit_events (
         'workspace.created', 'member.created', 'workspace.renamed',
         'member.invited', 'member.joined', 'member.role_changed',
         'member.removed', 'member.left', 'member.account_deleted', 'invite.revoked',
-        'invite.declined')),
+        'invite.declined', 'memory.created', 'memory.changed', 'memory.retired',
+        'evaluation.recorded')),
     detail       text        NOT NULL DEFAULT '',
     at           timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -328,9 +346,13 @@ CREATE FUNCTION app.billing_lock(person uuid) RETURNS bigint
 -- deletion take it first, so each reads what the last one committed.
 CREATE FUNCTION app.members_lock(workspace uuid) RETURNS bigint
     LANGUAGE sql IMMUTABLE AS $$ SELECT hashtextextended(workspace::text, 10) $$;
--- The installation's daily cap on assistant questions.
+-- Admission to the installation's response slots and daily question allowance.
 CREATE FUNCTION app.agent_questions_lock() RETURNS bigint
-    LANGUAGE sql IMMUTABLE AS $$ SELECT hashtextextended('agent.questions_per_day', 6) $$;
+    LANGUAGE sql IMMUTABLE AS $$ SELECT hashtextextended('agent.questions', 6) $$;
+-- What a workspace's machines share, one write at a time, so places in its
+-- feed (`sync_feed`) commit in the order they were taken.
+CREATE FUNCTION app.sync_lock(workspace uuid) RETURNS bigint
+    LANGUAGE sql IMMUTABLE AS $$ SELECT hashtextextended(workspace::text, 7) $$;
 
 -- True while the acting person is founding `workspace`: they created it and nobody
 -- belongs to it yet. Lets the founder see the row and make themselves owner.
@@ -369,16 +391,58 @@ BEGIN
 END
 $$;
 
--- Hold a workspace the acting person is in until their write commits, so its
--- deletion waits for the write. Taken before their own row: the deletion
--- holds the workspace, then clears each member's home. False when it is gone
--- or they are not in it.
+-- Hold a workspace the acting person is in, and their membership, until their
+-- write commits, so the workspace's deletion and their removal wait for the
+-- write. Taken before their own row: the deletion holds the workspace, then
+-- clears each member's home. False when it is gone or they are not in it.
 CREATE FUNCTION app.hold_workspace_member(workspace uuid) RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     IF app.role_in(workspace) IS NULL THEN RETURN false; END IF;
     PERFORM 1 FROM workspaces WHERE id = workspace FOR KEY SHARE;
+    IF NOT FOUND THEN RETURN false; END IF;
+    PERFORM 1 FROM workspace_members
+        WHERE workspace_id = workspace AND person_id = app.person_id() FOR KEY SHARE;
     RETURN FOUND;
+END
+$$;
+
+-- A database whose tables were emptied gets a fresh salt on first use.
+CREATE FUNCTION app.sign_in_salt() RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE value uuid;
+BEGIN
+    IF app.person_id() IS NOT NULL THEN RETURN NULL; END IF;
+    SELECT salt INTO value FROM sign_in_salt;
+    IF NOT FOUND THEN
+        INSERT INTO sign_in_salt DEFAULT VALUES ON CONFLICT DO NOTHING;
+        SELECT salt INTO STRICT value FROM sign_in_salt;
+    END IF;
+    RETURN value;
+END
+$$;
+
+-- Lock one window before reading the clock. Refusals never extend the wait.
+CREATE FUNCTION app.sign_in_retry_after(lane text, slot integer) RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    recent timestamptz[];
+    sampled timestamptz;
+    span CONSTANT interval := interval '1 minute';
+    allowance CONSTANT integer := CASE lane WHEN 'callback' THEN 30 ELSE 60 END;
+BEGIN
+    IF app.person_id() IS NOT NULL THEN RAISE insufficient_privilege; END IF;
+    INSERT INTO sign_in_windows (step, bucket) VALUES (lane, slot) ON CONFLICT DO NOTHING;
+    SELECT attempts INTO STRICT recent FROM sign_in_windows
+        WHERE step = lane AND bucket = slot FOR UPDATE;
+    sampled := clock_timestamp();
+    recent := ARRAY(SELECT t FROM unnest(recent) t WHERE t > sampled - span ORDER BY t);
+    IF cardinality(recent) >= allowance THEN
+        RETURN greatest(1, least(60, ceil(extract(epoch FROM recent[1] + span - sampled))::integer));
+    END IF;
+    UPDATE sign_in_windows SET attempts = array_append(recent, sampled)
+        WHERE step = lane AND bucket = slot;
+    RETURN NULL;
 END
 $$;
 
@@ -498,7 +562,7 @@ BEGIN
     DELETE FROM device_authorizations d WHERE d.expires_at < now();
     RETURN QUERY
         INSERT INTO device_authorizations AS d (device_code_hash, user_code, user_agent, expires_at)
-        VALUES (code_hash, code, left(agent, 200), now() + interval '10 minutes')
+        VALUES (code_hash, code, left(agent, 400), now() + interval '10 minutes')
         ON CONFLICT (user_code) DO NOTHING
         RETURNING extract(epoch FROM d.expires_at - d.created_at)::integer, d.poll_interval;
 END
@@ -687,6 +751,21 @@ GRANT SELECT, INSERT (id, conversation_id, person_id, opening, question, request
 CREATE POLICY agent_turns_author ON agent_turns TO telmoni_app
     USING (person_id = app.person_id() AND EXISTS (SELECT 1 FROM agent_conversations c WHERE c.id = conversation_id));
 
+-- A worker may still be using its provider when a stop or deletion commits.
+-- Its reservation outlives the conversation and expires if the worker dies.
+CREATE TABLE agent_slots (
+    turn_id uuid PRIMARY KEY,
+    person_id uuid REFERENCES persons(id) ON DELETE SET NULL,
+    deadline timestamptz NOT NULL
+);
+ALTER TABLE agent_slots ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, DELETE ON agent_slots TO telmoni_app;
+CREATE POLICY agent_slots_author ON agent_slots TO telmoni_app
+    USING (person_id = app.person_id())
+    WITH CHECK (person_id = app.person_id() AND EXISTS (
+        SELECT 1 FROM agent_turns t WHERE t.id = turn_id AND t.running AND t.deadline = agent_slots.deadline
+    ));
+
 -- Usage survives conversation deletion so history controls cannot reset a cap.
 CREATE TABLE agent_usage (
     id uuid PRIMARY KEY,
@@ -704,8 +783,11 @@ ALTER TABLE agent_usage ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, INSERT (id, person_id, request_id) ON agent_usage TO telmoni_app;
 CREATE POLICY agent_usage_author ON agent_usage TO telmoni_app USING (person_id = app.person_id());
 
--- The installation's daily cap counts everybody's questions, which the
--- policy above hides from the app.
+-- Installation limits include other authors, whose rows the policies hide.
+CREATE FUNCTION app.agent_slots_in_use() RETURNS bigint
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$ SELECT count(*) FROM agent_slots WHERE deadline > statement_timestamp() $$;
+
 CREATE FUNCTION app.agent_questions_in_last_day() RETURNS bigint
     LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
     AS $$ SELECT count(*) FROM agent_usage WHERE asked_at > statement_timestamp() - interval '1 day' $$;
@@ -756,6 +838,7 @@ CREATE FUNCTION app.prune_agent() RETURNS void
         IF app.person_id() IS NOT NULL THEN RETURN; END IF;
         UPDATE agent_turns SET state = 'failed'
           WHERE running AND deadline < now();
+        DELETE FROM agent_slots WHERE deadline <= now();
         DELETE FROM agent_conversations WHERE updated_at < now() - app.agent_history_window()
           AND NOT EXISTS (SELECT 1 FROM agent_turns t WHERE t.conversation_id = agent_conversations.id AND t.running);
         DELETE FROM agent_usage WHERE asked_at < now() - (app.agent_form_lifetime() + app.agent_form_skew());
@@ -767,6 +850,143 @@ CREATE FUNCTION app.prune_agent() RETURNS void
 CREATE FUNCTION app.fail_agent_turn(turn uuid) RETURNS void
     LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$ UPDATE agent_turns SET state = 'failed' WHERE id = turn AND person_id = app.person_id() AND running $$;
+
+-- ── what machines share: memories and evaluations ───────────────────────────
+-- Each record's place in its workspace's feed, so a machine asks for what
+-- came after the last place it read. Taken under `app.sync_lock`.
+CREATE SEQUENCE sync_feed;
+GRANT USAGE ON SEQUENCE sync_feed TO telmoni_app;
+
+-- A memory is its author's, shared between their machines while they belong
+-- to the workspace, by the id its first machine gave it. Every version is
+-- kept: an edit made from an older version stands beside the newer ones
+-- until a change from the newest settles them, and a retirement is a version
+-- too, so a machine that last read before it learns of it. `seq` moves with
+-- each version.
+CREATE TABLE memories (
+    workspace_id uuid NOT NULL,
+    id uuid NOT NULL,
+    author_id uuid NOT NULL,
+    audience text NOT NULL CHECK (audience IN ('personal', 'team')),
+    version bigint NOT NULL CHECK (version >= 1),
+    seq bigint NOT NULL,
+    PRIMARY KEY (workspace_id, id),
+    FOREIGN KEY (workspace_id, author_id)
+        REFERENCES workspace_members (workspace_id, person_id) ON DELETE CASCADE
+);
+CREATE INDEX memories_feed ON memories (workspace_id, author_id, seq);
+ALTER TABLE memories ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT (workspace_id, id, author_id, audience, version, seq),
+    UPDATE (version, seq) ON memories TO telmoni_app;
+CREATE POLICY memories_author ON memories TO telmoni_app
+    USING (author_id = app.person_id() AND app.role_in(workspace_id) IS NOT NULL);
+
+-- `telmoni_types::memory`, field for field.
+CREATE TABLE memory_versions (
+    workspace_id uuid NOT NULL,
+    memory_id uuid NOT NULL,
+    version bigint NOT NULL,
+    base bigint NOT NULL CHECK (base >= 0 AND base < version),
+    -- The change that made it: sent again, it makes nothing more.
+    request_id uuid NOT NULL,
+    fact text NOT NULL CHECK (length(fact) BETWEEN 1 AND 500),
+    reason text CHECK (length(reason) BETWEEN 1 AND 500),
+    kind text NOT NULL CHECK (kind IN ('preference', 'correction', 'decision', 'pointer')),
+    scope text NOT NULL CHECK (scope IN ('everywhere', 'project', 'paths')),
+    repository text CHECK (length(repository) BETWEEN 1 AND 200),
+    paths text[] NOT NULL CHECK (cardinality(paths) <= 20),
+    clients text[] NOT NULL CHECK (cardinality(clients) <= 20),
+    models text[] NOT NULL CHECK (cardinality(models) <= 20),
+    state text NOT NULL CHECK (state IN ('proposed', 'active', 'stale', 'retired')),
+    source text NOT NULL CHECK (source IN ('developer', 'agent')),
+    source_client text CHECK (length(source_client) BETWEEN 1 AND 200),
+    source_model text CHECK (length(source_model) BETWEEN 1 AND 200),
+    written_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (workspace_id, memory_id, version),
+    UNIQUE (workspace_id, memory_id, request_id),
+    FOREIGN KEY (workspace_id, memory_id) REFERENCES memories (workspace_id, id) ON DELETE CASCADE,
+    CHECK ((scope = 'everywhere') = (repository IS NULL)),
+    CHECK ((scope = 'paths') = (cardinality(paths) > 0)),
+    CHECK ((source = 'agent') = (source_client IS NOT NULL)),
+    CHECK (source = 'agent' OR source_model IS NULL)
+);
+-- Kept as written: a version is never changed or removed but with its memory.
+ALTER TABLE memory_versions ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT (workspace_id, memory_id, version, base, request_id, fact, reason, kind,
+    scope, repository, paths, clients, models, state, source, source_client, source_model)
+    ON memory_versions TO telmoni_app;
+CREATE POLICY memory_versions_author ON memory_versions TO telmoni_app
+    USING (EXISTS (SELECT 1 FROM memories m
+                   WHERE m.workspace_id = memory_versions.workspace_id AND m.id = memory_id));
+
+-- An evaluation's record, as one member shared it with the workspace: every
+-- member reads it, and nobody changes it once sent. Records outlive their
+-- sender's membership; their account's deletion leaves them unsigned.
+CREATE TABLE evaluations (
+    workspace_id uuid NOT NULL REFERENCES workspaces (id) ON DELETE CASCADE,
+    id uuid NOT NULL,
+    sent_by uuid REFERENCES persons (id) ON DELETE SET NULL,
+    label text NOT NULL CHECK (length(label) BETWEEN 1 AND 200),
+    kind text NOT NULL CHECK (length(kind) BETWEEN 1 AND 200),
+    repository text NOT NULL CHECK (length(repository) BETWEEN 1 AND 200),
+    baseline text CHECK (baseline IN ('passed', 'failed')),
+    set_name text CHECK (length(set_name) BETWEEN 1 AND 200),
+    new_release boolean NOT NULL,
+    blind boolean NOT NULL,
+    judge text CHECK (length(judge) BETWEEN 1 AND 200),
+    seq bigint NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (workspace_id, id)
+);
+CREATE INDEX evaluations_feed ON evaluations (workspace_id, seq);
+CREATE INDEX evaluations_sender ON evaluations (sent_by) WHERE sent_by IS NOT NULL;
+ALTER TABLE evaluations ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT (workspace_id, id, sent_by, label, kind, repository, baseline, set_name,
+    new_release, blind, judge, seq) ON evaluations TO telmoni_app;
+CREATE POLICY evaluations_read ON evaluations FOR SELECT TO telmoni_app
+    USING (app.role_in(workspace_id) IS NOT NULL);
+CREATE POLICY evaluations_send ON evaluations FOR INSERT TO telmoni_app
+    WITH CHECK (sent_by = app.person_id() AND app.role_in(workspace_id) IS NOT NULL);
+
+-- One run of a record, in the order it was sent; a measure not taken is NULL.
+CREATE TABLE evaluation_runs (
+    workspace_id uuid NOT NULL,
+    evaluation_id uuid NOT NULL,
+    position smallint NOT NULL CHECK (position BETWEEN 0 AND 19),
+    client text NOT NULL CHECK (length(client) BETWEEN 1 AND 200),
+    client_version text CHECK (length(client_version) BETWEEN 1 AND 200),
+    model text CHECK (length(model) BETWEEN 1 AND 200),
+    mode text CHECK (length(mode) BETWEEN 1 AND 200),
+    effort text CHECK (length(effort) BETWEEN 1 AND 200),
+    ended text NOT NULL CHECK (ended IN ('finished', 'failed', 'stopped')),
+    tests text CHECK (tests IN ('passed', 'failed')),
+    files bigint CHECK (files >= 0),
+    added bigint CHECK (added >= 0),
+    removed bigint CHECK (removed >= 0),
+    seconds bigint CHECK (seconds >= 0),
+    tokens bigint CHECK (tokens >= 0),
+    requests bigint CHECK (requests >= 0),
+    score double precision CHECK (score BETWEEN 0 AND 100),
+    kept boolean NOT NULL,
+    PRIMARY KEY (workspace_id, evaluation_id, position),
+    FOREIGN KEY (workspace_id, evaluation_id)
+        REFERENCES evaluations (workspace_id, id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX evaluation_runs_one_kept ON evaluation_runs (workspace_id, evaluation_id) WHERE kept;
+ALTER TABLE evaluation_runs ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT (workspace_id, evaluation_id, position, client, client_version, model, mode,
+    effort, ended, tests, files, added, removed, seconds, tokens, requests, score, kept)
+    ON evaluation_runs TO telmoni_app;
+CREATE POLICY evaluation_runs_read ON evaluation_runs FOR SELECT TO telmoni_app
+    USING (EXISTS (SELECT 1 FROM evaluations e
+                   WHERE e.workspace_id = evaluation_runs.workspace_id AND e.id = evaluation_id));
+-- A record's runs go in with it, in the transaction that sent it: once sent,
+-- nobody adds to it.
+CREATE POLICY evaluation_runs_send ON evaluation_runs FOR INSERT TO telmoni_app
+    WITH CHECK (EXISTS (SELECT 1 FROM evaluations e
+                        WHERE e.workspace_id = evaluation_runs.workspace_id AND e.id = evaluation_id
+                          AND e.sent_by = app.person_id()
+                          AND e.xmin = pg_current_xact_id()::xid));
 
 -- Held until commit, so creation and redemption cannot race a creator's demotion.
 CREATE FUNCTION app.hold_inviter(workspace uuid, creator uuid) RETURNS void
@@ -854,8 +1074,9 @@ CREATE FUNCTION app.write_audit(workspace uuid, action text, detail text)
 $$;
 
 -- Record an event as the acting person, the app's one way in. A member may
--- record their own leaving, so membership, not a role, is what it asks
--- first; the rest is the owner's, or whoever runs the workspace.
+-- record their own leaving and what they share, so membership, not a role,
+-- is what it asks first; the rest is the owner's, or whoever runs the
+-- workspace.
 CREATE FUNCTION app.audit(workspace uuid, action text, detail text)
     RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
@@ -865,7 +1086,8 @@ CREATE FUNCTION app.audit(workspace uuid, action text, detail text)
             RAISE EXCEPTION 'Only a member records what happens in a workspace.' USING ERRCODE = '42501';
         END IF;
         IF NOT coalesce(CASE
-            WHEN action IN ('member.left','member.account_deleted') THEN true
+            WHEN action IN ('member.left','member.account_deleted','memory.created','memory.changed',
+                            'memory.retired','evaluation.recorded') THEN true
             WHEN action IN ('member.created','workspace.created')
                 THEN app.role_in(workspace) = 'owner'
             WHEN action IN ('workspace.renamed','member.invited','member.role_changed','member.removed','invite.revoked')
@@ -938,6 +1160,12 @@ CREATE FUNCTION app.accept_invite(token bytea) RETURNS uuid
             RAISE EXCEPTION 'That invitation is not there.' USING ERRCODE = 'P0002';
         END IF;
         PERFORM app.hold_inviter(invite.workspace_id, invite.created_by);
+        -- Their row after the workspace, as `accept_my_invite` takes it: an
+        -- account deletion holding it is waited for, and then nobody joins.
+        PERFORM 1 FROM persons WHERE id = app.person_id() FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'That invitation is not there.' USING ERRCODE = 'P0002';
+        END IF;
         SELECT * INTO invite FROM invites WHERE token_hash = token FOR UPDATE;
         IF NOT FOUND THEN
             RAISE EXCEPTION 'That invitation is no longer available.' USING ERRCODE = '22023';
@@ -1082,8 +1310,9 @@ GRANT EXECUTE ON FUNCTION
     -- Advisory-lock keys.
     app.person_lock(uuid), app.identity_lock(text, text),
     app.address_lock(text), app.billing_lock(uuid),
-    app.members_lock(uuid), app.agent_questions_lock(),
+    app.members_lock(uuid), app.agent_questions_lock(), app.sync_lock(uuid),
     -- Sign-in and sessions.
+    app.sign_in_salt(), app.sign_in_retry_after(text, integer),
     app.save_login_attempt(text, text, text), app.take_login_attempt(text),
     app.identity_known(text, text), app.address_taken(text, text, text),
     app.sign_in(uuid, text, text, text, boolean, text), app.session(bytea), app.session_held(bytea),
@@ -1098,7 +1327,7 @@ GRANT EXECUTE ON FUNCTION
     app.my_invites(), app.accept_my_invite(uuid), app.decline_my_invite(uuid),
     app.hold_workspace_member(uuid),
     -- The assistant.
-    app.agent_questions_in_last_day(), app.prune_agent(), app.fail_agent_turn(uuid)
+    app.agent_slots_in_use(), app.agent_questions_in_last_day(), app.prune_agent(), app.fail_agent_turn(uuid)
 TO telmoni_app;
 
 -- ── grants and policies ─────────────────────────────────────────────────────

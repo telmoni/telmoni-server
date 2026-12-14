@@ -191,22 +191,40 @@ pub fn workspace_form_error(cx: &Cx, error: Error) -> topcoat::Error {
 /// page, at the same URL, with the message and what they typed, shown with
 /// the form as a whole; a stranger gets a 404; anything else is a 500.
 pub fn form_error(cx: &Cx, e: Error, typed: &[(&str, &str)]) -> topcoat::Error {
-    refused(cx, e, None, typed)
+    refused(cx, e, links::here(cx), None, typed)
 }
 
 /// As [`form_error`], for a refusal about one `field`, shown under it.
-pub fn field_error(
+pub fn field_error(cx: &Cx, e: Error, field: &'static str, value: &str) -> topcoat::Error {
+    field_error_to(cx, e, links::here(cx), field, value)
+}
+
+/// [`field_error`], keeping the rest of what was typed (`typed` holds the
+/// field's own value too).
+pub fn field_error_with(
     cx: &Cx,
     e: Error,
     field: &'static str,
     typed: &[(&str, &str)],
 ) -> topcoat::Error {
-    refused(cx, e, Some(field), typed)
+    refused(cx, e, links::here(cx), Some(field), typed)
+}
+
+/// A field on a page whose form posts elsewhere, such as the assistant's question.
+pub fn field_error_to(
+    cx: &Cx,
+    e: Error,
+    path: String,
+    field: &'static str,
+    value: &str,
+) -> topcoat::Error {
+    refused(cx, e, path, Some(field), &[(field, value)])
 }
 
 fn refused(
     cx: &Cx,
     e: Error,
+    path: String,
     field: Option<&'static str>,
     typed: &[(&str, &str)],
 ) -> topcoat::Error {
@@ -216,8 +234,8 @@ fn refused(
         Error::NotFound => not_found().into(),
         Error::Internal => internal_server_error(e).into(),
         Error::Unauthenticated => to_sign_in(cx),
-        refusal => back(
-            cx,
+        refusal => back_to(
+            path,
             Notice::Rejected {
                 message: refusal.to_string(),
                 field,

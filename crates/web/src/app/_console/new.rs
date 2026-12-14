@@ -80,7 +80,7 @@ async fn create(cx: &Cx, Form(form): Form<NewWorkspace>) -> Result<SeeOther> {
     let workspace = auth(cx)
         .create_workspace_once(me.id, &form.name, form.request)
         .await
-        .map_err(|e| field_error(cx, e, "name", &[("name", &form.name)]))?;
+        .map_err(|e| field_error(cx, e, "name", &form.name))?;
     flash(cx, "Workspace created.");
     Ok(see_other(links::workspace(cx, workspace.id)))
 }
