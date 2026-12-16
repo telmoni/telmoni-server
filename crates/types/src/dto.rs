@@ -68,6 +68,8 @@ pub struct Feed<T> {
     /// The place of the last item, or the one read from when none came.
     pub cursor: i64,
     pub more: bool,
+    /// When this changes, discard the cached feed and start again at zero.
+    pub generation: Option<String>,
 }
 
 /// The start of a list a page cuts short: the rows it shows, and how many

@@ -2,10 +2,13 @@
 //! moved module or a renamed parameter is a compile error, not a dead link.
 
 use serde::{Deserialize, Serialize};
-use telmoni_types::{EvaluationId, WorkspaceId};
+use telmoni_types::{EvaluationId, MemoryId, WorkspaceId};
 use topcoat::{
     context::{BaseUrl, Cx, context},
-    router::{error::bad_request, href, query_params, request},
+    router::{
+        error::{bad_request, not_found},
+        href, query_params, request,
+    },
     runtime::{link_attrs, prefetch_mode},
     view::Attributes,
 };
@@ -326,6 +329,39 @@ pub fn audit_log_export(cx: &Cx, workspace: WorkspaceId) -> String {
 
 pub fn memory(cx: &Cx, workspace: WorkspaceId) -> String {
     href!(memory::page, workspace::workspace: workspace).resolve(cx)
+}
+
+/// The proposal the Memory page opens for its review: one version of a team
+/// memory.
+#[query_params(error = bad_request)]
+#[derive(Serialize)]
+pub struct Opened {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<MemoryId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i64>,
+}
+
+/// The Memory page opened on the proposal `version` of the team memory `id`:
+/// that version whatever became of it, never the one after it.
+pub fn proposal(cx: &Cx, workspace: WorkspaceId, id: MemoryId, version: i64) -> String {
+    href!(memory::page, workspace::workspace: workspace)
+        .query(Opened {
+            proposal: Some(id),
+            version: Some(version),
+        })
+        .resolve(cx)
+}
+
+/// The proposal this page was asked to open; none when it was not. A memory
+/// named without its version names no proposal: "not found".
+pub fn opened_proposal(cx: &Cx) -> topcoat::Result<Option<(MemoryId, i64)>> {
+    let opened = query_params::<Opened>(cx)?;
+    match (opened.proposal, opened.version) {
+        (Some(id), Some(version)) => Ok(Some((id, version))),
+        (Some(_), None) => Err(not_found().into()),
+        (None, _) => Ok(None),
+    }
 }
 
 pub fn evaluations(cx: &Cx, workspace: WorkspaceId) -> String {

@@ -6,16 +6,16 @@ use std::{slice, sync::Arc};
 
 use async_trait::async_trait;
 use sqlx::PgPool;
-use telmoni_auth::service::{MemoryEdit, STALE_FORM, Stale};
+use telmoni_auth::service::{LISTED, MemoryEdit, STALE_FORM, Stale, Verdict};
 use telmoni_auth::test_support::{
-    auth, blocked_on_lock, blocked_waiters, evaluated, join, lab, lock_person, logged, person,
-    remembered, repeatable_pool,
+    auth, blocked_on_lock, blocked_waiters, evaluated, join, lab, lock_person, logged,
+    memory_tally, person, remembered, repeatable_pool,
 };
 use telmoni_auth::{Auth, Entitlements, NoLimits};
 use telmoni_types::{
     Error, MemoryId, PersonId, RequestId, Role, TokenHash, WorkspaceId,
     evaluation::{AgentTally, KindTally},
-    memory::{Source, State},
+    memory::{self, Audience, Outcome, Source, Standing, State},
 };
 
 struct VerifiedIdentity {
@@ -502,6 +502,7 @@ async fn initialization_needs_a_verified_email_and_does_not_resurrect_deleted_pe
     ));
     a.delete_account(
         who,
+        "",
         "delete",
         &telmoni_auth::test_support::deletion_phrases(&a, who).await,
     )
@@ -1373,6 +1374,257 @@ async fn both_sync_feeds_keep_a_full_length_label(pool: PgPool) {
     assert_eq!(logged(&pool, lab, "evaluation.recorded").await, 1);
 }
 
+/// A proposal for the team: Linus's agent suggests it, from version `base`.
+fn proposed(id: MemoryId, base: i64, fact: &str) -> memory::Change {
+    let mut change = remembered(id, base, fact);
+    change.audience = Audience::Team;
+    change.memory.state = State::Proposed;
+    change
+}
+
+/// Lab with Tim, a member besides Linus, whose agents are the team's.
+async fn team(pool: &PgPool) -> (Auth, WorkspaceId, [PersonId; 4]) {
+    let (a, lab, ada, grace, linus) = lab(pool).await;
+    let tim = person(pool, "tim").await;
+    join(pool, lab, tim, Role::Member).await;
+    (a, lab, [ada, grace, linus, tim])
+}
+
+/// A proposal reaches no agent but its author's until it is accepted; then
+/// every member's agents are given the accepted words alone, with who
+/// proposed and who reviewed them. An edit at review keeps the proposal
+/// beside the words accepted.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_proposal_reaches_the_team_only_as_accepted(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(
+        linus,
+        lab,
+        &proposed(id, 0, "Edit the creating migration."),
+        Stale::Keep,
+    )
+    .await
+    .unwrap();
+    for peer in [ada, grace, tim] {
+        let feed = a.memories_since(peer, lab, 0).await.unwrap();
+        assert!(feed.items.is_empty(), "{peer}: a pending proposal");
+    }
+    let reviewed = a
+        .review_memory(
+            grace,
+            lab,
+            id,
+            (1, RequestId::generate()),
+            Verdict::Edit {
+                fact: "Edit the migration that created the table.".into(),
+                reason: Some("Until 0.1.0.".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!reviewed.replayed);
+    assert_eq!(
+        (
+            reviewed.review.proposal,
+            reviewed.review.outcome,
+            reviewed.review.accepted,
+            reviewed.review.reviewer.as_str()
+        ),
+        (1, Outcome::Accepted, Some(2), "grace")
+    );
+    for peer in [ada, grace, tim] {
+        let feed = a.memories_since(peer, lab, 0).await.unwrap();
+        let [given] = feed.items.as_slice() else {
+            panic!("{peer}: {:?}", feed.items)
+        };
+        assert_eq!(given.id, id);
+        assert_eq!(given.head.version, 2);
+        assert_eq!(
+            given.head.memory.fact,
+            "Edit the migration that created the table."
+        );
+        assert_eq!(given.head.memory.reason.as_deref(), Some("Until 0.1.0."));
+        assert_eq!(given.head.memory.state, State::Active);
+        assert!(
+            given.rivals.is_empty(),
+            "the proposal stays with its author"
+        );
+        assert_eq!(given.proposer.as_deref(), Some("linus"));
+        assert_eq!(given.review.as_ref(), Some(&reviewed.review));
+        assert!(feed.cursor > 0);
+        let read_on = a.memories_since(peer, lab, feed.cursor).await.unwrap();
+        assert!(read_on.items.is_empty(), "{peer}: given once");
+    }
+    // His own machines learn the outcome; the proposal is kept beside it.
+    let own = a.memories_since(linus, lab, 0).await.unwrap();
+    assert_eq!(own.items.len(), 1);
+    assert_eq!(own.items[0].head.version, 2);
+    assert_eq!(own.items[0].review.as_ref(), Some(&reviewed.review));
+    assert_eq!(versions(&pool, id).await, 2);
+    assert_eq!(logged(&pool, lab, "memory.accepted").await, 1);
+    // New words wait for their own review; the team keeps the accepted ones.
+    let given = a.memories_since(tim, lab, 0).await.unwrap();
+    a.write_memory(
+        linus,
+        lab,
+        &proposed(id, 2, "Squash the migrations."),
+        Stale::Keep,
+    )
+    .await
+    .unwrap();
+    let after = a.memories_since(tim, lab, given.cursor).await.unwrap();
+    assert!(after.items.is_empty(), "{:?}", after.items);
+    let again = a.memories_since(tim, lab, 0).await.unwrap();
+    assert_eq!(again.items[0].head.version, 2);
+}
+
+/// A declined proposal reaches no agent but its author's, whose machines
+/// learn it was declined.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_declined_proposal_reaches_no_other_agent(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &proposed(id, 0, "Use npm."), Stale::Keep)
+        .await
+        .unwrap();
+    let before = a.memories_since(linus, lab, 0).await.unwrap();
+    let reviewed = a
+        .review_memory(ada, lab, id, (1, RequestId::generate()), Verdict::Decline)
+        .await
+        .unwrap();
+    assert_eq!(
+        (reviewed.review.outcome, reviewed.review.accepted),
+        (Outcome::Declined, None)
+    );
+    for peer in [ada, grace, tim] {
+        let feed = a.memories_since(peer, lab, 0).await.unwrap();
+        assert!(feed.items.is_empty(), "{peer}");
+    }
+    let told = a.memories_since(linus, lab, before.cursor).await.unwrap();
+    let [declined] = told.items.as_slice() else {
+        panic!("{:?}", told.items)
+    };
+    assert_eq!(declined.head.memory.state, State::Proposed);
+    assert_eq!(declined.review.as_ref(), Some(&reviewed.review));
+    assert_eq!(versions(&pool, id).await, 1);
+    assert_eq!(logged(&pool, lab, "memory.declined").await, 1);
+}
+
+/// Only whoever runs the workspace reviews, a proposal once and as it stands:
+/// a review sent again answers its outcome, and a second review, one of an
+/// older version or of a personal memory is refused, recording nothing.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_proposal_is_reviewed_once_by_whoever_runs_the_workspace(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &proposed(id, 0, "Use pnpm."), Stale::Keep)
+        .await
+        .unwrap();
+    for member in [linus, tim] {
+        let refused = a
+            .review_memory(member, lab, id, (1, RequestId::generate()), Verdict::Accept)
+            .await;
+        assert!(
+            matches!(refused, Err(Error::Forbidden(_))),
+            "{member}: {refused:?}"
+        );
+    }
+    let request = RequestId::generate();
+    let first = a
+        .review_memory(grace, lab, id, (1, request), Verdict::Accept)
+        .await
+        .unwrap();
+    let again = a
+        .review_memory(grace, lab, id, (1, request), Verdict::Accept)
+        .await
+        .unwrap();
+    assert_eq!((again.replayed, &again.review), (true, &first.review));
+    let otherwise = a
+        .review_memory(grace, lab, id, (1, request), Verdict::Decline)
+        .await;
+    assert!(
+        matches!(otherwise, Err(Error::Conflict(_))),
+        "{otherwise:?}"
+    );
+    let second = a
+        .review_memory(ada, lab, id, (1, RequestId::generate()), Verdict::Decline)
+        .await;
+    assert!(matches!(second, Err(Error::Conflict(_))), "{second:?}");
+    assert_eq!(versions(&pool, id).await, 2);
+    assert_eq!(logged(&pool, lab, "memory.accepted").await, 1);
+    assert_eq!(logged(&pool, lab, "memory.declined").await, 0);
+
+    // Changed since the reviewer read it: the newest is what is reviewed.
+    let moved = MemoryId::generate();
+    a.write_memory(linus, lab, &proposed(moved, 0, "Use yarn."), Stale::Keep)
+        .await
+        .unwrap();
+    a.write_memory(linus, lab, &proposed(moved, 1, "Use yarn 4."), Stale::Keep)
+        .await
+        .unwrap();
+    let stale = a
+        .review_memory(ada, lab, moved, (1, RequestId::generate()), Verdict::Accept)
+        .await;
+    assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
+    let newest = a
+        .review_memory(ada, lab, moved, (2, RequestId::generate()), Verdict::Accept)
+        .await
+        .unwrap();
+    assert_eq!(newest.review.accepted, Some(3));
+
+    // A personal memory waits for no review, and is not said to be there.
+    let own = MemoryId::generate();
+    a.write_memory(linus, lab, &remembered(own, 0, "Mine."), Stale::Keep)
+        .await
+        .unwrap();
+    let personal = a
+        .review_memory(ada, lab, own, (1, RequestId::generate()), Verdict::Accept)
+        .await;
+    assert_eq!(personal.unwrap_err(), Error::NotFound);
+}
+
+/// Its author's retirement of an accepted team memory reaches the team; a
+/// proposal withdrawn before review reaches nobody.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_accepted_memorys_retirement_reaches_the_team(pool: PgPool) {
+    let (a, lab, [_, grace, linus, tim]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(linus, lab, &proposed(id, 0, "Use pnpm."), Stale::Keep)
+        .await
+        .unwrap();
+    a.review_memory(grace, lab, id, (1, RequestId::generate()), Verdict::Accept)
+        .await
+        .unwrap();
+    let read = a.memories_since(tim, lab, 0).await.unwrap();
+    assert_eq!(read.items[0].head.memory.state, State::Active);
+    let mut retirement = proposed(id, 2, "Use pnpm.");
+    retirement.memory.state = State::Retired;
+    a.write_memory(linus, lab, &retirement, Stale::Keep)
+        .await
+        .unwrap();
+    let told = a.memories_since(tim, lab, read.cursor).await.unwrap();
+    let [retired] = told.items.as_slice() else {
+        panic!("{:?}", told.items)
+    };
+    assert_eq!(
+        (retired.head.version, retired.head.memory.state),
+        (3, State::Retired)
+    );
+
+    let withdrawn = MemoryId::generate();
+    a.write_memory(linus, lab, &proposed(withdrawn, 0, "Use npm."), Stale::Keep)
+        .await
+        .unwrap();
+    let mut retirement = proposed(withdrawn, 1, "Use npm.");
+    retirement.memory.state = State::Retired;
+    a.write_memory(linus, lab, &retirement, Stale::Keep)
+        .await
+        .unwrap();
+    let after = a.memories_since(tim, lab, told.cursor).await.unwrap();
+    assert!(after.items.is_empty(), "{:?}", after.items);
+}
+
 /// Removed from the workspace, a person's memories there go with their
 /// membership, and their machines' writes are told the workspace is gone,
 /// not that they conflict.
@@ -1509,7 +1761,7 @@ async fn a_join_during_account_deletion_is_never_left_unrecorded(pool: PgPool) {
     let deleting = tokio::spawn({
         let a = a.clone();
         async move {
-            a.delete_account(joining, "delete", &Default::default())
+            a.delete_account(joining, "", "delete", &Default::default())
                 .await
         }
     });
@@ -1517,8 +1769,1178 @@ async fn a_join_during_account_deletion_is_never_left_unrecorded(pool: PgPool) {
     accepting.commit().await.unwrap();
     assert!(matches!(deleting.await.unwrap(), Err(Error::Conflict(_))));
     assert_eq!(logged(&pool, lab, "member.joined").await, 1);
-    a.delete_account(joining, "delete", &Default::default())
+    a.delete_account(joining, "", "delete", &Default::default())
         .await
         .unwrap();
     assert_eq!(logged(&pool, lab, "member.account_deleted").await, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_withdrawal_keeps_pending_words_private(pool: PgPool) {
+    let (a, workspace, [_, admin, author, peer]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "Initial"), Stale::Keep)
+        .await
+        .unwrap();
+    a.review_memory(
+        admin,
+        workspace,
+        id,
+        (1, RequestId::generate()),
+        Verdict::Edit {
+            fact: "Accepted".into(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let read = a.memories_since(peer, workspace, 0).await.unwrap();
+    a.write_memory(author, workspace, &proposed(id, 2, "Pending"), Stale::Keep)
+        .await
+        .unwrap();
+    a.edit_memory(
+        author,
+        workspace,
+        id,
+        (3, RequestId::generate()),
+        MemoryEdit::Retire,
+    )
+    .await
+    .unwrap();
+    let feed = a
+        .memories_since(peer, workspace, read.cursor)
+        .await
+        .unwrap();
+    assert_eq!(feed.items[0].head.memory.state, State::Retired);
+    assert_eq!(feed.items[0].head.memory.fact, "Accepted");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_retries_match_the_reviewer_and_exact_edit(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, _]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "Initial"), Stale::Keep)
+        .await
+        .unwrap();
+    let sent = (1, RequestId::generate());
+    a.review_memory(
+        admin,
+        workspace,
+        id,
+        sent,
+        Verdict::Edit {
+            fact: "A".into(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        a.review_memory(
+            owner,
+            workspace,
+            id,
+            sent,
+            Verdict::Edit {
+                fact: "A".into(),
+                reason: None
+            }
+        )
+        .await,
+        Err(Error::Conflict(_))
+    ));
+    let same = Verdict::Edit {
+        fact: "A".into(),
+        reason: None,
+    };
+    assert!(
+        a.review_memory(admin, workspace, id, sent, same)
+            .await
+            .unwrap()
+            .replayed
+    );
+    for verdict in [
+        Verdict::Accept,
+        Verdict::Edit {
+            fact: "A".into(),
+            reason: Some("different".into()),
+        },
+    ] {
+        assert!(matches!(
+            a.review_memory(admin, workspace, id, sent, verdict).await,
+            Err(Error::Conflict(_))
+        ));
+    }
+    let retry = a
+        .review_memory(
+            admin,
+            workspace,
+            id,
+            sent,
+            Verdict::Edit {
+                fact: "B".into(),
+                reason: None,
+            },
+        )
+        .await;
+    assert!(matches!(retry, Err(Error::Conflict(_))), "{retry:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_request_collisions_are_conflicts(pool: PgPool) {
+    let (a, workspace, [_, admin, author, _]) = team(&pool).await;
+    let id = MemoryId::generate();
+    let v = proposed(id, 0, "Initial");
+    a.write_memory(author, workspace, &v, Stale::Keep)
+        .await
+        .unwrap();
+    let result = a
+        .review_memory(admin, workspace, id, (1, v.change), Verdict::Accept)
+        .await;
+    assert_eq!(versions(&pool, id).await, 1);
+    assert_eq!(logged(&pool, workspace, "memory.accepted").await, 0);
+    assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_departure_invalidates_cached_pages(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, peer]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "Initial"), Stale::Keep)
+        .await
+        .unwrap();
+    a.review_memory(
+        admin,
+        workspace,
+        id,
+        (1, RequestId::generate()),
+        Verdict::Accept,
+    )
+    .await
+    .unwrap();
+    let first = a.memories_since(peer, workspace, 0).await.unwrap();
+    a.remove_member(owner, workspace, author).await.unwrap();
+    let next = a
+        .memories_since(peer, workspace, first.cursor)
+        .await
+        .unwrap();
+    let fresh = a.memories_since(peer, workspace, 0).await.unwrap();
+    assert_ne!(next.generation, first.generation);
+    assert_eq!(fresh.generation, next.generation);
+    assert!(next.items.is_empty() && fresh.items.is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_hides_subsequent_drafts_and_declines(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, peer]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "Initial"), Stale::Keep)
+        .await
+        .unwrap();
+    a.review_memory(
+        admin,
+        workspace,
+        id,
+        (1, RequestId::generate()),
+        Verdict::Accept,
+    )
+    .await
+    .unwrap();
+    let read = a.memories_since(peer, workspace, 0).await.unwrap();
+    a.set_display_name(author, "Changed after approval")
+        .await
+        .unwrap();
+    a.set_display_name(admin, "Another name").await.unwrap();
+    a.edit_memory(
+        author,
+        workspace,
+        id,
+        (2, RequestId::generate()),
+        MemoryEdit::Words {
+            fact: "Pending".into(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut tx = a.scoped(Some(peer)).await.unwrap();
+    let heads: i64 = sqlx::query_scalar("SELECT count(*) FROM memories WHERE id = $1")
+        .bind(id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(heads, 0);
+    tx.rollback().await.unwrap();
+    let draft = a.memories_since(author, workspace, 0).await.unwrap();
+    assert_eq!(draft.items[0].published.as_ref(), Some(&read.items[0].head));
+    a.review_memory(
+        owner,
+        workspace,
+        id,
+        (3, RequestId::generate()),
+        Verdict::Decline,
+    )
+    .await
+    .unwrap();
+    let own = a.memories_since(author, workspace, 0).await.unwrap();
+    assert_eq!(
+        own.items[0].published.as_ref().unwrap().memory.fact,
+        "Initial"
+    );
+    assert_eq!(own.items[0].head.memory.fact, "Pending");
+    for who in [admin, owner, peer] {
+        assert!(
+            a.memories_since(who, workspace, read.cursor)
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        let full = a.memories_since(who, workspace, 0).await.unwrap();
+        assert_eq!(full.items, read.items);
+        assert_eq!(full.items.len(), 1);
+        assert!(!full.more);
+        assert!(
+            a.memories(who, workspace, Some(id))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            a.edit_memory(
+                who,
+                workspace,
+                id,
+                (3, RequestId::generate()),
+                MemoryEdit::Retire
+            )
+            .await
+            .unwrap_err(),
+            Error::NotFound
+        );
+        for base in [0, 3] {
+            assert!(matches!(
+                a.write_memory(who, workspace, &proposed(id, base, "New"), Stale::Keep)
+                    .await,
+                Err(Error::Conflict(_))
+            ));
+        }
+    }
+    let mut tx = a.scoped(Some(peer)).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM memory_reviews WHERE outcome='declined'")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+}
+
+struct Restricted;
+#[async_trait]
+impl Entitlements for Restricted {
+    async fn write_restriction(
+        &self,
+        _: &mut sqlx::PgConnection,
+        _: WorkspaceId,
+    ) -> Result<Option<String>, Error> {
+        Ok(Some("restricted".into()))
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_restriction_applies_to_decisions_and_replays(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, peer]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "Initial"), Stale::Keep)
+        .await
+        .unwrap();
+    let restricted = Auth::new(pool.clone(), None, Arc::new(Restricted));
+    let sent = (1, RequestId::generate());
+    for verdict in [
+        Verdict::Accept,
+        Verdict::Decline,
+        Verdict::Edit {
+            fact: "New".into(),
+            reason: None,
+        },
+    ] {
+        assert_eq!(
+            restricted
+                .review_memory(admin, workspace, id, sent, verdict)
+                .await
+                .unwrap_err(),
+            Error::Forbidden("restricted".into())
+        );
+    }
+    assert_eq!(
+        a.review_memory(
+            person(&pool, "outside").await,
+            workspace,
+            id,
+            sent,
+            Verdict::Accept
+        )
+        .await
+        .unwrap_err(),
+        Error::NotFound
+    );
+    assert!(matches!(
+        a.review_memory(
+            owner,
+            workspace,
+            id,
+            sent,
+            Verdict::Edit {
+                fact: "".into(),
+                reason: None
+            }
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(versions(&pool, id).await, 1);
+    assert_eq!(logged(&pool, workspace, "memory.accepted").await, 0);
+    assert_eq!(logged(&pool, workspace, "memory.declined").await, 0);
+    a.review_memory(admin, workspace, id, sent, Verdict::Decline)
+        .await
+        .unwrap();
+    assert_eq!(
+        restricted
+            .review_memory(admin, workspace, id, sent, Verdict::Decline)
+            .await
+            .unwrap_err(),
+        Error::Forbidden("restricted".into())
+    );
+    assert!(
+        a.memories_since(peer, workspace, 0)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert_eq!(logged(&pool, workspace, "memory.declined").await, 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_paginates_self_and_team_once_across_competing_acceptances(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, peer]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(owner, workspace, &proposed(id, 0, "Initial"), Stale::Keep)
+        .await
+        .unwrap();
+    a.review_memory(
+        owner,
+        workspace,
+        id,
+        (1, RequestId::generate()),
+        Verdict::Accept,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        a.memories_since(owner, workspace, 0)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    for _ in 0..199 {
+        a.write_memory(
+            peer,
+            workspace,
+            &remembered(MemoryId::generate(), 0, "Own"),
+            Stale::Keep,
+        )
+        .await
+        .unwrap();
+    }
+    let id2 = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id2, 0, "Next"), Stale::Keep)
+        .await
+        .unwrap();
+    let (x, y) = tokio::join!(
+        a.review_memory(
+            owner,
+            workspace,
+            id2,
+            (1, RequestId::generate()),
+            Verdict::Accept
+        ),
+        a.review_memory(
+            admin,
+            workspace,
+            id2,
+            (1, RequestId::generate()),
+            Verdict::Accept
+        )
+    );
+    assert!(matches!(
+        (x, y),
+        (Ok(_), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(_))
+    ));
+    let first = a.memories_since(peer, workspace, 0).await.unwrap();
+    assert!(first.more);
+    assert_eq!(first.items.len(), 200);
+    assert_eq!(first.items[0].id, id);
+    let second = a
+        .memories_since(peer, workspace, first.cursor)
+        .await
+        .unwrap();
+    assert!(!second.more);
+    assert_eq!(second.items.len(), 1);
+    assert_eq!(second.items[0].id, id2);
+    assert!(
+        a.memories_since(peer, workspace, second.cursor)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_cannot_publish_a_second_proposal(pool: PgPool) {
+    let (a, workspace, [_, admin, author, _]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "First"), Stale::Keep)
+        .await
+        .unwrap();
+    a.write_memory(author, workspace, &proposed(id, 1, "Second"), Stale::Keep)
+        .await
+        .unwrap();
+    let mut tx = a.scoped(Some(admin)).await.unwrap();
+    let create: bool =
+        sqlx::query_scalar("SELECT has_schema_privilege(current_user,'public','CREATE')")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert!(!create);
+    let written = sqlx::query(
+        "INSERT INTO memory_reviews (workspace_id, memory_id, version, request_id,
+             outcome, accepted, reviewer_id, reviewer_label)
+         VALUES ($1, $2, 1, gen_random_uuid(), 'accepted', 2, app.person_id(), 'reviewer')",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .execute(&mut *tx)
+    .await;
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        written
+            .unwrap_err()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("42501")
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_cannot_republish_an_old_approval(pool: PgPool) {
+    let (a, workspace, [_, admin, author, _]) = team(&pool).await;
+    let id = MemoryId::generate();
+    for base in [0, 2] {
+        a.write_memory(author, workspace, &proposed(id, base, "Fact"), Stale::Keep)
+            .await
+            .unwrap();
+        a.review_memory(
+            admin,
+            workspace,
+            id,
+            (base + 1, RequestId::generate()),
+            Verdict::Accept,
+        )
+        .await
+        .unwrap();
+    }
+    let mut tx = a.scoped(Some(admin)).await.unwrap();
+    let ok: bool = sqlx::query_scalar("SELECT app.publish_memory($1,$2,2)")
+        .bind(workspace.0)
+        .bind(id.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert!(!ok, "cannot replace newer approval with older one");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_holds_the_role_until_commit(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, _]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "First"), Stale::Keep)
+        .await
+        .unwrap();
+    let mut held = a.scoped(Some(owner)).await.unwrap();
+    sqlx::query("SELECT id FROM memories WHERE id=$1 FOR UPDATE")
+        .bind(id.0)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let (res, ()) = tokio::join!(
+        a.review_memory(
+            admin,
+            workspace,
+            id,
+            (1, RequestId::generate()),
+            Verdict::Accept
+        ),
+        async {
+            blocked_on_lock(&pool, &mut held).await;
+            let (demoted, ()) = tokio::join!(
+                a.change_role(owner, workspace, admin, Role::Member),
+                async {
+                    blocked_waiters(&pool, &mut held, 2).await;
+                    held.rollback().await.unwrap();
+                }
+            );
+            demoted.unwrap();
+        }
+    );
+    res.unwrap();
+    assert_eq!(versions(&pool, id).await, 2);
+    assert_eq!(logged(&pool, workspace, "memory.accepted").await, 1);
+    assert!(matches!(
+        a.review_memory(
+            admin,
+            workspace,
+            id,
+            (1, RequestId::generate()),
+            Verdict::Accept
+        )
+        .await,
+        Err(Error::Forbidden(_))
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn review_refuses_a_proposal_changed_while_waiting(pool: PgPool) {
+    let (a, workspace, [owner, admin, author, peer]) = team(&pool).await;
+    let id = MemoryId::generate();
+    a.write_memory(author, workspace, &proposed(id, 0, "First"), Stale::Keep)
+        .await
+        .unwrap();
+    let mut held = a.scoped(Some(owner)).await.unwrap();
+    sqlx::query("SELECT id FROM memories WHERE id=$1 FOR UPDATE")
+        .bind(id.0)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let v = proposed(id, 1, "Second");
+    let (changed, review) =
+        tokio::join!(a.write_memory(author, workspace, &v, Stale::Keep), async {
+            blocked_on_lock(&pool, &mut held).await;
+            let (review, ()) = tokio::join!(
+                a.review_memory(
+                    admin,
+                    workspace,
+                    id,
+                    (1, RequestId::generate()),
+                    Verdict::Accept
+                ),
+                async {
+                    blocked_waiters(&pool, &mut held, 2).await;
+                    held.rollback().await.unwrap();
+                }
+            );
+            review
+        });
+    assert!(changed.is_ok());
+    assert!(matches!(review, Err(Error::Conflict(_))), "{review:?}");
+    assert!(
+        a.memories_since(peer, workspace, 0)
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+// The review queue: what waits, for whom, and what an old address keeps.
+
+/// The memories that wait for review in `workspace`, as `reviewer` lists them.
+async fn waiting(a: &Auth, reviewer: PersonId, workspace: WorkspaceId) -> Vec<MemoryId> {
+    let queue = a.proposals(reviewer, workspace).await.unwrap();
+    assert_eq!(queue.total, queue.shown.len());
+    queue.shown.iter().map(|proposal| proposal.id).collect()
+}
+
+/// Whoever runs the workspace reads what waits for review there, the longest
+/// wait first: the team's proposals alone, their own among them, never a
+/// personal memory or another workspace's. No other member has a queue or
+/// opens a proposal through it, their own included; an outsider learns
+/// nothing.
+#[sqlx::test(migrations = "./migrations")]
+async fn review_queue_is_read_by_whoever_runs_the_workspace(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    let mallory = person(&pool, "mallory").await;
+    let [first, second, own] = [(); 3].map(|()| MemoryId::generate());
+    let [linus_alone, ada_alone] = [(); 2].map(|()| MemoryId::generate());
+    // A personal memory may be in the state a proposal for the team waits
+    // in: a member's, and a reviewer's own, which no policy hides from her.
+    let unsure = |id, fact| {
+        let mut change = remembered(id, 0, fact);
+        change.memory.state = State::Proposed;
+        change
+    };
+    for (who, change) in [
+        (linus, proposed(first, 0, "Edit the creating migration.")),
+        (linus, unsure(linus_alone, "Mine alone.")),
+        (tim, proposed(second, 0, "Run the gate before reporting.")),
+        (ada, unsure(ada_alone, "Hers alone.")),
+        (ada, proposed(own, 0, "Name the finding in the commit.")),
+    ] {
+        a.write_memory(who, lab, &change, Stale::Keep)
+            .await
+            .unwrap();
+    }
+    // Another workspace of Ada's, where Linus proposes too and Grace is not.
+    let other = a.create_workspace(ada, "Elsewhere").await.unwrap().id;
+    join(&pool, other, linus, Role::Member).await;
+    let elsewhere = MemoryId::generate();
+    a.write_memory(
+        linus,
+        other,
+        &proposed(elsewhere, 0, "Kept elsewhere."),
+        Stale::Keep,
+    )
+    .await
+    .unwrap();
+
+    for reviewer in [ada, grace] {
+        let queue = a.proposals(reviewer, lab).await.unwrap();
+        assert_eq!(queue.total, 3, "{reviewer}");
+        let listed: Vec<_> = queue
+            .shown
+            .iter()
+            .map(|p| (p.id, p.proposer.as_str(), p.proposed.memory.fact.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (first, "linus", "Edit the creating migration."),
+                (second, "tim", "Run the gate before reporting."),
+                (own, "ada", "Name the finding in the commit."),
+            ],
+            "{reviewer}"
+        );
+        for proposal in &queue.shown {
+            assert_eq!(proposal.standing, Standing::Waiting { approved: None });
+            assert_eq!(
+                (proposal.proposed.version, proposal.proposed.memory.state),
+                (1, State::Proposed)
+            );
+            assert_eq!(proposal.waiting, None);
+        }
+        let opened = a.proposal(reviewer, lab, first, 1).await.unwrap();
+        assert_eq!(Some(&opened), queue.shown.first());
+    }
+    assert_eq!(waiting(&a, ada, other).await, [elsewhere]);
+
+    for member in [linus, tim] {
+        let queue = a.proposals(member, lab).await;
+        assert!(matches!(queue, Err(Error::Forbidden(_))), "{queue:?}");
+        for id in [first, second, MemoryId::generate()] {
+            let opened = a.proposal(member, lab, id, 1).await;
+            assert!(matches!(opened, Err(Error::Forbidden(_))), "{opened:?}");
+        }
+    }
+    let queue = a.proposals(linus, other).await;
+    assert!(matches!(queue, Err(Error::Forbidden(_))), "{queue:?}");
+    for stranger in [mallory, grace] {
+        let place = if stranger == grace { other } else { lab };
+        assert_eq!(
+            a.proposals(stranger, place).await.unwrap_err(),
+            Error::NotFound
+        );
+        for id in [first, elsewhere] {
+            assert_eq!(
+                a.proposal(stranger, place, id, 1).await.unwrap_err(),
+                Error::NotFound
+            );
+        }
+    }
+    // Nothing but a proposal of this workspace's team is opened here.
+    for (id, version) in [
+        (elsewhere, 1),
+        (linus_alone, 1),
+        (ada_alone, 1),
+        (first, 2),
+        (first, 0),
+        (first, -1),
+        (MemoryId::generate(), 1),
+    ] {
+        assert_eq!(
+            a.proposal(ada, lab, id, version).await.unwrap_err(),
+            Error::NotFound,
+            "{id}, version {version}"
+        );
+    }
+    assert_eq!(
+        a.proposal(ada, other, first, 1).await.unwrap_err(),
+        Error::NotFound
+    );
+    // Nor is her own personal memory reviewed, whatever its state.
+    let before = versions(&pool, ada_alone).await;
+    for verdict in [Verdict::Accept, Verdict::Decline] {
+        assert_eq!(
+            a.review_memory(ada, lab, ada_alone, (1, RequestId::generate()), verdict)
+                .await
+                .unwrap_err(),
+            Error::NotFound
+        );
+    }
+    assert_eq!(versions(&pool, ada_alone).await, before);
+    assert_eq!(logged(&pool, lab, "memory.accepted").await, 0);
+    assert_eq!(logged(&pool, lab, "memory.declined").await, 0);
+}
+
+/// Each decision takes its proposal off the queue, and the proposal's own
+/// address keeps what was decided: who reviewed it and how, with the words
+/// accepted beside the words proposed. What an acceptance made is no
+/// proposal.
+#[sqlx::test(migrations = "./migrations")]
+async fn review_queue_drops_what_is_decided_and_keeps_its_outcome(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    let [plain, edited, declined] = [(); 3].map(|()| MemoryId::generate());
+    for (id, fact) in [
+        (plain, "Use pnpm."),
+        (edited, "Squash the migrations."),
+        (declined, "Use npm."),
+    ] {
+        a.write_memory(linus, lab, &proposed(id, 0, fact), Stale::Keep)
+            .await
+            .unwrap();
+    }
+    assert_eq!(waiting(&a, ada, lab).await, [plain, edited, declined]);
+    let sent = || (1, RequestId::generate());
+
+    let accepted = a
+        .review_memory(grace, lab, plain, sent(), Verdict::Accept)
+        .await
+        .unwrap()
+        .review;
+    assert_eq!(waiting(&a, ada, lab).await, [edited, declined]);
+    let reworded = a
+        .review_memory(
+            ada,
+            lab,
+            edited,
+            sent(),
+            Verdict::Edit {
+                fact: "Edit the creating migration.".into(),
+                reason: Some("Until 0.1.0.".into()),
+            },
+        )
+        .await
+        .unwrap()
+        .review;
+    assert_eq!(waiting(&a, grace, lab).await, [declined]);
+    let refused = a
+        .review_memory(grace, lab, declined, sent(), Verdict::Decline)
+        .await
+        .unwrap()
+        .review;
+    assert!(waiting(&a, ada, lab).await.is_empty());
+
+    let old = a.proposal(ada, lab, plain, 1).await.unwrap();
+    assert_eq!(
+        (old.proposer.as_str(), old.proposed.memory.fact.as_str()),
+        ("linus", "Use pnpm.")
+    );
+    assert_eq!(old.proposed.memory.state, State::Proposed);
+    let Standing::Reviewed {
+        review,
+        accepted: Some(words),
+    } = &old.standing
+    else {
+        panic!("{:?}", old.standing)
+    };
+    assert_eq!(review, &accepted);
+    assert_eq!(
+        (words.version, words.base, words.memory.state),
+        (2, 1, State::Active)
+    );
+    assert_eq!(words.memory.fact, old.proposed.memory.fact);
+    assert_eq!(old.waiting, None);
+
+    let old = a.proposal(grace, lab, edited, 1).await.unwrap();
+    assert_eq!(old.proposed.memory.fact, "Squash the migrations.");
+    let Standing::Reviewed {
+        review,
+        accepted: Some(words),
+    } = &old.standing
+    else {
+        panic!("{:?}", old.standing)
+    };
+    assert_eq!(review, &reworded);
+    assert_eq!(
+        (
+            words.memory.fact.as_str(),
+            words.memory.reason.as_deref(),
+            &words.memory.source
+        ),
+        (
+            "Edit the creating migration.",
+            Some("Until 0.1.0."),
+            &Source::Developer
+        )
+    );
+
+    let old = a.proposal(ada, lab, declined, 1).await.unwrap();
+    assert_eq!(
+        old.standing,
+        Standing::Reviewed {
+            review: refused,
+            accepted: None
+        }
+    );
+    assert_eq!(old.proposed.memory.fact, "Use npm.");
+
+    assert_eq!(
+        a.proposal(ada, lab, plain, 2).await.unwrap_err(),
+        Error::NotFound
+    );
+    let given = a.memories_since(tim, lab, 0).await.unwrap();
+    let facts: Vec<_> = given
+        .items
+        .iter()
+        .map(|m| m.head.memory.fact.as_str())
+        .collect();
+    assert_eq!(facts, ["Use pnpm.", "Edit the creating migration."]);
+}
+
+/// New words for an accepted memory wait beside what the team is given,
+/// which a decline leaves in force. A proposal its proposer changed or
+/// withdrew first is never reviewed, from its own address either: that says
+/// what became of it, whatever its memory comes to later, and the queue holds
+/// the newest proposal alone.
+#[sqlx::test(migrations = "./migrations")]
+async fn review_queue_sets_a_replacement_beside_what_the_team_is_given(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    let id = MemoryId::generate();
+    let propose = |base: i64, fact: &'static str| {
+        let (a, change) = (a.clone(), proposed(id, base, fact));
+        async move { a.write_memory(linus, lab, &change, Stale::Keep).await }
+    };
+    let sent = |version: i64| (version, RequestId::generate());
+    propose(0, "Use pnpm.").await.unwrap();
+    a.review_memory(grace, lab, id, sent(1), Verdict::Accept)
+        .await
+        .unwrap();
+    propose(2, "Use pnpm 9.").await.unwrap();
+
+    let queue = a.proposals(ada, lab).await.unwrap();
+    let [replacement] = queue.shown.as_slice() else {
+        panic!("{:?}", queue.shown)
+    };
+    assert_eq!(
+        (
+            replacement.proposed.version,
+            replacement.proposed.memory.fact.as_str()
+        ),
+        (3, "Use pnpm 9.")
+    );
+    let Standing::Waiting {
+        approved: Some(approved),
+    } = &replacement.standing
+    else {
+        panic!("{:?}", replacement.standing)
+    };
+    assert_eq!(
+        (approved.version, approved.memory.fact.as_str()),
+        (2, "Use pnpm.")
+    );
+    assert_eq!(a.proposal(grace, lab, id, 3).await.unwrap(), *replacement);
+    // The first proposal's address keeps its outcome, and says what waits now.
+    let first = a.proposal(ada, lab, id, 1).await.unwrap();
+    assert!(
+        matches!(first.standing, Standing::Reviewed { .. }),
+        "{:?}",
+        first.standing
+    );
+    assert_eq!(first.waiting, Some(3));
+
+    a.review_memory(ada, lab, id, sent(3), Verdict::Decline)
+        .await
+        .unwrap();
+    assert!(waiting(&a, grace, lab).await.is_empty());
+    let given = a.memories_since(tim, lab, 0).await.unwrap();
+    let [still] = given.items.as_slice() else {
+        panic!("{:?}", given.items)
+    };
+    assert_eq!(
+        (still.head.version, still.head.memory.fact.as_str()),
+        (2, "Use pnpm.")
+    );
+    let declined = a.proposal(grace, lab, id, 3).await.unwrap();
+    assert!(
+        matches!(
+            &declined.standing,
+            Standing::Reviewed { review, accepted: None } if review.outcome == Outcome::Declined
+        ),
+        "{:?}",
+        declined.standing
+    );
+    assert_eq!(a.proposal(ada, lab, id, 1).await.unwrap().waiting, None);
+
+    // Changed before its review: the queue holds the newest alone.
+    propose(3, "Use pnpm 10.").await.unwrap();
+    propose(4, "Use pnpm 10, always.").await.unwrap();
+    let moved = a.proposal(ada, lab, id, 4).await.unwrap();
+    assert_eq!(
+        (&moved.standing, moved.waiting),
+        (&Standing::Superseded, Some(5))
+    );
+    assert_eq!(moved.proposed.memory.fact, "Use pnpm 10.");
+    let queue = a.proposals(grace, lab).await.unwrap();
+    assert_eq!(
+        queue
+            .shown
+            .iter()
+            .map(|p| p.proposed.version)
+            .collect::<Vec<_>>(),
+        [5]
+    );
+    let before = memory_tally(&pool, lab).await;
+    let stale = a
+        .review_memory(grace, lab, id, sent(4), Verdict::Accept)
+        .await;
+    assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
+    assert_eq!(memory_tally(&pool, lab).await, before);
+
+    // Withdrawn before its review.
+    a.edit_memory(
+        linus,
+        lab,
+        id,
+        (5, RequestId::generate()),
+        MemoryEdit::Retire,
+    )
+    .await
+    .unwrap();
+    // Each version keeps what its proposer did to it: 4 was changed, 5
+    // withdrawn.
+    let unreviewed = [(4, Standing::Superseded), (5, Standing::Withdrawn)];
+    for (version, standing) in &unreviewed {
+        let old = a.proposal(ada, lab, id, *version).await.unwrap();
+        assert_eq!(
+            (&old.standing, old.waiting),
+            (standing, None),
+            "version {version}"
+        );
+    }
+    assert_eq!(
+        a.proposal(ada, lab, id, 6).await.unwrap_err(),
+        Error::NotFound,
+        "a retirement is no proposal"
+    );
+    assert!(waiting(&a, ada, lab).await.is_empty());
+    let before = memory_tally(&pool, lab).await;
+    for version in [5, 6] {
+        let late = a
+            .review_memory(ada, lab, id, sent(version), Verdict::Accept)
+            .await;
+        assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
+    }
+    assert_eq!(memory_tally(&pool, lab).await, before);
+
+    // Proposed again after the withdrawal: nothing is in force beside it.
+    propose(6, "Use pnpm 10.").await.unwrap();
+    let queue = a.proposals(ada, lab).await.unwrap();
+    let [again] = queue.shown.as_slice() else {
+        panic!("{:?}", queue.shown)
+    };
+    assert_eq!(
+        (again.proposed.version, &again.standing),
+        (7, &Standing::Waiting { approved: None })
+    );
+    for (version, standing) in &unreviewed {
+        let old = a.proposal(ada, lab, id, *version).await.unwrap();
+        assert_eq!(
+            (&old.standing, old.waiting),
+            (standing, Some(7)),
+            "version {version}"
+        );
+    }
+    // Nor does a later acceptance or withdrawal of the memory change it.
+    a.review_memory(grace, lab, id, sent(7), Verdict::Accept)
+        .await
+        .unwrap();
+    a.edit_memory(
+        linus,
+        lab,
+        id,
+        (8, RequestId::generate()),
+        MemoryEdit::Retire,
+    )
+    .await
+    .unwrap();
+    for (version, standing) in &unreviewed {
+        let old = a.proposal(ada, lab, id, *version).await.unwrap();
+        assert_eq!(
+            (&old.standing, old.waiting),
+            (standing, None),
+            "version {version}"
+        );
+    }
+    let accepted = a.proposal(ada, lab, id, 7).await.unwrap();
+    assert!(
+        matches!(
+            &accepted.standing,
+            Standing::Reviewed { review, accepted: Some(made) }
+                if review.outcome == Outcome::Accepted && made.version == 8
+        ),
+        "{:?}",
+        accepted.standing
+    );
+}
+
+/// Two reviewers deciding one version at once record one outcome. The
+/// second waits for the first and is then refused, whichever way each
+/// decided: nothing is written, given to the team or recorded twice.
+#[sqlx::test(migrations = "./migrations")]
+async fn review_by_two_at_once_records_one_outcome(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, tim]) = team(&pool).await;
+    for (first, second) in [
+        (Verdict::Accept, Verdict::Decline),
+        (Verdict::Decline, Verdict::Accept),
+    ] {
+        let id = MemoryId::generate();
+        a.write_memory(linus, lab, &proposed(id, 0, "Use pnpm."), Stale::Keep)
+            .await
+            .unwrap();
+        let before = memory_tally(&pool, lab).await;
+        let given = a.memories_since(tim, lab, 0).await.unwrap().items.len();
+        let accepts = first == Verdict::Accept;
+        // Ada holds the feed and waits on the memory; Grace waits behind her.
+        let mut held = a.scoped(Some(linus)).await.unwrap();
+        sqlx::query("SELECT id FROM memories WHERE id = $1 FOR UPDATE")
+            .bind(id.0)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        let (won, lost) = tokio::join!(
+            a.review_memory(ada, lab, id, (1, RequestId::generate()), first),
+            async {
+                blocked_on_lock(&pool, &mut held).await;
+                let (lost, ()) = tokio::join!(
+                    a.review_memory(grace, lab, id, (1, RequestId::generate()), second),
+                    async {
+                        blocked_waiters(&pool, &mut held, 2).await;
+                        held.rollback().await.unwrap();
+                    }
+                );
+                lost
+            }
+        );
+        let won = won.unwrap().review;
+        assert_eq!(won.reviewer, "ada");
+        assert_eq!(won.accepted, accepts.then_some(2));
+        assert_eq!(
+            lost.unwrap_err(),
+            Error::Conflict("That proposal was reviewed already: its outcome stands.".into())
+        );
+        let after = memory_tally(&pool, lab).await;
+        let made = i64::from(accepts);
+        assert_eq!(
+            [
+                after[0] - before[0],
+                after[1] - before[1],
+                after[2] - before[2],
+                after[3] - before[3]
+            ],
+            [made, made, 1, 1],
+            "one version and one publication if accepted, one review, one event"
+        );
+        assert_eq!(versions(&pool, id).await, 1 + made);
+        let now = a.memories_since(tim, lab, 0).await.unwrap().items.len();
+        assert_eq!(now, given + usize::from(accepts));
+        let kept = a.proposal(grace, lab, id, 1).await.unwrap();
+        assert!(
+            matches!(&kept.standing, Standing::Reviewed { review, .. } if *review == won),
+            "{:?}",
+            kept.standing
+        );
+    }
+    assert_eq!(logged(&pool, lab, "memory.accepted").await, 1);
+    assert_eq!(logged(&pool, lab, "memory.declined").await, 1);
+}
+
+/// A restricted workspace still shows what waits and what was decided, to
+/// whoever runs it and to nobody else; it takes no decision.
+#[sqlx::test(migrations = "./migrations")]
+async fn review_queue_is_read_while_the_workspace_takes_no_write(pool: PgPool) {
+    let (a, lab, [ada, grace, linus, _]) = team(&pool).await;
+    let [waits, decided] = [(); 2].map(|()| MemoryId::generate());
+    for id in [waits, decided] {
+        a.write_memory(linus, lab, &proposed(id, 0, "Use pnpm."), Stale::Keep)
+            .await
+            .unwrap();
+    }
+    a.review_memory(
+        ada,
+        lab,
+        decided,
+        (1, RequestId::generate()),
+        Verdict::Decline,
+    )
+    .await
+    .unwrap();
+    let restricted = Auth::new(pool.clone(), None, Arc::new(Restricted));
+    assert_eq!(waiting(&restricted, grace, lab).await, [waits]);
+    for (id, standing) in [(waits, true), (decided, false)] {
+        let opened = restricted.proposal(ada, lab, id, 1).await.unwrap();
+        assert_eq!(
+            matches!(opened.standing, Standing::Waiting { .. }),
+            standing
+        );
+    }
+    let queue = restricted.proposals(linus, lab).await;
+    assert!(matches!(queue, Err(Error::Forbidden(_))), "{queue:?}");
+    let before = memory_tally(&pool, lab).await;
+    for verdict in [Verdict::Accept, Verdict::Decline] {
+        assert_eq!(
+            restricted
+                .review_memory(grace, lab, waits, (1, RequestId::generate()), verdict)
+                .await
+                .unwrap_err(),
+            Error::Forbidden("restricted".into())
+        );
+    }
+    assert_eq!(memory_tally(&pool, lab).await, before);
+    assert_eq!(waiting(&restricted, ada, lab).await, [waits]);
+}
+
+/// The queue lists the longest waits, at most as many as a page lists, and
+/// counts every one: deciding the first lets the next one in.
+#[sqlx::test(migrations = "./migrations")]
+async fn review_queue_lists_the_longest_waits_and_counts_them_all(pool: PgPool) {
+    let (a, lab, [ada, _, linus, _]) = team(&pool).await;
+    let mut sent = Vec::with_capacity(LISTED + 1);
+    for _ in 0..=LISTED {
+        let id = MemoryId::generate();
+        a.write_memory(linus, lab, &proposed(id, 0, "Use pnpm."), Stale::Keep)
+            .await
+            .unwrap();
+        sent.push(id);
+    }
+    let queue = a.proposals(ada, lab).await.unwrap();
+    assert_eq!((queue.shown.len(), queue.total), (LISTED, LISTED + 1));
+    let listed: Vec<_> = queue.shown.iter().map(|p| p.id).collect();
+    assert_eq!(listed, sent[..LISTED]);
+    a.review_memory(
+        ada,
+        lab,
+        sent[0],
+        (1, RequestId::generate()),
+        Verdict::Decline,
+    )
+    .await
+    .unwrap();
+    let queue = a.proposals(ada, lab).await.unwrap();
+    assert_eq!((queue.shown.len(), queue.total), (LISTED, LISTED));
+    let listed: Vec<_> = queue.shown.iter().map(|p| p.id).collect();
+    assert_eq!(listed, sent[1..]);
 }

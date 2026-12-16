@@ -443,7 +443,7 @@ async fn deleting_an_account_deletes_the_workspaces_it_owns(pool: PgPool) {
     a.create_invite(ada, lab, Role::Member, None).await.unwrap();
     let grace_co = a.create_workspace(grace, "Grace Co").await.unwrap().id;
     assert!(matches!(
-        a.delete_account(ada, "delete", &std::collections::HashMap::new())
+        a.delete_account(ada, "", "delete", &std::collections::HashMap::new())
             .await,
         Err(Error::Invalid(_))
     ));
@@ -454,6 +454,7 @@ async fn deleting_an_account_deletes_the_workspaces_it_owns(pool: PgPool) {
 
     a.delete_account(
         ada,
+        "",
         "delete",
         &telmoni_auth::test_support::deletion_phrases(&a, ada).await,
     )
@@ -495,7 +496,10 @@ async fn deleting_an_account_needs_each_owned_workspaces_phrase(pool: PgPool) {
         with(&[(lab.id, "delete Lab"), (other.id, "delete OtherLab")]),
         with(&[(lab.id, "delete"), (other.id, "delete")]),
     ] {
-        let refused = a.delete_account(ada, "delete", &typed).await.unwrap_err();
+        let refused = a
+            .delete_account(ada, "", "delete", &typed)
+            .await
+            .unwrap_err();
         assert!(matches!(refused, Error::Invalid(_)), "{typed:?}");
     }
     assert_eq!(a.owned_workspaces(ada).await.unwrap().len(), 2);
@@ -503,7 +507,9 @@ async fn deleting_an_account_needs_each_owned_workspaces_phrase(pool: PgPool) {
     // A workspace made after the page was shown is named in no box.
     a.create_workspace(ada, "Later").await.unwrap();
     assert_eq!(
-        a.delete_account(ada, "delete", &shown).await.unwrap_err(),
+        a.delete_account(ada, "", "delete", &shown)
+            .await
+            .unwrap_err(),
         Error::Invalid(
             "Type \u{2068}delete Later\u{2069} to delete \u{2068}Later\u{2069} with your account."
                 .into()
@@ -516,7 +522,7 @@ async fn deleting_an_account_needs_each_owned_workspaces_phrase(pool: PgPool) {
     for phrase in typed.values_mut() {
         *phrase = format!("  {phrase} ");
     }
-    a.delete_account(ada, "", &typed).await.unwrap();
+    a.delete_account(ada, "", "", &typed).await.unwrap();
     assert!(a.owned_workspaces(ada).await.unwrap().is_empty());
 
     // A name's spaces, doubled or no-break, are typed as the page shows them.
@@ -527,17 +533,203 @@ async fn deleting_an_account_needs_each_owned_workspaces_phrase(pool: PgPool) {
         (wide.id, "delete Two Spaces"),
         (tight.id, " delete \u{a0} No   Break"),
     ]);
-    a.delete_account(cy, "", &typed).await.unwrap();
+    a.delete_account(cy, "", "", &typed).await.unwrap();
     assert!(a.owned_workspaces(cy).await.unwrap().is_empty());
 
     let bob = person(&pool, "bob").await;
     assert!(matches!(
-        a.delete_account(bob, "Delete", &HashMap::new()).await,
+        a.delete_account(bob, "", "Delete", &HashMap::new()).await,
         Err(Error::Invalid(_))
     ));
-    a.delete_account(bob, " delete ", &HashMap::new())
+    a.delete_account(bob, "", " delete ", &HashMap::new())
         .await
         .unwrap();
+}
+
+/// Where mail goes, deleting an account with a verified address takes the
+/// code mailed for it: one at a time, a minute apart, for fifteen minutes,
+/// and no more than ten wrong ones a day. An unverified address is deleted
+/// with its phrase alone, unless the deployment requires the code.
+#[sqlx::test(migrations = "./migrations")]
+async fn deleting_an_account_takes_the_code_mailed_for_it(pool: PgPool) {
+    use telmoni_auth::service::{DeletionCheck, DeletionCodes};
+    let a = auth(&pool).with_deletion_codes(DeletionCodes::WhenVerified);
+    let none = std::collections::HashMap::new();
+    let ada = person(&pool, "ada").await;
+    let to = "ada@example.com".to_owned();
+    assert_eq!(
+        a.deletion_check(ada).await.unwrap(),
+        DeletionCheck::Code {
+            email: to.clone(),
+            sent: false
+        }
+    );
+    assert_eq!(
+        a.delete_account(ada, "123456", "delete", &none).await,
+        Err(Error::Invalid(
+            "Send yourself a code, then type it here. A code works for 15 minutes.".to_owned()
+        ))
+    );
+    let first = a.new_deletion_code(ada).await.unwrap();
+    assert_eq!(first.to, to);
+    assert!(first.code.len() == 6 && first.code.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(
+        a.deletion_check(ada).await.unwrap(),
+        DeletionCheck::Code {
+            email: to.clone(),
+            sent: true
+        }
+    );
+    assert!(matches!(
+        a.new_deletion_code(ada).await,
+        Err(Error::Conflict(_))
+    ));
+    let wrong = if first.code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    for typed in ["", "12345", "abcdef"] {
+        assert_eq!(
+            a.delete_account(ada, typed, "delete", &none).await,
+            Err(Error::Invalid(
+                "Type the 6-digit code we emailed you.".to_owned()
+            )),
+            "{typed:?}"
+        );
+    }
+    assert_eq!(
+        a.delete_account(ada, wrong, "delete", &none).await,
+        Err(Error::Invalid(
+            "That code is not the one we emailed. Check it, or send a new one.".to_owned()
+        ))
+    );
+    let misses = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i32>("SELECT misses FROM deletion_codes WHERE person_id = $1")
+            .bind(ada.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        misses(pool.clone()).await,
+        1,
+        "only a wrong code is counted"
+    );
+
+    // A right code with a wrong phrase deletes nothing, and still works.
+    assert!(matches!(
+        a.delete_account(ada, &first.code, "remove", &none).await,
+        Err(Error::Invalid(_))
+    ));
+
+    // A minute on, a new code replaces it, and the misses carry over.
+    let age = |pool: PgPool, column: &'static str| async move {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE deletion_codes SET {column} = {column} - interval '1 minute 1 second' WHERE person_id = $1"
+        )))
+        .bind(ada.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    };
+    age(pool.clone(), "sent_at").await;
+    let second = a.new_deletion_code(ada).await.unwrap();
+    if second.code != first.code {
+        assert!(matches!(
+            a.delete_account(ada, &first.code, "delete", &none).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(misses(pool.clone()).await >= 1);
+
+    // Past its fifteen minutes it is refused, uncounted.
+    sqlx::query(
+        "UPDATE deletion_codes SET expires_at = now() - interval '1 second' WHERE person_id = $1",
+    )
+    .bind(ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = misses(pool.clone()).await;
+    assert_eq!(
+        a.delete_account(ada, &second.code, "delete", &none).await,
+        Err(Error::Invalid(
+            "That code has expired. Send a new one.".to_owned()
+        ))
+    );
+    assert_eq!(misses(pool.clone()).await, before);
+
+    // Ten wrong codes in a day refuse even the right one, and new ones.
+    age(pool.clone(), "sent_at").await;
+    let third = a.new_deletion_code(ada).await.unwrap();
+    let wrong = if third.code == "000000" {
+        "111111"
+    } else {
+        "000000"
+    };
+    while misses(pool.clone()).await < 10 {
+        assert!(matches!(
+            a.delete_account(ada, wrong, "delete", &none).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        a.delete_account(ada, &third.code, "delete", &none).await,
+        Err(Error::Forbidden(_))
+    ));
+    age(pool.clone(), "sent_at").await;
+    assert!(matches!(
+        a.new_deletion_code(ada).await,
+        Err(Error::Forbidden(_))
+    ));
+    // A day after the first wrong one, the count starts again.
+    sqlx::query(
+        "UPDATE deletion_codes SET counting_at = now() - interval '1 day' WHERE person_id = $1",
+    )
+    .bind(ada.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fourth = a.new_deletion_code(ada).await.unwrap();
+    assert_eq!(misses(pool.clone()).await, 0);
+    a.delete_account(ada, &format!(" {} ", fourth.code), "delete", &none)
+        .await
+        .unwrap();
+    assert!(a.deletion_check(ada).await.is_err(), "the account is gone");
+
+    // An address the provider did not verify: the phrase alone, unless the
+    // deployment requires a code.
+    let bob = person(&pool, "bob").await;
+    sqlx::query("UPDATE persons SET email_verified = false WHERE id = $1")
+        .bind(bob.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(a.deletion_check(bob).await.unwrap(), DeletionCheck::Phrase);
+    assert!(matches!(
+        a.new_deletion_code(bob).await,
+        Err(Error::Invalid(_))
+    ));
+    let strict = auth(&pool).with_deletion_codes(DeletionCodes::Required);
+    assert_eq!(
+        strict.deletion_check(bob).await.unwrap(),
+        DeletionCheck::Unavailable
+    );
+    for refused in [
+        strict.new_deletion_code(bob).await.map(|_| ()),
+        strict.delete_account(bob, "", "delete", &none).await,
+    ] {
+        assert!(matches!(refused, Err(Error::Forbidden(_))), "{refused:?}");
+    }
+    a.delete_account(bob, "", "delete", &none).await.unwrap();
+
+    // Without mail, nothing changes.
+    let cy = person(&pool, "cy").await;
+    assert_eq!(
+        auth(&pool).deletion_check(cy).await.unwrap(),
+        DeletionCheck::Phrase
+    );
 }
 
 // ── invitations sent to an address ──────────────────────────────────────────
@@ -757,6 +949,7 @@ async fn deleting_an_account_is_recorded_where_it_belonged(pool: PgPool) {
     let (a, lab, ada, _, linus) = lab(&pool).await;
     a.delete_account(
         linus,
+        "",
         "delete",
         &telmoni_auth::test_support::deletion_phrases(&a, linus).await,
     )
@@ -776,6 +969,7 @@ async fn deleting_an_account_records_the_invitations_it_ends(pool: PgPool) {
         .unwrap();
     a.delete_account(
         grace,
+        "",
         "delete",
         &telmoni_auth::test_support::deletion_phrases(&a, grace).await,
     )
@@ -1059,6 +1253,7 @@ async fn a_deletion_waits_out_a_write_without_a_deadlock(pool: PgPool) {
         async move {
             a.delete_account(
                 ada,
+                "",
                 "delete",
                 &telmoni_auth::test_support::deletion_phrases(&a, ada).await,
             )
@@ -1108,7 +1303,11 @@ async fn a_deletion_that_cannot_record_its_leaving_keeps_the_membership(pool: Pg
     .await
     .unwrap();
     let phrases = telmoni_auth::test_support::deletion_phrases(&a, grace).await;
-    assert!(a.delete_account(grace, "delete", &phrases).await.is_err());
+    assert!(
+        a.delete_account(grace, "", "delete", &phrases)
+            .await
+            .is_err()
+    );
     assert_eq!(*billing.deleting.lock().unwrap(), [grace], "billing first");
     assert!(a.workspace(grace, lab).await.is_ok(), "nothing went");
 }
@@ -1127,7 +1326,7 @@ async fn a_deletion_racing_its_workspaces_deletion_passes_it_over(pool: PgPool) 
         let a = a.clone();
         async move {
             let phrases = telmoni_auth::test_support::deletion_phrases(&a, grace).await;
-            a.delete_account(grace, "delete", &phrases).await
+            a.delete_account(grace, "", "delete", &phrases).await
         }
     });
     blocked_on_lock(&pool, &mut deleting).await;
@@ -1155,7 +1354,7 @@ async fn a_billing_refusal_keeps_the_memberships_it_would_end(pool: PgPool) {
         .unwrap();
     let phrases = telmoni_auth::test_support::deletion_phrases(&a, grace).await;
     assert_eq!(
-        a.delete_account(grace, "delete", &phrases).await,
+        a.delete_account(grace, "", "delete", &phrases).await,
         Err(Error::Internal)
     );
     assert!(a.workspace(grace, lab).await.is_ok());
@@ -1180,7 +1379,7 @@ async fn a_deletion_waiting_on_billing_holds_nothing_in_others_workspaces(pool: 
     let phrases = telmoni_auth::test_support::deletion_phrases(&a, grace).await;
     let leaving = tokio::spawn({
         let a = a.clone();
-        async move { a.delete_account(grace, "delete", &phrases).await }
+        async move { a.delete_account(grace, "", "delete", &phrases).await }
     });
     billing.teardown_started.as_ref().unwrap().notified().await;
     tokio::time::timeout(
@@ -1239,7 +1438,7 @@ async fn a_deletion_failing_after_billing_is_logged(pool: PgPool) {
     .unwrap();
     let phrases = telmoni_auth::test_support::deletion_phrases(&a, grace).await;
     assert_eq!(
-        a.delete_account(grace, "delete", &phrases).await,
+        a.delete_account(grace, "", "delete", &phrases).await,
         Err(Error::Internal)
     );
     assert_eq!(*billing.deleting.lock().unwrap(), [grace]);
@@ -1283,6 +1482,7 @@ async fn deleting_an_account_tells_billing_whose_it_was(pool: PgPool) {
     for (leaving, told) in [(grace, vec![grace]), (ada, vec![grace, ada])] {
         a.delete_account(
             leaving,
+            "",
             "delete",
             &telmoni_auth::test_support::deletion_phrases(&a, leaving).await,
         )
@@ -1304,6 +1504,7 @@ async fn a_billing_refusal_keeps_the_account_and_what_it_owns(pool: PgPool) {
     assert!(matches!(
         a.delete_account(
             ada,
+            "",
             "delete",
             &telmoni_auth::test_support::deletion_phrases(&a, ada).await
         )
@@ -1480,7 +1681,7 @@ async fn a_restricted_workspace_still_ends_access(pool: PgPool) {
         .unwrap();
     assert!(restricted.my_invites(invited).await.unwrap().is_empty());
     restricted
-        .delete_account(grace, "delete", &Default::default())
+        .delete_account(grace, "", "delete", &Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -1510,6 +1711,7 @@ async fn a_deleted_workspace_leaves_its_id_in_the_security_log(pool: PgPool) {
     a.delete_workspace(ada, lab, "delete Lab").await.unwrap();
     a.delete_account(
         ada,
+        "",
         "delete",
         &telmoni_auth::test_support::deletion_phrases(&a, ada).await,
     )
@@ -1672,7 +1874,7 @@ async fn accounts_in_each_others_workspaces_end_together(pool: PgPool) {
         let a = a.clone();
         async move {
             let phrases = telmoni_auth::test_support::deletion_phrases(&a, who).await;
-            a.delete_account(who, "delete", &phrases).await
+            a.delete_account(who, "", "delete", &phrases).await
         }
     };
     let (first, second) = tokio::join!(end(ada), end(grace));

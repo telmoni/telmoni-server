@@ -1,4 +1,5 @@
-//! Shared invitation content, sent through an installed transport or SMTP.
+//! Shared invitation and deletion-code content, sent through an installed
+//! transport or SMTP.
 
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -99,6 +100,14 @@ pub struct Invitation<'a> {
     pub valid_hours: i64,
 }
 
+/// What a code to confirm deleting an account says.
+pub struct DeletionCode<'a> {
+    pub to: &'a str,
+    pub code: &'a str,
+    /// How long the code works.
+    pub valid_minutes: i64,
+}
+
 impl Mailer {
     pub fn new(sender: Arc<dyn MailSender>) -> Self {
         Self { sender }
@@ -107,6 +116,11 @@ impl Mailer {
     /// Every transport sends the same invitation content.
     pub async fn send_invitation(&self, invitation: &Invitation<'_>) -> Result<(), MailError> {
         self.sender.send(&invitation_mail(invitation)).await
+    }
+
+    /// Every transport sends the same deletion code content.
+    pub async fn send_deletion_code(&self, code: &DeletionCode<'_>) -> Result<(), MailError> {
+        self.sender.send(&deletion_code_mail(code)).await
     }
 }
 
@@ -173,6 +187,22 @@ fn invitation_mail(invitation: &Invitation<'_>) -> Mail {
     Mail {
         to: invitation.to.to_owned(),
         subject: format!("Join {} on Telmoni", invitation.workspace),
+        text,
+    }
+}
+
+fn deletion_code_mail(code: &DeletionCode<'_>) -> Mail {
+    let text = format!(
+        "Your code to delete your Telmoni account is {code}.\n\n\
+         It works for {minutes} minutes. Deleting your account cannot be undone.\n\n\
+         If you didn't ask to delete your account, don't share this code, and \
+         sign out of all devices on the Privacy page of your settings.\n",
+        code = code.code,
+        minutes = code.valid_minutes,
+    );
+    Mail {
+        to: code.to.to_owned(),
+        subject: format!("{} is your code to delete your Telmoni account", code.code),
         text,
     }
 }
@@ -531,6 +561,25 @@ mod tests {
         assert_eq!(
             mail.text,
             "Owner invited you to join Example on Telmoni, as member.\n\nOpen this link to accept (it works once, for a week):\nhttps://example.com/invite/test-token\n\nIf you weren't expecting this, you can ignore it.\n"
+        );
+    }
+
+    /// Every transport sends these words; a change to them is made here.
+    #[test]
+    fn a_deletion_code_says_what_it_deletes_and_for_how_long() {
+        let mail = deletion_code_mail(&DeletionCode {
+            to: "owner@example.com",
+            code: "123456",
+            valid_minutes: 15,
+        });
+        assert_eq!(mail.to, "owner@example.com");
+        assert_eq!(
+            mail.subject,
+            "123456 is your code to delete your Telmoni account"
+        );
+        assert_eq!(
+            mail.text,
+            "Your code to delete your Telmoni account is 123456.\n\nIt works for 15 minutes. Deleting your account cannot be undone.\n\nIf you didn't ask to delete your account, don't share this code, and sign out of all devices on the Privacy page of your settings.\n"
         );
     }
 

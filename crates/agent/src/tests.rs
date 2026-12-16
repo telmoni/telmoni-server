@@ -753,7 +753,11 @@ async fn a_workers_slot_survives_account_deletion_without_identifying_the_author
     );
     tx.commit().await.unwrap();
     let phrases = telmoni_auth::test_support::deletion_phrases(&store.0, owner).await;
-    store.0.delete_account(owner, "", &phrases).await.unwrap();
+    store
+        .0
+        .delete_account(owner, "", "", &phrases)
+        .await
+        .unwrap();
     assert_eq!(records(&pool).await, (0, 0, 0));
     let status: (bool, i64) =
         sqlx::query_as("SELECT person_id IS NULL, app.agent_slots_in_use() FROM agent_slots")
@@ -1972,6 +1976,7 @@ async fn expired_history_and_account_deletion_remove_private_records(pool: PgPoo
     let auth = &agent.0.store.0;
     auth.delete_account(
         owner,
+        "",
         "delete",
         &telmoni_auth::test_support::deletion_phrases(auth, owner).await,
     )

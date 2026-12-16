@@ -360,6 +360,8 @@ fn synced(cx: &Cx, done: std::result::Result<impl Serialize, Error>) -> Result<R
 #[derive(Serialize)]
 struct Memories {
     memories: Vec<memory::View>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
     cursor: i64,
     more: bool,
 }
@@ -375,6 +377,7 @@ pub async fn memories(cx: &Cx) -> Result<Response> {
             .await?;
         Ok(Memories {
             memories: feed.items,
+            generation: feed.generation,
             cursor: feed.cursor,
             more: feed.more,
         })

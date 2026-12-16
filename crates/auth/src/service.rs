@@ -115,6 +115,44 @@ async fn revoke_each(provider: &dyn SignIn, sessions: Vec<String>) -> Vec<String
 /// workspace, else before each workspace's name ([`deletion_phrase`]).
 pub const DELETION_WORD: &str = "delete";
 
+/// When deleting an account takes a code mailed to its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeletionCodes {
+    /// No mail goes from here: the typed phrases alone.
+    Off,
+    /// Whenever the provider verified the account's address.
+    WhenVerified,
+    /// Always: an account without a verified address is not deleted here.
+    Required,
+}
+
+/// What deleting this account takes besides the typed phrases.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeletionCheck {
+    Phrase,
+    /// A code mailed to `email`; `sent` while one is live.
+    Code {
+        email: String,
+        sent: bool,
+    },
+    /// A code is required, and there is no verified address to mail it to.
+    Unavailable,
+}
+
+/// A deletion code to mail, shown nowhere else.
+pub struct DeletionCodeMail {
+    pub to: String,
+    pub code: String,
+}
+
+/// How long a deletion code works, in minutes; the migration holds the same.
+pub const DELETION_CODE_MINUTES: i64 = 15;
+
+const NO_VERIFIED_ADDRESS: &str = "Your account has no verified email address to send a code to, so it cannot be deleted here. Ask this deployment's operator to delete it.";
+const CODE_EXPIRED: &str = "That code has expired. Send a new one.";
+const TOO_MANY_CODES: &str =
+    "Too many wrong codes. Try again tomorrow, a day after the first wrong one.";
+
 /// What deleting a workspace named `name` asks its owner to type, on its own
 /// or with their account: each run of spaces as one, as a page shows it.
 #[must_use]
@@ -228,6 +266,9 @@ const MEMORY_PAGE: usize = 200;
 const EVALUATION_PAGE: usize = 100;
 /// The most memories, and records, a page lists.
 pub const LISTED: usize = 500;
+/// What only whoever runs a workspace does with its proposals, as a refusal
+/// words it.
+const REVIEWING: &str = "review what members propose for the team";
 
 /// How a change made from an older version than a memory's newest is taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,6 +289,21 @@ pub enum MemoryEdit {
         reason: Option<String>,
     },
     Retire,
+}
+
+/// What a reviewer decides about a proposal for the team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The team's agents are given it as proposed.
+    Accept,
+    /// The team's agents are given it in these words, kept beside the
+    /// proposal's.
+    Edit {
+        fact: String,
+        reason: Option<String>,
+    },
+    /// No agent but its author's is given it.
+    Decline,
 }
 
 /// A feed's place to read from: 0, its start, or later.
@@ -273,6 +329,7 @@ fn feed<T>(mut rows: Vec<(i64, T)>, since: i64, page: usize) -> Feed<T> {
         cursor: rows.last().map_or(since, |(place, _)| *place),
         items: rows.into_iter().map(|(_, item)| item).collect(),
         more,
+        generation: None,
     }
 }
 
@@ -441,6 +498,7 @@ pub struct Auth {
     /// builder can find the service already shared.
     billing: Option<Arc<dyn Billing>>,
     signups: bool,
+    deletion_codes: DeletionCodes,
 }
 
 struct Inner {
@@ -586,7 +644,15 @@ impl Auth {
             }),
             billing: None,
             signups: true,
+            deletion_codes: DeletionCodes::Off,
         }
+    }
+
+    /// When deleting an account takes a mailed code; `Off` unless mail goes.
+    #[must_use]
+    pub fn with_deletion_codes(mut self, codes: DeletionCodes) -> Self {
+        self.deletion_codes = codes;
+        self
     }
 
     /// Closed account sign-ups still admit existing people and invited addresses.
@@ -1822,15 +1888,118 @@ impl Auth {
         commit(tx, owned).await
     }
 
+    /// What deleting `person`'s account takes besides the typed phrases.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn deletion_check(&self, person: PersonId) -> Result<DeletionCheck, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        let check = self.deletion_check_in(&mut tx, person).await?;
+        commit(tx, check).await
+    }
+
+    async fn deletion_check_in(
+        &self,
+        tx: &mut Tx<'_>,
+        person: PersonId,
+    ) -> Result<DeletionCheck, Error> {
+        if self.deletion_codes == DeletionCodes::Off {
+            return Ok(DeletionCheck::Phrase);
+        }
+        let (email, verified) = store::founder_email(tx, person).await?;
+        Ok(match (email.filter(|_| verified), self.deletion_codes) {
+            (Some(email), _) => DeletionCheck::Code {
+                email,
+                sent: store::deletion_code_live(tx, person).await? == Some(true),
+            },
+            (None, DeletionCodes::Required) => DeletionCheck::Unavailable,
+            (None, _) => DeletionCheck::Phrase,
+        })
+    }
+
+    /// A new code for deleting `person`'s account, in place of any before
+    /// it, to mail to the address it is for.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn new_deletion_code(&self, person: PersonId) -> Result<DeletionCodeMail, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        let to = match self.deletion_check_in(&mut tx, person).await? {
+            DeletionCheck::Code { email, .. } => email,
+            DeletionCheck::Phrase => {
+                return Err(Error::Invalid(
+                    "Your account is deleted without a code.".to_owned(),
+                ));
+            }
+            DeletionCheck::Unavailable => {
+                return Err(Error::Forbidden(NO_VERIFIED_ADDRESS.to_owned()));
+            }
+        };
+        let code = session::new_deletion_code();
+        let hash = session::deletion_code_hash(person.0, &code);
+        match store::put_deletion_code(&mut tx, person, &hash).await? {
+            store::CodePut::Kept => commit(tx, DeletionCodeMail { to, code }).await,
+            store::CodePut::TooSoon => Err(Error::Conflict(
+                "A code went less than a minute ago. Wait a minute to send another.".to_owned(),
+            )),
+            store::CodePut::Spent => Err(Error::Forbidden(TOO_MANY_CODES.to_owned())),
+        }
+    }
+
+    /// Whether `typed` is the code deleting `person`'s account takes, when it
+    /// takes one. A wrong code is counted, whatever the deletion does next.
+    async fn confirm_deletion_code(&self, person: PersonId, typed: &str) -> Result<(), Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        match self.deletion_check_in(&mut tx, person).await? {
+            DeletionCheck::Phrase => return commit(tx, ()).await,
+            DeletionCheck::Unavailable => {
+                return Err(Error::Forbidden(NO_VERIFIED_ADDRESS.to_owned()));
+            }
+            DeletionCheck::Code { sent: false, .. } => {
+                let expired = store::deletion_code_live(&mut tx, person).await?.is_some();
+                return Err(Error::Invalid(if expired {
+                    CODE_EXPIRED.to_owned()
+                } else {
+                    "Send yourself a code, then type it here. A code works for 15 minutes."
+                        .to_owned()
+                }));
+            }
+            DeletionCheck::Code { sent: true, .. } => {}
+        }
+        let Some(code) = session::deletion_code(typed) else {
+            return Err(Error::Invalid(
+                "Type the 6-digit code we emailed you.".to_owned(),
+            ));
+        };
+        let hash = session::deletion_code_hash(person.0, &code);
+        let check = store::check_deletion_code(&mut tx, person, &hash).await?;
+        commit(tx, ()).await?;
+        match check {
+            store::CodeCheck::Right => Ok(()),
+            store::CodeCheck::Wrong => {
+                tracing::info!(
+                    target: "telmoni_security",
+                    event = "account.deletion_code_wrong",
+                    person_id = %person,
+                    "a wrong account deletion code"
+                );
+                Err(Error::Invalid(
+                    "That code is not the one we emailed. Check it, or send a new one.".to_owned(),
+                ))
+            }
+            store::CodeCheck::Missing => Err(Error::Invalid(CODE_EXPIRED.to_owned())),
+            store::CodeCheck::Spent => Err(Error::Forbidden(TOO_MANY_CODES.to_owned())),
+        }
+    }
+
     /// Delete the account and every workspace it owns, once `typed` holds
-    /// each one's `delete <name>` (`confirm` is `delete` for none).
+    /// each one's `delete <name>` (`confirm` is `delete` for none), and
+    /// `code` is the one mailed for it, when it takes one.
     #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
     pub async fn delete_account(
         &self,
         person: PersonId,
+        code: &str,
         confirm: &str,
         typed: &HashMap<WorkspaceId, String>,
     ) -> Result<(), Error> {
+        self.confirm_deletion_code(person, code).await?;
         // Its billing calls wait their turn with every other, before any
         // connection is taken.
         let _slot = self
@@ -2051,6 +2220,14 @@ impl Auth {
                 }
                 let retired = change.memory.state == memory::State::Retired
                     && head.state != memory::State::Retired;
+                // A team memory accepted before: its retirement reaches the
+                // team, as its acceptance did.
+                if retired
+                    && head.published
+                    && !store::publish_memory(&mut tx, workspace, change.id, version).await?
+                {
+                    return Err(Error::NotFound);
+                }
                 let action = if retired {
                     AuditAction::MemoryRetired
                 } else {
@@ -2130,6 +2307,10 @@ impl Auth {
             MemoryEdit::Words { fact, reason } => {
                 memory.fact = fact;
                 memory.reason = reason;
+                // New words for the team are a new proposal.
+                if audience == memory::Audience::Team {
+                    memory.state = memory::State::Proposed;
+                }
             }
             MemoryEdit::Retire => memory.state = memory::State::Retired,
         }
@@ -2145,6 +2326,196 @@ impl Auth {
             .await
     }
 
+    /// Review a member's proposal for the team, its version `version`, once:
+    /// sent again after a lost reply, it answers what it came to the first
+    /// time. Accepted, the team's agents are given it, in the words accepted,
+    /// with who proposed and who reviewed it; declined, no agent but its
+    /// author's is. Whoever runs the workspace reviews, as the transaction
+    /// that records the outcome finds them, and a restricted workspace takes
+    /// no review. A proposal reviewed or changed since is refused.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, memory_id = %id))]
+    pub async fn review_memory(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        id: MemoryId,
+        (version, request): (i64, RequestId),
+        verdict: Verdict,
+    ) -> Result<memory::Reviewed, Error> {
+        let mut tx = self.sync_write(person, workspace).await?;
+        let role = store::workspace(&mut tx, person, workspace).await?.role;
+        if !can(role, Action::ReviewMemories) {
+            return Err(Action::ReviewMemories.refusal(REVIEWING));
+        }
+        if version < 1 {
+            return Err(Error::Invalid("A proposal version starts at one.".into()));
+        }
+        let proposal = store::lock_team_memory(&mut tx, workspace, id)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let outcome = match verdict {
+            Verdict::Decline => memory::Outcome::Declined,
+            Verdict::Accept | Verdict::Edit { .. } => memory::Outcome::Accepted,
+        };
+        let edit = match &verdict {
+            Verdict::Edit { fact, reason } => Some((fact.as_str(), reason.as_deref())),
+            _ => None,
+        };
+        let edited = edit.is_some();
+        let reviews =
+            store::memory_reviews(&mut tx, workspace, id, (version, request), edit).await?;
+        if let Some((_, review, same)) = reviews.iter().find(|(sent, _, _)| *sent == request) {
+            if !same || (review.proposal, review.outcome) != (version, outcome) {
+                return Err(Error::Conflict(
+                    "That review request was already used differently.".into(),
+                ));
+            }
+            let review = review.clone();
+            return commit(
+                tx,
+                memory::Reviewed {
+                    review,
+                    replayed: true,
+                },
+            )
+            .await;
+        }
+        if !reviews.is_empty() {
+            return Err(Error::Conflict(
+                "That proposal was reviewed already: its outcome stands.".into(),
+            ));
+        }
+        if proposal.version != version || proposal.memory.state != memory::State::Proposed {
+            return Err(Error::Conflict(
+                "That proposal changed since: review what it says now.".into(),
+            ));
+        }
+        let (review, action) = match verdict {
+            Verdict::Decline => {
+                // Its author's machines learn of it; nobody else's.
+                if !store::advance_memory(&mut tx, workspace, id, version).await? {
+                    return Err(Error::NotFound);
+                }
+                let review = store::insert_memory_review(
+                    &mut tx,
+                    workspace,
+                    id,
+                    (version, request),
+                    None,
+                    false,
+                )
+                .await?;
+                (review, AuditAction::MemoryDeclined)
+            }
+            Verdict::Accept | Verdict::Edit { .. } => {
+                let mut accepted = proposal.memory;
+                accepted.state = memory::State::Active;
+                if let Verdict::Edit { fact, reason } = verdict {
+                    accepted.fact = fact;
+                    accepted.reason = reason;
+                    accepted.source = memory::Source::Developer;
+                }
+                accepted.check(memory::Audience::Team)?;
+                let made = version + 1;
+                store::insert_memory_version(
+                    &mut tx,
+                    workspace,
+                    id,
+                    (made, version),
+                    request,
+                    &accepted,
+                )
+                .await?;
+                if !store::advance_memory(&mut tx, workspace, id, made).await? {
+                    return Err(Error::NotFound);
+                }
+                let review = store::insert_memory_review(
+                    &mut tx,
+                    workspace,
+                    id,
+                    (version, request),
+                    Some(made),
+                    edited,
+                )
+                .await?;
+                if !store::publish_memory(&mut tx, workspace, id, made).await? {
+                    return Err(Error::NotFound);
+                }
+                (review, AuditAction::MemoryAccepted)
+            }
+        };
+        let detail = match review.accepted {
+            Some(made) => format!("{id}, version {version}, accepted as version {made}"),
+            None => format!("{id}, version {version}"),
+        };
+        store::audit(&mut tx, workspace, action, &detail).await?;
+        let reviewed = commit(
+            tx,
+            memory::Reviewed {
+                review,
+                replayed: false,
+            },
+        )
+        .await?;
+        tracing::info!(
+            event = action.as_str(),
+            workspace_id = %workspace,
+            memory_id = %id,
+            version,
+            accepted = reviewed.review.accepted,
+            "memory reviewed"
+        );
+        Ok(reviewed)
+    }
+
+    /// The proposals for the team that wait for review there, the longest
+    /// wait first: at most [`LISTED`], and how many wait. Whoever runs the
+    /// workspace reads them, as they review them; nobody else has a queue.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn proposals(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+    ) -> Result<Matches<memory::Proposal>, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        workspace_allowing(
+            &mut tx,
+            person,
+            workspace,
+            Action::ReviewMemories,
+            REVIEWING,
+        )
+        .await?;
+        let waiting = store::waiting_proposals(&mut tx, workspace, LISTED as i64).await?;
+        commit(tx, waiting).await
+    }
+
+    /// One proposal for the team, its version `version` and never a later
+    /// one, as whoever runs the workspace reads it: waiting, reviewed, or
+    /// changed or withdrawn by its proposer first.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, memory_id = %id))]
+    pub async fn proposal(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+        id: MemoryId,
+        version: i64,
+    ) -> Result<memory::Proposal, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        workspace_allowing(
+            &mut tx,
+            person,
+            workspace,
+            Action::ReviewMemories,
+            REVIEWING,
+        )
+        .await?;
+        let proposal = store::proposal(&mut tx, workspace, id, version)
+            .await?
+            .ok_or(Error::NotFound)?;
+        commit(tx, proposal).await
+    }
+
     /// The person's memories there changed after the feed's place `since`,
     /// oldest change first: a page of them, and where to read on from.
     #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
@@ -2155,9 +2526,22 @@ impl Auth {
         since: i64,
     ) -> Result<Feed<memory::View>, Error> {
         let mut tx = self.sync_read(person, workspace).await?;
+        let generation = store::memory_generation(&mut tx, workspace).await?;
         let page =
             store::memories_since(&mut tx, workspace, from(since)?, ask(MEMORY_PAGE)).await?;
-        commit(tx, feed(page, since, MEMORY_PAGE)).await
+        if generation != store::memory_generation(&mut tx, workspace).await? {
+            return Err(Error::Conflict(
+                "The memory feed changed. Read it again.".into(),
+            ));
+        }
+        commit(
+            tx,
+            Feed {
+                generation,
+                ..feed(page, since, MEMORY_PAGE)
+            },
+        )
+        .await
     }
 
     /// The person's memories there, last changed first: at most [`LISTED`],

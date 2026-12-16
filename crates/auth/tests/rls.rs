@@ -3,12 +3,12 @@
 //! database itself.
 
 use sqlx::{PgPool, Postgres, Transaction};
-use telmoni_auth::service::{SIGN_IN_ATTEMPT_MINUTES, Stale};
+use telmoni_auth::service::{SIGN_IN_ATTEMPT_MINUTES, Stale, Verdict};
 use telmoni_auth::test_support::{
     auth, blocked_on_lock, evaluated, join, lock_person, person, remembered, session,
 };
 use telmoni_types::{
-    Error, MemoryId, PersonId, Role, TokenHash, WorkspaceId,
+    Error, MemoryId, PersonId, RequestId, Role, TokenHash, WorkspaceId,
     memory::{Audience, State},
 };
 
@@ -212,6 +212,48 @@ async fn sessions_are_their_persons_own(pool: PgPool) {
         affected(
             &mut tx,
             &format!("INSERT INTO sessions (token_hash, person_id, expires_at) VALUES ('\\x08', '{}', now())", w.ada)
+        )
+        .await
+        .is_err()
+    );
+}
+
+/// A deletion code is its person's alone: another's is neither seen, spent,
+/// replaced, nor planted in their name, even by someone sharing a workspace.
+#[sqlx::test(migrations = "./migrations")]
+async fn deletion_codes_are_their_persons_own(pool: PgPool) {
+    use telmoni_auth::service::DeletionCodes;
+    let w = world(&pool).await;
+    auth(&pool)
+        .with_deletion_codes(DeletionCodes::WhenVerified)
+        .new_deletion_code(w.ada)
+        .await
+        .unwrap();
+    let mut tx = acting_as(&pool, Some(w.grace)).await;
+    assert_eq!(count(&mut tx, "deletion_codes").await, 0);
+    for sql in [
+        "DELETE FROM deletion_codes".to_owned(),
+        "UPDATE deletion_codes SET misses = 0, code_hash = '\\x00'".to_owned(),
+    ] {
+        assert_eq!(affected(&mut tx, &sql).await.unwrap(), 0, "{sql}");
+    }
+    assert!(
+        affected(
+            &mut tx,
+            &format!(
+                "INSERT INTO deletion_codes (person_id, code_hash, expires_at) VALUES ('{}', sha256('x'), now())",
+                w.linus
+            )
+        )
+        .await
+        .is_err()
+    );
+    // Nor is one handed to someone else.
+    let mut own = acting_as(&pool, Some(w.ada)).await;
+    assert!(
+        affected(
+            &mut own,
+            "UPDATE deletion_codes SET person_id = gen_random_uuid()"
         )
         .await
         .is_err()
@@ -900,6 +942,7 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
             "hold_device_misses",
             "hold_inviter",
             "hold_manager",
+            "invalidate_memory_feed",
             "is_member",
             "join_by",
             "live_session",
@@ -959,6 +1002,7 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
         "app.person_lock(uuid)",
         "app.poll_device_sign_in(bytea,bytea,text)",
         "app.prune_agent()",
+        "app.publish_memory(uuid,uuid,bigint)",
         "app.role_in(uuid)",
         "app.runs(uuid,uuid)",
         "app.save_login_attempt(text,text,text)",
@@ -1327,8 +1371,9 @@ async fn invitations_require_admission(pool: PgPool) {
 // ── what machines share: memories and evaluations ───────────────────────────
 
 /// A memory is its author's alone: their other machines read it, and no other
-/// member, the owner included, reads or changes it, even by raw SQL; an
-/// outsider is not told the workspace is there.
+/// member, the owner included, reads or changes it, even by raw SQL; whoever
+/// runs the workspace reads a proposal for the team, to review it, and no
+/// agent of theirs is given it. An outsider is not told the workspace is there.
 #[sqlx::test(migrations = "./migrations")]
 async fn a_memory_is_its_authors_alone(pool: PgPool) {
     let w = world(&pool).await;
@@ -1354,8 +1399,15 @@ async fn a_memory_is_its_authors_alone(pool: PgPool) {
         assert!(read.items.is_empty(), "{peer}");
         assert_eq!(read.cursor, 0);
         let mut tx = acting_as(&pool, Some(peer)).await;
-        for table in ["memories", "memory_versions"] {
-            assert_eq!(count(&mut tx, table).await, 0, "{table}");
+        for (table, personal) in [
+            ("memories", format!("memories WHERE id = '{id}'")),
+            (
+                "memory_versions",
+                format!("memory_versions WHERE memory_id = '{id}'"),
+            ),
+        ] {
+            assert_eq!(count(&mut tx, table).await, 1, "{table}: the proposal");
+            assert_eq!(count(&mut tx, &personal).await, 0, "{table}");
         }
         for (what, sql) in [
             (
@@ -1411,6 +1463,189 @@ async fn a_memory_is_its_authors_alone(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(versions, 2, "no one else's write was kept");
+}
+
+/// Nothing reaches the team unreviewed, even by raw SQL: no member publishes
+/// a proposal or sets what the team is given, and only whoever runs the
+/// workspace records a review. Once accepted, another member reads the
+/// accepted version alone, never the proposal's words; an outsider, nothing.
+#[sqlx::test(migrations = "./migrations")]
+async fn nothing_reaches_the_team_unreviewed(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let tim = person(&pool, "tim").await;
+    join(&pool, w.workspace, tim, Role::Member).await;
+    let (ws, id) = (w.workspace, MemoryId::generate());
+    let mut proposal = remembered(id, 0, "Migrations edit the creating file.");
+    proposal.audience = Audience::Team;
+    proposal.memory.state = State::Proposed;
+    a.write_memory(w.linus, ws, &proposal, Stale::Keep)
+        .await
+        .unwrap();
+    for who in [w.linus, w.grace, w.ada, tim] {
+        let mut tx = acting_as(&pool, Some(who)).await;
+        let published: bool = sqlx::query_scalar("SELECT app.publish_memory($1, $2, 1)")
+            .bind(ws.0)
+            .bind(id.0)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert!(!published, "{who}");
+        let set = affected(
+            &mut tx,
+            &format!("UPDATE team_memories SET accepted = 1, seq = 1 WHERE memory_id = '{id}'"),
+        )
+        .await;
+        assert!(set.is_err(), "{who}: {set:?}");
+    }
+    for who in [w.linus, tim] {
+        let mut tx = acting_as(&pool, Some(who)).await;
+        let reviewed = affected(
+            &mut tx,
+            &format!(
+                "INSERT INTO memory_reviews (workspace_id, memory_id, version, request_id,
+                     outcome, accepted, reviewer_id, reviewer_label)
+                 VALUES ('{ws}', '{id}', 1, gen_random_uuid(), 'accepted', 2, '{who}', 'x')"
+            ),
+        )
+        .await;
+        assert!(reviewed.is_err(), "{who}: {reviewed:?}");
+    }
+    let mut tx = acting_as(&pool, Some(tim)).await;
+    for table in [
+        "memories",
+        "team_memories",
+        "memory_versions",
+        "memory_reviews",
+    ] {
+        assert_eq!(count(&mut tx, table).await, 0, "{table} before review");
+    }
+    drop(tx);
+    a.review_memory(
+        w.grace,
+        ws,
+        id,
+        (1, RequestId::generate()),
+        Verdict::Edit {
+            fact: "Migrations edit the file that created the table.".into(),
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut tx = acting_as(&pool, Some(tim)).await;
+    assert_eq!(count(&mut tx, "memories").await, 0);
+    for table in ["team_memories", "memory_versions", "memory_reviews"] {
+        assert_eq!(count(&mut tx, table).await, 1, "{table} once accepted");
+    }
+    let proposed = count(
+        &mut tx,
+        "memory_versions WHERE fact = 'Migrations edit the creating file.'",
+    )
+    .await;
+    assert_eq!(
+        proposed, 0,
+        "the proposal's words stay with its author and reviewers"
+    );
+    let mut tx = acting_as(&pool, Some(w.mallory)).await;
+    for table in [
+        "memories",
+        "team_memories",
+        "memory_versions",
+        "memory_reviews",
+    ] {
+        assert_eq!(count(&mut tx, table).await, 0, "{table} for an outsider");
+    }
+}
+
+/// What waits for review, and what was declined, is read by its proposer and
+/// whoever runs the workspace alone, even by raw SQL: another member reads no
+/// row of either, and of new words that wait for an accepted memory only the
+/// version accepted; an outsider reads nothing. Nobody else records an
+/// outcome for what waits.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_proposal_and_its_decline_are_read_by_proposer_and_reviewers_alone(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let tim = person(&pool, "tim").await;
+    join(&pool, w.workspace, tim, Role::Member).await;
+    let ws = w.workspace;
+    let [declined, replaced] = [(); 2].map(|()| MemoryId::generate());
+    let proposal = |id, base, fact: &str| {
+        let mut change = remembered(id, base, fact);
+        change.audience = Audience::Team;
+        change.memory.state = State::Proposed;
+        change
+    };
+    for (id, fact) in [(declined, "Use npm."), (replaced, "Use pnpm.")] {
+        a.write_memory(w.linus, ws, &proposal(id, 0, fact), Stale::Keep)
+            .await
+            .unwrap();
+    }
+    let sent = || (1, RequestId::generate());
+    a.review_memory(w.grace, ws, declined, sent(), Verdict::Decline)
+        .await
+        .unwrap();
+    a.review_memory(w.ada, ws, replaced, sent(), Verdict::Accept)
+        .await
+        .unwrap();
+    a.write_memory(
+        w.linus,
+        ws,
+        &proposal(replaced, 2, "Use pnpm 9."),
+        Stale::Keep,
+    )
+    .await
+    .unwrap();
+
+    // A team memory whose newest version is proposed and not reviewed.
+    let waiting = "memories m
+        JOIN memory_versions v ON v.workspace_id = m.workspace_id AND v.memory_id = m.id
+         AND v.version = m.version
+        WHERE m.audience = 'team' AND v.state = 'proposed' AND NOT EXISTS (
+            SELECT 1 FROM memory_reviews r
+            WHERE r.workspace_id = m.workspace_id AND r.memory_id = m.id
+              AND r.version = m.version)";
+    for (who, read) in [
+        (w.linus, [2, 4, 2, 1, 1]),
+        (w.grace, [2, 4, 2, 1, 1]),
+        (w.ada, [2, 4, 2, 1, 1]),
+        (tim, [0, 1, 1, 0, 0]),
+        (w.mallory, [0, 0, 0, 0, 0]),
+    ] {
+        let mut tx = acting_as(&pool, Some(who)).await;
+        let mut counted = [0; 5];
+        for (n, rows) in [
+            "memories",
+            "memory_versions",
+            "memory_reviews",
+            "memory_reviews WHERE outcome = 'declined'",
+            waiting,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            counted[n] = count(&mut tx, rows).await;
+        }
+        assert_eq!(counted, read, "{who}");
+    }
+    let mut tx = acting_as(&pool, Some(tim)).await;
+    let unapproved = count(&mut tx, "memory_versions WHERE state <> 'active'").await;
+    assert_eq!(unapproved, 0, "a teammate reads the accepted version alone");
+    drop(tx);
+    for who in [w.linus, tim, w.mallory] {
+        let mut tx = acting_as(&pool, Some(who)).await;
+        let reviewed = affected(
+            &mut tx,
+            &format!(
+                "INSERT INTO memory_reviews (workspace_id, memory_id, version, request_id,
+                     outcome, reviewer_id, reviewer_label)
+                 VALUES ('{ws}', '{replaced}', 3, gen_random_uuid(), 'declined', '{who}', 'x')"
+            ),
+        )
+        .await;
+        assert!(reviewed.is_err(), "{who}: {reviewed:?}");
+    }
 }
 
 /// A machine that last read before a memory was retired learns of it on its
@@ -1558,7 +1793,7 @@ async fn a_removal_waits_for_the_members_write(pool: PgPool) {
 async fn what_machines_share_is_kept_as_written(pool: PgPool) {
     let mut tx = acting_as(&pool, None).await;
     let open: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM unnest(ARRAY['memories', 'memory_versions', 'evaluations',
+        "SELECT name FROM unnest(ARRAY['memories', 'memory_versions', 'memory_reviews', 'team_memories', 'evaluations',
                                        'evaluation_runs']) AS name
          WHERE NOT row_security_active(name::regclass) ORDER BY name",
     )
@@ -1568,6 +1803,8 @@ async fn what_machines_share_is_kept_as_written(pool: PgPool) {
     assert!(open.is_empty(), "missing row security: {open:?}");
     let granted: Vec<String> = sqlx::query_scalar(
         "SELECT t || ' ' || p FROM (VALUES
+             ('team_memories','UPDATE'), ('team_memories','DELETE'), ('team_memories','INSERT'),
+             ('memory_reviews','UPDATE'), ('memory_reviews','DELETE'),
              ('memories', 'DELETE'), ('memory_versions', 'UPDATE'), ('memory_versions', 'DELETE'),
              ('evaluations', 'UPDATE'), ('evaluations', 'DELETE'), ('evaluation_runs', 'UPDATE'),
              ('evaluation_runs', 'DELETE')) v(t, p)

@@ -161,6 +161,7 @@ async fn recipient_allowance_spans_senders_and_survives_account_deletion(pool: P
             .unwrap();
         a.delete_account(
             sender,
+            "",
             "delete",
             &telmoni_auth::test_support::deletion_phrases(&a, sender).await,
         )

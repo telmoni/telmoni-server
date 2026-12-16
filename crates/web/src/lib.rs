@@ -316,11 +316,7 @@ fn checked_base_url(value: &str) -> anyhow::Result<BaseUrl> {
 
 /// Assemble the backend with `parts` and serve until stopped, on `HOST` and
 /// `PORT` (default 127.0.0.1:3000).
-async fn serve(
-    settings: Settings,
-    mut parts: Parts,
-    build: Option<&Migrator>,
-) -> anyhow::Result<()> {
+async fn serve(settings: Settings, parts: Parts, build: Option<&Migrator>) -> anyhow::Result<()> {
     let Settings {
         addresses,
         base,
@@ -335,7 +331,8 @@ async fn serve(
             "LOCATION_HEADERS is set but TRUSTED_PROXY_HOPS is 0: no proxy is trusted to set them"
         );
     }
-    let mail = Mail(parts.mail.take().map(Mailer::new));
+    // Auth reads it too: whether deleting an account takes a mailed code.
+    let mail = Mail(parts.mail.clone().map(Mailer::new));
     if mail.0.is_some() {
         tracing::info!(
             event = "server.mail_ready",

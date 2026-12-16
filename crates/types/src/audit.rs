@@ -19,6 +19,9 @@ names! {
         MemoryCreated = "memory.created",
         MemoryChanged = "memory.changed",
         MemoryRetired = "memory.retired",
+        /// A proposal for the team, accepted as it was or as its reviewer edited it.
+        MemoryAccepted = "memory.accepted",
+        MemoryDeclined = "memory.declined",
         EvaluationRecorded = "evaluation.recorded",
     }
 }

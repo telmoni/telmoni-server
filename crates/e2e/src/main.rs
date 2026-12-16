@@ -21,13 +21,24 @@ use anyhow::{Result, bail, ensure};
 use cdp::{Browser, CTRL, Page};
 use serde_json::json;
 
-/// The app, without a trailing slash, so a path joins it cleanly.
-static BASE: LazyLock<String> = LazyLock::new(|| {
-    std::env::var("E2E_BASE_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:3000".to_owned())
+/// The app.
+static BASE: LazyLock<String> = LazyLock::new(|| origin("E2E_BASE_URL", "http://127.0.0.1:3000"));
+/// Where sent mail is caught: Mailpit, or anything answering its search API.
+static MAIL: LazyLock<String> = LazyLock::new(|| origin("E2E_MAIL_URL", "http://127.0.0.1:8025"));
+
+/// The setting `name`, else `default`, without a trailing slash, so a path
+/// joins it cleanly.
+fn origin(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .unwrap_or_else(|_| default.to_owned())
         .trim_end_matches('/')
         .to_owned()
-});
+}
+
+/// The caught mail that `query`, already URL-encoded, finds, newest first.
+fn mail_search(query: &str) -> String {
+    format!("{}/api/v1/search?query={query}", MAIL.as_str())
+}
 
 const ADA: &str = "ada@example.com";
 const GRACE: &str = "grace@example.com";
@@ -117,8 +128,51 @@ async fn wait_saved(page: &Page<'_>) -> Result<()> {
     page.wait_for(SAVED, "the change saved").await
 }
 
-/// On the privacy page, delete the signed-in account, and see the session end.
-async fn delete_account(page: &Page<'_>) -> Result<()> {
+/// Where the privacy page's deletion takes a mailed code, send one, read it
+/// from the caught mail and come back: only then does the page list what the
+/// deletion takes. `None` where it takes no code.
+async fn deletion_code(page: &Page<'_>) -> Result<Option<String>> {
+    if !page.exists("form:has(input[value=send_code])").await? {
+        return Ok(None);
+    }
+    let to = page
+        .string("document.querySelector('form:has(input[value=send_code]) bdi').innerText")
+        .await?;
+    page.click_button("Email me a code").await?;
+    page.wait_for(
+        "document.body.innerText.includes('We emailed you a code')",
+        "the deletion code mailed",
+    )
+    .await?;
+    page.goto(&mail_search(&format!(
+        "subject%3A%22code%20to%20delete%22%20to%3A{}",
+        to.replace('@', "%40")
+    )))
+    .await?;
+    let code = page
+        .string("JSON.parse(document.body.innerText).messages[0]?.Subject.slice(0, 6) ?? ''")
+        .await?;
+    ensure!(
+        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+        "the caught mail should hold the deletion code"
+    );
+    page.goto(&at("/settings/privacy")).await?;
+    Ok(Some(code))
+}
+
+/// Type the deletion's `code`, where it takes one: a refused deletion's page
+/// never shows it again.
+async fn type_code(page: &Page<'_>, code: Option<&str>) -> Result<()> {
+    if let Some(code) = code {
+        page.fill("input[name=code]", code).await?;
+    }
+    Ok(())
+}
+
+/// On the privacy page, with [`deletion_code`]'s code, delete the signed-in
+/// account, and see the session end.
+async fn delete_account(page: &Page<'_>, code: Option<&str>) -> Result<()> {
+    type_code(page, code).await?;
     if page.exists("input[name=confirm]").await? {
         page.fill("input[name=confirm]", "delete").await?;
     }
@@ -413,6 +467,111 @@ async fn scenario_workspace(page: &Page<'_>, name: &str) -> Result<String> {
     new_workspace(page, name).await
 }
 
+/// Use the same local device approval and uploads as a machine. The temporary
+/// CLI session ends before either member inspects the result.
+async fn share_from_machine(page: &Page<'_>, workspace: &str) -> Result<()> {
+    page.goto(&at("/device")).await?;
+    let started = page
+        .eval("fetch('/cli/v1/device', {method:'POST', credentials:'omit'}).then(r => r.json())")
+        .await?;
+    let Some(code) = started["user_code"].as_str() else {
+        bail!("local device sign-in did not start");
+    };
+    page.fill("input[name=code]", code).await?;
+    page.click_button("Continue").await?;
+    page.wait_for_element("[data-user-code]", "the requested code")
+        .await?;
+    ensure!(
+        page.string("document.querySelector('[data-user-code]').textContent.trim()")
+            .await?
+            == code,
+        "the sign-in request matches the local machine"
+    );
+    page.click_button("Sign in the CLI").await?;
+    page.wait_for(
+        "document.body.innerText.includes('Approved:')",
+        "the sign-in approval",
+    )
+    .await?;
+    let uploaded = page
+        .is(&format!(
+            r#"(async () => {{
+        const root = '/cli/v1';
+        const post = (path, body, headers = {{}}) => fetch(root + path, {{
+            method: 'POST', credentials: 'omit', redirect: 'error',
+            headers: {{'Content-Type': 'application/json', ...headers}},
+            body: JSON.stringify(body)
+        }});
+        const reply = await post('/token', {{device_code: {device}}});
+        if (!reply.ok) return false;
+        const session = await reply.json();
+        const headers = {{Authorization: 'Bearer ' + session.access_token}};
+        const workspace = {workspace};
+        try {{
+            const memory = await post(workspace + '/memories', {{
+                id: crypto.randomUUID(), change: crypto.randomUUID(), base: 0,
+                audience: 'personal', memory: {{
+                    fact: 'Private formatting preference', kind: 'preference',
+                    scope: {{in:'project', repository:'example/app'}},
+                    state:'active', source:{{by:'developer'}}
+                }}
+            }}, headers);
+            const record = await post(workspace + '/evaluations', {{
+                id: crypto.randomUUID(), label: 'Shared build check', kind: 'build',
+                repository: 'example/app', new_release: false, blind: true,
+                runs: [{{client:'editor', ended:'finished', kept:true}}]
+            }}, headers);
+            return memory.ok && record.ok;
+        }} finally {{
+            await post('/logout', undefined, headers);
+        }}
+    }})()"#,
+            device = started["device_code"],
+            workspace = json!(workspace)
+        ))
+        .await?;
+    ensure!(uploaded, "the machine shared a memory and an evaluation");
+    Ok(())
+}
+
+/// A direct visit as a second member sees the shared record and no private
+/// memory. An invalid edit leaves the author's saved version alone.
+async fn memory_and_evaluations(browser: &Browser, ada: &Page<'_>) -> Result<()> {
+    let workspace = acme(ada).await?;
+    let grace = browser.new_page().await?;
+    grace_in_acme(ada, &grace, &workspace).await?;
+    let memory = at(&format!("{workspace}/memory"));
+    let evaluations = at(&format!("{workspace}/evaluations"));
+    for page in [ada, &grace] {
+        page.goto(&memory).await?;
+        ensure!(page.text().await?.contains("No memories yet."));
+        page.goto(&evaluations).await?;
+        ensure!(page.text().await?.contains("No evaluations yet."));
+    }
+    share_from_machine(ada, &workspace).await?;
+    for page in [ada, &grace] {
+        page.goto(&evaluations).await?;
+        ensure!(page.text().await?.contains("Shared build check"));
+        page.goto(&memory).await?;
+    }
+    ensure!(grace.text().await?.contains("No memories yet."));
+    ensure!(
+        !grace
+            .is("document.body.innerHTML.includes('Private formatting preference')")
+            .await?
+    );
+    ensure!(ada.text().await?.contains("Private formatting preference"));
+    ada.click("[data-memory] summary").await?;
+    ada.fill("[data-memory] input[name=fact]", "   ").await?;
+    ada.click_button_in("document.querySelector('[data-memory]')", "Save")
+        .await?;
+    ada.wait_for_element("[data-memory] [role=alert]", "the refused edit")
+        .await?;
+    ada.goto(&memory).await?;
+    ensure!(ada.text().await?.contains("Private formatting preference"));
+    Ok(())
+}
+
 /// Run only where the plan an account starts on covers the workspace made
 /// with it and no other (`E2E_EXTRA=paid_workspaces`), on payment pages as
 /// `billing` describes: another is refused, with nothing made, until the
@@ -470,6 +629,7 @@ async fn paid_workspaces(_: &Browser, page: &Page<'_>) -> Result<()> {
         "the workspace made with the account is not deleted on its own"
     );
     page.goto(&at("/settings/privacy")).await?;
+    let code = deletion_code(page).await?;
     ensure!(
         page.text().await?.contains("You own these workspaces"),
         "the account deletion names the workspaces that go with it"
@@ -480,6 +640,7 @@ async fn paid_workspaces(_: &Browser, page: &Page<'_>) -> Result<()> {
         page.fill(&format!("input[name=\"{field}\"]"), typed)
             .await?;
     }
+    type_code(page, code.as_deref()).await?;
     page.click_button("Delete account").await?;
     page.wait_for(
         "document.body.innerText.includes('with your account.')",
@@ -495,6 +656,7 @@ async fn paid_workspaces(_: &Browser, page: &Page<'_>) -> Result<()> {
         page.fill(&format!("input[name=\"{field}\"]"), &phrase)
             .await?;
     }
+    type_code(page, code.as_deref()).await?;
     page.click_button("Delete account").await?;
     page.wait_for(
         "[...document.querySelectorAll('[role=alert]')].some(e => e.innerText.trim() && !e.innerText.includes('with your account.'))",
@@ -919,11 +1081,12 @@ async fn leave_and_delete(browser: &Browser, ada: &Page<'_>) -> Result<()> {
     grace.goto(&at(&own)).await?;
     invite_link(&grace).await?;
     grace.goto(&at("/settings/privacy")).await?;
+    let code = deletion_code(&grace).await?;
     ensure!(
         grace.text().await?.contains("You own these workspaces"),
         "the account deletion names what goes with it"
     );
-    delete_account(&grace).await?;
+    delete_account(&grace, code.as_deref()).await?;
     // Signing in again makes a new account: the old workspace and its invitation are gone.
     visit_as(&grace, GRACE, &own).await?;
     ensure!(
@@ -1013,7 +1176,8 @@ async fn billing(_: &Browser, page: &Page<'_>) -> Result<()> {
     // workspace with it.
     ask_for_plan(page, &starting, "#confirm").await?;
     page.goto(&at("/settings/privacy")).await?;
-    delete_account(page).await?;
+    let code = deletion_code(page).await?;
+    delete_account(page, code.as_deref()).await?;
     Ok(())
 }
 
@@ -1116,15 +1280,15 @@ async fn invite_by_mail(_: &Browser, ada: &Page<'_>) -> Result<()> {
     .await
 }
 
-/// Run where mail is caught by the local Mailpit (`E2E_EXTRA=mail_invite`):
+/// Run where mail is caught (`E2E_EXTRA=mail_invite`, at `E2E_MAIL_URL`):
 /// an invitation mailed to an address, and accepted from that person's
 /// notifications rather than its link. Needs: the recipient has no earlier
 /// invitation waiting.
 async fn mail_invite(browser: &Browser, ada: &Page<'_>) -> Result<()> {
-    const SEARCH: &str = "http://127.0.0.1:8025/api/v1/search?query=subject%3A%22Join%20Mail%20Lab%22%20to%3Agrace%40example.com";
     const LATEST: &str = "JSON.parse(document.body.innerText).messages[0]?.ID ?? ''";
+    let search = mail_search("subject%3A%22Join%20Mail%20Lab%22%20to%3Agrace%40example.com");
     let inbox = browser.new_page().await?;
-    inbox.goto(SEARCH).await?;
+    inbox.goto(&search).await?;
     let previous = inbox.string(LATEST).await?;
     visit_as(ada, ADA, "/new").await?;
     let lab = new_workspace(ada, "Mail Lab").await?;
@@ -1138,11 +1302,11 @@ async fn mail_invite(browser: &Browser, ada: &Page<'_>) -> Result<()> {
     )
     .await?;
 
-    inbox.goto(SEARCH).await?;
+    inbox.goto(&search).await?;
     let delivered = inbox.string(LATEST).await?;
     ensure!(
         !delivered.is_empty() && delivered != previous && inbox.text().await?.contains(GRACE),
-        "Mailpit should receive a new invitation for the recipient"
+        "the caught mail should include a new invitation for the recipient"
     );
 
     let grace = browser.new_page().await?;
@@ -1470,6 +1634,7 @@ async fn main() -> ExitCode {
         preferences: ByDefault,
         stranger: ByDefault,
         invite_and_join: ByDefault,
+        memory_and_evaluations: WhenAsked,
         invite_by_mail: WhenAsked,
         keys_and_search: ByDefault,
         roles_and_settings: ByDefault,

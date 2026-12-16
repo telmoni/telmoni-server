@@ -49,6 +49,8 @@ pub enum Action {
     ManageMembers,
     /// Read the audit log, and see the plan's limits.
     ReadAuditLog,
+    /// Accept or decline what a member proposes for the team's agents.
+    ReviewMemories,
 }
 
 /// Who may perform an action.
@@ -66,7 +68,10 @@ impl Action {
     const fn who(self) -> Who {
         match self {
             Self::DeleteWorkspace => Who::Owner,
-            Self::UpdateWorkspace | Self::ManageMembers | Self::ReadAuditLog => Who::OwnerOrAdmin,
+            Self::UpdateWorkspace
+            | Self::ManageMembers
+            | Self::ReadAuditLog
+            | Self::ReviewMemories => Who::OwnerOrAdmin,
         }
     }
 
@@ -107,6 +112,7 @@ mod tests {
             (A::DeleteWorkspace, [true, false, false]),
             (A::ManageMembers, [true, true, false]),
             (A::ReadAuditLog, [true, true, false]),
+            (A::ReviewMemories, [true, true, false]),
         ];
         for (action, [owner, admin, member]) in rows {
             assert_eq!(can(Role::Owner, action), owner, "owner {action:?}");

@@ -417,6 +417,7 @@ impl Entitlements for RestrictedWorkspaces {
 /// Answers each send with the next outcome, and keeps where each was sent.
 struct Recording {
     sent_to: Mutex<Vec<String>>,
+    texts: Mutex<Vec<String>>,
     outcomes: Mutex<Vec<Result<(), MailError>>>,
 }
 
@@ -424,6 +425,7 @@ struct Recording {
 impl MailSender for Recording {
     async fn send(&self, mail: &telmoni_mail::Mail) -> Result<(), MailError> {
         self.sent_to.lock().unwrap().push(mail.to.clone());
+        self.texts.lock().unwrap().push(mail.text.clone());
         self.outcomes.lock().unwrap().remove(0)
     }
 }
@@ -1352,6 +1354,7 @@ async fn an_approval_goes_with_its_approvers_account(pool: PgPool) {
     app.auth
         .delete_account(
             ada,
+            "",
             "delete",
             &telmoni_auth::test_support::deletion_phrases(&app.auth, ada).await,
         )
@@ -2692,6 +2695,18 @@ async fn workspace_forms_share_the_pages_access_boundary(pool: PgPool) {
         ("/members", format!("intent=remove&person={item}")),
         ("/settings", "intent=rename&name=".into()),
         ("/settings", "intent=delete&confirm=unused".into()),
+        (
+            "/memory",
+            format!("intent=accept&memory={item}&base=1&request={item}"),
+        ),
+        (
+            "/memory",
+            format!("intent=amend&memory={item}&base=1&request={item}&fact=Hello&reason="),
+        ),
+        (
+            "/memory",
+            format!("intent=decline&memory={item}&base=1&request={item}"),
+        ),
     ];
     for id in [
         real.clone(),
@@ -3097,6 +3112,7 @@ async fn inviting_is_a_panel_that_shows_its_link_once(pool: PgPool) {
 async fn an_invitation_is_mailed_as_stored_and_says_what_became_of_it(pool: PgPool) {
     let mail = Arc::new(Recording {
         sent_to: Mutex::default(),
+        texts: Mutex::default(),
         outcomes: Mutex::new(vec![
             Ok(()),
             Err(MailError::Refused {
@@ -3208,8 +3224,11 @@ async fn the_rail_names_whose_pages_it_lists(pool: PgPool) {
     }
     let settings = app.get("/settings/account", Some(&session)).await;
     let rail = rail(&settings.body);
-    assert!(start_tag(&rail, r#"data-key="b""#).contains(r#"href="/""#));
-    assert!(between(&rail, r#"data-key="b""#, "</a>").contains(">Console</span>"));
+    let key = rail.find(r#"data-key="b""#).unwrap();
+    let open = rail[..key].rfind("<a ").unwrap();
+    let link = &rail[open..key + rail[key..].find("</a>").unwrap()];
+    assert!(link.contains(r#"href="/""#), "{link}");
+    assert!(link.contains(">Console</span>"), "{link}");
     assert!(rail.contains("Notifications"), "its own rail is there");
     current(&rail, "/settings/account");
     assert!(!rail.contains(">Agents</p>") && !rail.contains(">Manage</p>"));
@@ -4004,6 +4023,109 @@ async fn account_deletion_redirects_through_the_current_provider(pool: PgPool) {
         .await;
     assert_eq!(reply.status, StatusCode::SEE_OTHER);
     assert_eq!(reply.location(), Some("https://provider.test/logout"));
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM persons WHERE id = $1)")
+        .bind(person.0)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(!exists);
+}
+
+/// Where mail goes, the page mails a code to the verified address and deletes
+/// the account only with it; a wrong code is refused and never written back.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn account_deletion_asks_for_the_code_it_mailed(pool: PgPool) {
+    use telmoni_auth::service::DeletionCodes;
+    let mail = Arc::new(Recording {
+        sent_to: Mutex::default(),
+        texts: Mutex::default(),
+        outcomes: Mutex::new(vec![
+            Err(MailError::Uncertain {
+                reason: "it timed out",
+            }),
+            Ok(()),
+        ]),
+    });
+    let app = App::with(
+        auth(&pool).with_deletion_codes(DeletionCodes::WhenVerified),
+        pool,
+        Extras {
+            mail: Some(Mailer::new(mail.clone())),
+            ..Extras::default()
+        },
+    );
+    let person = app.person("owner").await;
+    let cookie = app.session(person).await;
+    let page = app.get("/settings/privacy", Some(&cookie)).await;
+    assert!(page.body.contains("we email a code to"));
+    assert!(page.body.contains("owner@example.com"));
+    assert!(page.body.contains("Email me a code"));
+    assert!(
+        !page.body.contains("Delete account"),
+        "no phrase before a code"
+    );
+
+    // A send that may not have gone says so; the next waits a minute.
+    let unsure = app
+        .post("/settings/privacy", Some(&cookie), "intent=send_code")
+        .await;
+    assert_eq!(unsure.status, StatusCode::OK);
+    assert!(
+        unsure
+            .body
+            .contains("We could not confirm the code was sent.")
+    );
+    sqlx::query("UPDATE deletion_codes SET sent_at = sent_at - interval '2 minutes'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let sent = app
+        .post("/settings/privacy", Some(&cookie), "intent=send_code")
+        .await;
+    assert_eq!(sent.status, StatusCode::SEE_OTHER);
+    assert!(sent.flashed("We emailed you a code. It works for 15 minutes."));
+    assert_eq!(
+        *mail.sent_to.lock().unwrap(),
+        ["owner@example.com", "owner@example.com"]
+    );
+    let text = mail.texts.lock().unwrap().last().unwrap().clone();
+    let code: String = text.split_once(" is ").unwrap().1.chars().take(6).collect();
+    assert!(code.bytes().all(|b| b.is_ascii_digit()), "{text}");
+
+    let page = app.get("/settings/privacy", Some(&cookie)).await;
+    assert!(page.body.contains("Send a new code"));
+    assert!(page.body.contains(r#"autocomplete="one-time-code""#));
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let refused = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=delete&confirm=delete&code={wrong}"),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::OK);
+    assert!(
+        refused
+            .body
+            .contains("That code is not the one we emailed.")
+    );
+    assert!(
+        !refused.body.contains(wrong),
+        "the code is never shown again"
+    );
+    assert!(
+        refused.body.contains(r#"value="delete""#),
+        "the phrase is kept"
+    );
+
+    let deleted = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=delete&confirm=delete&code={code}"),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::SEE_OTHER);
     let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM persons WHERE id = $1)")
         .bind(person.0)
         .fetch_one(&app.pool)
@@ -5113,6 +5235,7 @@ async fn audit_attribution_keeps_the_actor_id_when_a_name_is_copied(pool: PgPool
     app.auth
         .delete_account(
             admin,
+            "",
             "delete",
             &telmoni_auth::test_support::deletion_phrases(&app.auth, admin).await,
         )
@@ -5830,6 +5953,14 @@ fn change_json(id: Uuid, base: i64, fact: &str, extra: &str) -> String {
     )
 }
 
+/// A change to a team memory as the CLI sends one: [`change_json`]'s, for the
+/// team and in `state`.
+fn proposal_json(id: Uuid, base: i64, fact: &str, state: &str) -> String {
+    change_json(id, base, fact, "")
+        .replace(r#""audience":"personal""#, r#""audience":"team""#)
+        .replace(r#""state":"active""#, &format!(r#""state":"{state}""#))
+}
+
 /// A record as the CLI sends one: two runs, the first kept; the second's
 /// lines added and tokens were not measured, and it removed none. `extra`
 /// goes among its fields.
@@ -6435,4 +6566,1921 @@ async fn the_evaluations_page_sets_runs_side_by_side(pool: PgPool) {
         )
         .await;
     assert_workspace_missing(&crossed, &path);
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_cli_never_sends_unapproved_words_on_withdrawal(pool: PgPool) {
+    use telmoni_auth::service::Verdict;
+    use telmoni_types::{MemoryId, RequestId};
+    let app = app(pool);
+    let world = app.peopled("Feed").await;
+    let w = world.workspace_id;
+    let id = Uuid::now_v7();
+    let path = format!("/cli/v1/workspaces/{w}/memories");
+    let token = signed_in_cli(&app, world.member).await;
+    let peer = app.person("peer").await;
+    app.join(w, peer, Role::Member).await;
+    let other = signed_in_cli(&app, peer).await;
+    let post = |base, text: &str, state: &str| proposal_json(id, base, text, state);
+    let change = post(0, "INITIAL", "proposed");
+    assert_eq!(
+        cli_json(&app, "POST", &path, &token, Some(&change))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let pending = cli_json(&app, "GET", &path, &other, None).await;
+    assert_eq!(pending.status, StatusCode::OK);
+    assert!(!pending.body.contains("INITIAL"));
+    app.auth
+        .review_memory(
+            world.owner,
+            w,
+            MemoryId::from(id),
+            (1, RequestId::generate()),
+            Verdict::Edit {
+                fact: "APPROVED".into(),
+                reason: None,
+            },
+        )
+        .await
+        .unwrap();
+    let accepted = cli_json(&app, "GET", &path, &other, None).await;
+    assert!(accepted.body.contains("APPROVED") && !accepted.body.contains("INITIAL"));
+    assert!(accepted.body.contains("reviewer") && accepted.body.contains("proposer"));
+    let change = post(2, "UNREVIEWED", "retired");
+    assert_eq!(
+        cli_json(&app, "POST", &path, &token, Some(&change))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let after = cli_json(
+        &app,
+        "GET",
+        &format!("{path}?since={}", cursor(&accepted)),
+        &other,
+        None,
+    )
+    .await;
+    assert_eq!(after.status, StatusCode::OK);
+    assert!(after.body.contains("retired") && after.body.contains("APPROVED"));
+    assert!(!after.body.contains("reviewer"));
+    app.auth
+        .remove_member(world.owner, w, world.member)
+        .await
+        .unwrap();
+    let gone = cli_json(
+        &app,
+        "GET",
+        &format!("{path}?since={}", cursor(&after)),
+        &other,
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::OK);
+    assert!(gone.body.contains("generation"));
+    assert!(
+        !after.body.contains("UNREVIEWED"),
+        "unreviewed text returned over CLI"
+    );
+}
+
+// Reviewing what members propose for the team: the Memory page's queue, a
+// proposal's own address and the forms that decide it.
+
+/// A workspace whose team memories are reviewed: Ada owns it, Grace is its
+/// admin, Linus and Tim are members and Mallory is none. Each is signed in
+/// to the console, and a machine of Linus's and one of Tim's to the CLI's
+/// lane.
+struct Reviewing<'a> {
+    app: &'a App,
+    lab: WorkspaceId,
+    ada: PersonId,
+    grace: PersonId,
+    linus: PersonId,
+    ada_cookie: String,
+    grace_cookie: String,
+    linus_cookie: String,
+    tim_cookie: String,
+    mallory_cookie: String,
+    linus_cli: String,
+    tim_cli: String,
+    /// The Memory page.
+    page: String,
+    /// The CLI's lane for the workspace's memories.
+    feed: String,
+}
+
+impl<'a> Reviewing<'a> {
+    async fn new(app: &'a App) -> Self {
+        let (ada, lab, ada_cookie) = app.lab_of_ada().await;
+        let grace = app.person("grace").await;
+        let linus = app.person("linus").await;
+        let tim = app.person("tim").await;
+        let mallory = app.person("mallory").await;
+        for (who, role) in [
+            (grace, Role::Admin),
+            (linus, Role::Member),
+            (tim, Role::Member),
+        ] {
+            app.join(lab, who, role).await;
+        }
+        Self {
+            grace_cookie: app.session(grace).await,
+            linus_cookie: app.session(linus).await,
+            tim_cookie: app.session(tim).await,
+            mallory_cookie: app.session(mallory).await,
+            linus_cli: signed_in_cli(app, linus).await,
+            tim_cli: signed_in_cli(app, tim).await,
+            page: ws(lab, "/memory"),
+            feed: format!("/cli/v1/workspaces/{lab}/memories"),
+            app,
+            lab,
+            ada,
+            grace,
+            linus,
+            ada_cookie,
+        }
+    }
+
+    /// The address of the proposal that is version `version` of `id`.
+    fn proposal(&self, id: Uuid, version: i64) -> String {
+        format!("{}?proposal={id}&version={version}", self.page)
+    }
+
+    /// The machine signed in with `token` sends `change`, which is taken.
+    async fn send(&self, token: &str, change: &str) {
+        let sent = cli_json(self.app, "POST", &self.feed, token, Some(change)).await;
+        assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    }
+
+    /// Linus's machine proposes `fact` for the team, as a change of `id` from
+    /// its version `base`.
+    async fn propose(&self, id: Uuid, base: i64, fact: &str) {
+        let change = proposal_json(id, base, fact, "proposed");
+        self.send(&self.linus_cli, &change).await;
+    }
+
+    /// What Tim's machine is sent of the feed after its place `since`.
+    async fn pulled(&self, since: i64) -> Reply {
+        let path = format!("{}?since={since}", self.feed);
+        let pulled = cli_json(self.app, "GET", &path, &self.tim_cli, None).await;
+        assert_eq!(pulled.status, StatusCode::OK, "{}", pulled.body);
+        pulled
+    }
+
+    /// `cookie`'s person decides the proposal that is version `version` of
+    /// `id` from its own page: `intent`, with `words` when it carries an
+    /// edit's.
+    async fn review(
+        &self,
+        cookie: &str,
+        intent: &str,
+        (id, version): (Uuid, i64),
+        words: &str,
+    ) -> Reply {
+        let form = review_form(intent, id, version, words);
+        self.app
+            .post(&self.proposal(id, version), Some(cookie), &form)
+            .await
+    }
+
+    /// Two review forms for version 1 of `id`, each with its sender's
+    /// cookie, sent at once. The first holds the workspace's feed and waits
+    /// on the memory, which a transaction of its proposer's holds until the
+    /// second waits behind the first.
+    async fn at_once(&self, id: Uuid, first: (&str, &str), second: (&str, &str)) -> (Reply, Reply) {
+        use telmoni_auth::test_support::{blocked_on_lock, blocked_waiters};
+        let (app, at) = (self.app, self.proposal(id, 1));
+        let mut held = app.auth.scoped(Some(self.linus)).await.unwrap();
+        sqlx::query("SELECT id FROM memories WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        tokio::join!(app.post(&at, Some(first.0), first.1), async {
+            blocked_on_lock(&app.pool, &mut held).await;
+            let (second, ()) = tokio::join!(app.post(&at, Some(second.0), second.1), async {
+                blocked_waiters(&app.pool, &mut held, 2).await;
+                held.rollback().await.unwrap();
+            });
+            second
+        })
+    }
+
+    /// What the workspace's memories hold, counted past the policies.
+    async fn tally(&self) -> [i64; 6] {
+        telmoni_auth::test_support::memory_tally(&self.app.pool, self.lab).await
+    }
+}
+
+/// A personal memory as the CLI sends one, in the state a proposal for the
+/// team waits in.
+fn unsure_json(id: Uuid, fact: &str) -> String {
+    change_json(id, 0, fact, "").replace(r#""state":"active""#, r#""state":"proposed""#)
+}
+
+/// What was written between two tallies: versions, what the team is given,
+/// reviews and audit events.
+fn added(before: [i64; 6], after: [i64; 6]) -> [i64; 4] {
+    std::array::from_fn(|n| after[n] - before[n])
+}
+
+/// A review form as its page sends one: `intent` for the proposal that is
+/// version `version` of `id`, under a request id of its own; `words` are an
+/// edit's fields.
+fn review_form(intent: &str, id: Uuid, version: i64, words: &str) -> String {
+    format!(
+        "intent={intent}&memory={id}&base={version}&request={}{words}",
+        Uuid::now_v7()
+    )
+}
+
+/// The fields of a form that carries an edit's words.
+fn typed_words(fact: &str, reason: &str) -> String {
+    format!("&fact={}&reason={}", query_value(fact), query_value(reason))
+}
+
+/// The review queue on a Memory page.
+fn queue(body: &str) -> &str {
+    between(body, r#"data-slot="review-queue""#, "</section>")
+}
+
+/// The card of the proposal a Memory page opened.
+fn opened(body: &str) -> &str {
+    between(body, r#"data-slot="proposal""#, "</section>")
+}
+
+/// How the proposal a page opened stands; it is version `version` of `id`.
+fn standing(body: &str, id: Uuid, version: i64) -> &str {
+    let named = format!(r#" data-proposal="{id}" data-version="{version}" data-standing=""#);
+    opened(body)
+        .strip_prefix(named.as_str())
+        .unwrap_or_else(|| {
+            panic!(
+                "another proposal is opened: {}",
+                start_tag(body, r#"data-slot="proposal""#)
+            )
+        })
+        .split('"')
+        .next()
+        .unwrap_or_default()
+}
+
+/// The refusal on the card of the proposal a page opened.
+fn refused_with(body: &str) -> &str {
+    element_text(opened(body), "role=\"alert\"")
+}
+
+/// What a card says became of its proposal.
+fn outcome(card: &str) -> &str {
+    between(card, r#"data-slot="outcome""#, "</p>")
+}
+
+const ALREADY_REVIEWED: &str = "That proposal was reviewed already: its outcome stands.";
+const CHANGED_SINCE: &str = "That proposal changed since: review what it says now.";
+const USED_DIFFERENTLY: &str = "That review request was already used differently.";
+const NONE_WAITING: &str = "No proposal is waiting for review.";
+
+/// The Memory page shows whoever runs the workspace, its owner and admins,
+/// what waits for review there, the longest wait first: the team's proposals,
+/// their own among them, and never a personal memory or another workspace's.
+/// No other member has the queue, its count or a proposal's address, their
+/// own proposal's either, and a stranger is answered alike whether or not
+/// the workspace or the proposal exists. A machine is sent no proposal but
+/// its own person's, a reviewer's machine too.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_review_queue_is_shown_to_whoever_runs_the_workspace(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let [first, second, own, alone, hers_alone, elsewhere] = [(); 6].map(|()| Uuid::now_v7());
+    r.propose(first, 0, "Edit the creating migration.").await;
+    // Personal memories, in the very state a proposal for the team waits in:
+    // a member's, and a reviewer's own, which no policy hides from her.
+    r.send(&r.linus_cli, &unsure_json(alone, "Mine alone."))
+        .await;
+    r.propose(second, 0, "Run the gate before reporting.").await;
+    let ada_cli = signed_in_cli(&app, r.ada).await;
+    let hers = proposal_json(own, 0, "Name the finding in the commit.", "proposed");
+    r.send(&ada_cli, &hers).await;
+    r.send(&ada_cli, &unsure_json(hers_alone, "Hers alone."))
+        .await;
+    // Another workspace of Ada's, where Linus proposes too and Grace is not.
+    let other = app
+        .auth
+        .create_workspace(r.ada, "Elsewhere")
+        .await
+        .unwrap()
+        .id;
+    app.join(other, r.linus, Role::Member).await;
+    let theirs = proposal_json(elsewhere, 0, "Kept elsewhere.", "proposed");
+    let sent = cli_json(
+        &app,
+        "POST",
+        &format!("/cli/v1/workspaces/{other}/memories"),
+        &r.linus_cli,
+        Some(&theirs),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+
+    for cookie in [&r.ada_cookie, &r.grace_cookie] {
+        let page = app.get(&r.page, Some(cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let queue = queue(&page.body);
+        assert_eq!(element_text(queue, r#"data-slot="waiting""#), "3");
+        assert_eq!(queue.matches("data-proposal=").count(), 3, "{queue}");
+        let listed = [first, second, own].map(|id| {
+            queue
+                .find(&format!("data-proposal=\"{id}\" data-version=\"1\""))
+                .unwrap_or_else(|| panic!("{id} is not listed"))
+        });
+        assert!(listed.is_sorted(), "the longest wait first");
+        let row = between(queue, &format!("data-proposal=\"{first}\""), "</li>");
+        let link = format!("href=\"{}\"", r.proposal(first, 1).replace('&', "&amp;"));
+        for said in [
+            "<bdi>Edit the creating migration.</bdi>",
+            "Proposed by <bdi>linus</bdi>",
+            ">preference</span>",
+            "In acme/api",
+            link.as_str(),
+        ] {
+            assert!(row.contains(said), "{said}: {row}");
+        }
+        assert!(!row.contains("Replaces approved wording"), "{row}");
+        for hidden in ["Mine alone.", "Kept elsewhere."] {
+            assert!(!page.body.contains(hidden), "{hidden}");
+        }
+        // Her own personal memory is hers to read, and waits for nobody.
+        assert!(!queue.contains("Hers alone."), "{queue}");
+        assert_eq!(
+            page.body.contains("Hers alone."),
+            cookie == &r.ada_cookie,
+            "a personal memory is its author's alone"
+        );
+        // What another proposed waits in the queue, and is no memory of
+        // the reviewer's own to edit or retire.
+        for (id, hers) in [(first, false), (own, cookie == &r.ada_cookie)] {
+            let card = format!("data-memory=\"{id}\"");
+            assert_eq!(page.body.contains(&card), hers, "{id}");
+        }
+    }
+    // The other workspace has a queue of its own, and neither opens the
+    // other's proposal.
+    let page = app.get(&ws(other, "/memory"), Some(&r.ada_cookie)).await;
+    let theirs = queue(&page.body);
+    assert_eq!(element_text(theirs, r#"data-slot="waiting""#), "1");
+    assert!(
+        theirs.contains("Kept elsewhere.") && !theirs.contains("migration"),
+        "{theirs}"
+    );
+    for crossed in [
+        ws(other, &format!("/memory?proposal={first}&version=1")),
+        r.proposal(elsewhere, 1),
+        r.proposal(hers_alone, 1),
+    ] {
+        let reply = app.get(&crossed, Some(&r.ada_cookie)).await;
+        assert_workspace_missing(&reply, &crossed);
+        assert!(!reply.body.contains("alone."), "{crossed}");
+    }
+
+    // A member has no queue; a proposal's address holds as much for one made
+    // as for none, their own included.
+    let made_up = Uuid::now_v7();
+    for (cookie, proposes) in [(&r.linus_cookie, true), (&r.tim_cookie, false)] {
+        let page = app.get(&r.page, Some(cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        for part in [
+            "review-queue",
+            "data-slot=\"waiting\"",
+            "Waiting for review",
+            "data-proposal",
+            "Your memories",
+            "Name the finding",
+        ] {
+            assert!(!page.body.contains(part), "{part}");
+        }
+        // His own proposals are his memories, as his personal ones are.
+        for said in [
+            format!("data-memory=\"{first}\""),
+            "Edit the creating migration.".into(),
+            "Mine alone.".into(),
+        ] {
+            assert_eq!(page.body.contains(&said), proposes, "{said}");
+        }
+        let nothing = app.get(&r.proposal(made_up, 1), Some(cookie)).await;
+        assert_workspace_missing(&nothing, "a proposal nobody made");
+        for id in [first, second, own] {
+            let path = r.proposal(id, 1);
+            let hidden = app.get(&path, Some(cookie)).await;
+            assert_workspace_missing(&hidden, &path);
+            let alike = hidden.body.replace(&id.to_string(), &made_up.to_string());
+            assert_eq!(words(&alike), words(&nothing.body), "{path}");
+        }
+    }
+    // A stranger learns of neither the workspace nor the proposal.
+    let nowhere = WorkspaceId::generate();
+    let unknown = app
+        .get(
+            &ws(nowhere, &format!("/memory?proposal={made_up}&version=1")),
+            Some(&r.mallory_cookie),
+        )
+        .await;
+    assert_workspace_missing(&unknown, "a workspace nobody made");
+    for path in [r.proposal(first, 1), r.proposal(made_up, 1)] {
+        let hidden = app.get(&path, Some(&r.mallory_cookie)).await;
+        assert_workspace_missing(&hidden, &path);
+        let alike = hidden
+            .body
+            .replace(&r.lab.to_string(), &nowhere.to_string())
+            .replace(&first.to_string(), &made_up.to_string());
+        assert_eq!(words(&alike), words(&unknown.body), "{path}");
+    }
+    let hidden = app.get(&r.page, Some(&r.mallory_cookie)).await;
+    assert_workspace_missing(&hidden, &r.page);
+    // An address that is misspelt says no more of one workspace than of
+    // another.
+    let misspelt = "/memory?proposal=nope&version=1";
+    let [here, there] = [r.lab, nowhere].map(|workspace| ws(workspace, misspelt));
+    let (here, there) = (
+        app.get(&here, Some(&r.mallory_cookie)).await,
+        app.get(&there, Some(&r.mallory_cookie)).await,
+    );
+    for reply in [&here, &there] {
+        assert_workspace_missing(reply, misspelt);
+    }
+    assert_eq!(
+        words(&here.body.replace(&r.lab.to_string(), &nowhere.to_string())),
+        words(&there.body),
+    );
+
+    // No pull holds a proposal but its own person's: a reviewer's neither.
+    let grace_cli = signed_in_cli(&app, r.grace).await;
+    for (token, facts) in [
+        (&grace_cli, 0),
+        (&r.tim_cli, 0),
+        (&ada_cli, 2),
+        (&r.linus_cli, 3),
+    ] {
+        let pulled = cli_json(&app, "GET", &r.feed, token, None).await;
+        assert_eq!(pulled.status, StatusCode::OK);
+        assert_eq!(
+            pulled.body.matches(r#""fact":"#).count(),
+            facts,
+            "{}",
+            pulled.body
+        );
+    }
+    let hers = cli_json(&app, "GET", &r.feed, &ada_cli, None).await;
+    assert!(
+        hers.body
+            .contains(r#""fact":"Name the finding in the commit.""#),
+        "{}",
+        hers.body
+    );
+
+    // However many wait, the page reads them in one statement, and in no
+    // more statements than it read fewer in.
+    let statements = async || {
+        let log = Capture::start();
+        let page = app.get(&r.page, Some(&r.grace_cookie)).await;
+        assert_eq!(page.status, StatusCode::OK);
+        let text = log.text();
+        (
+            text.matches("ORDER BY p.ord, beside").count(),
+            text.matches("SELECT").count(),
+        )
+    };
+    let few = statements().await;
+    for n in 0..3 {
+        r.propose(Uuid::now_v7(), 0, &format!("Proposal {n}."))
+            .await;
+    }
+    let page = app.get(&r.page, Some(&r.grace_cookie)).await;
+    assert_eq!(
+        element_text(queue(&page.body), r#"data-slot="waiting""#),
+        "6"
+    );
+    assert_eq!(statements().await, few);
+    assert_eq!(few.0, 1);
+
+    // Whoever runs the workspace reviews their own proposal as any other.
+    let at = r.proposal(own, 1);
+    let page = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&page.body, own, 1), "waiting");
+    assert!(opened(&page.body).contains("Proposed by <bdi>ada</bdi>"));
+    let accepted = r.review(&r.ada_cookie, "accept", (own, 1), "").await;
+    assert_flashed_to(&accepted, &at, "Proposal accepted.");
+    let given = r.pulled(0).await;
+    assert_eq!(
+        given.body.matches(r#""fact":"#).count(),
+        1,
+        "{}",
+        given.body
+    );
+    for said in [
+        r#""fact":"Name the finding in the commit.""#,
+        r#""proposer":"ada","review":{"proposal":1,"outcome":"accepted","accepted":2,"reviewer":"ada","#,
+    ] {
+        assert!(given.body.contains(said), "{said}: {}", given.body);
+    }
+    let page = app.get(&r.page, Some(&r.grace_cookie)).await;
+    assert_eq!(
+        element_text(queue(&page.body), r#"data-slot="waiting""#),
+        "5"
+    );
+}
+
+/// The queue lists the 500 that waited longest and counts every one. One
+/// past them is opened and decided at its own address all the same.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_review_queue_is_cut_short_and_counts_every_proposal(pool: PgPool) {
+    use telmoni_auth::{service::Stale, test_support::remembered};
+    use telmoni_types::memory::{Audience, State};
+
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let mut last = Uuid::nil();
+    for _ in 0..=500 {
+        let mut change = remembered(Uuid::now_v7().into(), 0, "Use pnpm.");
+        change.audience = Audience::Team;
+        change.memory.state = State::Proposed;
+        last = change.id.0;
+        app.auth
+            .write_memory(r.linus, r.lab, &change, Stale::Keep)
+            .await
+            .unwrap();
+    }
+    let page = app.get(&r.page, Some(&r.ada_cookie)).await;
+    let waiting = queue(&page.body);
+    assert_eq!(element_text(waiting, r#"data-slot="waiting""#), "501");
+    assert_eq!(waiting.matches("data-proposal=").count(), 500);
+    assert!(
+        waiting.contains("The 500 waiting longest are listed, of 501.")
+            && !waiting.contains(&last.to_string()),
+        "the newest is past the list"
+    );
+    // A refused edit of the one past the list keeps what was typed.
+    let at = r.proposal(last, 1);
+    let typed = typed_words(&"x".repeat(600), "unsaved-draft");
+    let refused = r.review(&r.ada_cookie, "amend", (last, 1), &typed).await;
+    assert_eq!(standing(&refused.body, last, 1), "waiting");
+    assert!(opened(&refused.body).contains("value=\"unsaved-draft\""));
+    let declined = r.review(&r.ada_cookie, "decline", (last, 1), "").await;
+    assert_flashed_to(&declined, &at, "Proposal declined.");
+    let page = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&page.body, last, 1), "declined");
+    let waiting = queue(&page.body);
+    assert_eq!(element_text(waiting, r#"data-slot="waiting""#), "500");
+    assert!(
+        !waiting.contains("waiting longest are listed"),
+        "all are listed"
+    );
+}
+
+/// A proposal's page shows whoever reviews it what was proposed and by whom,
+/// and its forms decide that version: accepted, the team is given its very
+/// words; accepted in other words, those and none of its own; declined,
+/// nothing. Each decision takes it off the queue and leaves at its address
+/// what was decided and by whom, beside the words proposed.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_review_gives_the_team_the_words_accepted_and_no_others(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let [plain, reworded, unwanted] = [(); 3].map(|()| Uuid::now_v7());
+    let reasoned = proposal_json(plain, 0, "Use pnpm.", "proposed").replace(
+        r#""kind":"#,
+        r#""reason":"The lockfile says so.","clients":["claude"],"models":["opus"],"kind":"#,
+    );
+    r.send(&r.linus_cli, &reasoned).await;
+    r.propose(reworded, 0, "Squash the migrations.").await;
+    r.propose(unwanted, 0, "Use npm.").await;
+
+    // What waits is shown whole, with a form for each decision of it.
+    let at = r.proposal(plain, 1);
+    let page = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(standing(&page.body, plain, 1), "waiting");
+    let card = opened(&page.body);
+    for said in [
+        "Proposed by <bdi>linus</bdi>",
+        "<bdi>Saved by claude on opus</bdi>, version 1, ",
+        "<bdi>Use pnpm.</bdi>",
+        "<bdi>The lockfile says so.</bdi>",
+        ">preference</span>",
+        "In acme/api",
+        "· for <bdi>claude</bdi>",
+        "· on <bdi>opus</bdi>",
+    ] {
+        assert!(card.contains(said), "{said}: {card}");
+    }
+    for intent in ["accept", "amend", "decline"] {
+        let form = between(
+            card,
+            &format!(r#"name="intent" value="{intent}""#),
+            "</form>",
+        );
+        for field in [
+            format!(r#"name="memory" value="{plain}""#),
+            r#"name="base" value="1""#.into(),
+            r#"name="request" value=""#.into(),
+        ] {
+            assert!(form.contains(&field), "{intent}, {field}: {form}");
+        }
+    }
+    assert!(
+        !card.contains("data-slot=\"approved\""),
+        "the team is given nothing of it yet: {card}"
+    );
+
+    // Accepted as proposed.
+    let tally = r.tally().await;
+    let accepted = r.review(&r.grace_cookie, "accept", (plain, 1), "").await;
+    assert_flashed_to(&accepted, &at, "Proposal accepted.");
+    assert_eq!(added(tally, r.tally().await), [1, 1, 1, 1]);
+    let given = r.pulled(0).await;
+    assert_eq!(
+        given.body.matches(r#""fact":"#).count(),
+        1,
+        "{}",
+        given.body
+    );
+    for said in [
+        format!(r#""id":"{plain}","audience":"team","head":{{"version":2,"base":1,"#),
+        r#""memory":{"fact":"Use pnpm.","reason":"The lockfile says so.","kind":"preference","#
+            .into(),
+        r#""clients":["claude"],"models":["opus"],"state":"active","source":{"by":"agent","client":"claude","model":"opus"}}"#
+            .into(),
+        r#""proposer":"linus","review":{"proposal":1,"outcome":"accepted","accepted":2,"reviewer":"grace","#
+            .into(),
+    ] {
+        assert!(given.body.contains(&said), "{said}: {}", given.body);
+    }
+    let read = cursor(&given);
+    let after = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&after.body, plain, 1), "accepted");
+    let card = opened(&after.body);
+    assert!(
+        card.contains("<bdi>Use pnpm.</bdi>") && card.contains("<bdi>The lockfile says so.</bdi>"),
+        "{card}"
+    );
+    let decided = outcome(card);
+    assert!(
+        decided.contains("Accepted as proposed by <bdi>grace</bdi>")
+            && decided.contains(", as version 2. This outcome stands."),
+        "{decided}"
+    );
+    assert!(
+        !card.contains("<form") && !card.contains("data-slot=\"accepted\""),
+        "{card}"
+    );
+    let waiting = queue(&after.body);
+    assert_eq!(element_text(waiting, r#"data-slot="waiting""#), "2");
+    assert!(!waiting.contains(&plain.to_string()), "{waiting}");
+
+    // Accepted in other words.
+    let at = r.proposal(reworded, 1);
+    let tally = r.tally().await;
+    let typed = typed_words("Edit the creating migration.", "Until the first release.");
+    let accepted = r
+        .review(&r.ada_cookie, "amend", (reworded, 1), &typed)
+        .await;
+    assert_flashed_to(&accepted, &at, "Proposal accepted.");
+    assert_eq!(added(tally, r.tally().await), [1, 1, 1, 1]);
+    let given = r.pulled(read).await;
+    assert_eq!(
+        given.body.matches(r#""fact":"#).count(),
+        1,
+        "{}",
+        given.body
+    );
+    for said in [
+        r#""memory":{"fact":"Edit the creating migration.","reason":"Until the first release.","kind":"preference","#,
+        r#""state":"active","source":{"by":"developer"}}"#,
+        r#""proposer":"linus","review":{"proposal":1,"outcome":"accepted","accepted":2,"reviewer":"ada","#,
+    ] {
+        assert!(given.body.contains(said), "{said}: {}", given.body);
+    }
+    assert!(!given.body.contains("Squash"), "{}", given.body);
+    let read = cursor(&given);
+    // Whoever reviews still reads the words proposed, beside those accepted.
+    for cookie in [&r.ada_cookie, &r.grace_cookie] {
+        let after = app.get(&at, Some(cookie)).await;
+        assert_eq!(standing(&after.body, reworded, 1), "accepted");
+        let card = opened(&after.body);
+        let proposed = between(card, r#"data-slot="proposed""#, r#"data-slot="accepted""#);
+        assert!(
+            proposed.contains("Proposed, version 1")
+                && proposed.contains("<bdi>Squash the migrations.</bdi>"),
+            "{proposed}"
+        );
+        let accepted = between(card, r#"data-slot="accepted""#, r#"data-slot="outcome""#);
+        assert!(
+            accepted.contains("Accepted, version 2")
+                && accepted.contains("<bdi>Edit the creating migration.</bdi>")
+                && accepted.contains("<bdi>Until the first release.</bdi>")
+                && !accepted.contains("Squash"),
+            "{accepted}"
+        );
+        let decided = outcome(card);
+        assert!(
+            decided.contains("Accepted in other words by <bdi>ada</bdi>"),
+            "{decided}"
+        );
+        assert!(!card.contains("<form"), "{card}");
+    }
+    let hidden = app.get(&at, Some(&r.tim_cookie)).await;
+    assert_workspace_missing(&hidden, &at);
+
+    // Declined.
+    let at = r.proposal(unwanted, 1);
+    let tally = r.tally().await;
+    let declined = r
+        .review(&r.grace_cookie, "decline", (unwanted, 1), "")
+        .await;
+    assert_flashed_to(&declined, &at, "Proposal declined.");
+    assert_eq!(added(tally, r.tally().await), [0, 0, 1, 1]);
+    assert_eq!(
+        r.pulled(read).await.body,
+        format!(r#"{{"memories":[],"cursor":{read},"more":false}}"#)
+    );
+    let after = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&after.body, unwanted, 1), "declined");
+    let card = opened(&after.body);
+    assert!(card.contains("<bdi>Use npm.</bdi>"), "{card}");
+    let decided = outcome(card);
+    assert!(
+        decided.contains("Declined by <bdi>grace</bdi>") && !decided.contains("as version"),
+        "{decided}"
+    );
+    assert!(
+        !card.contains("<form") && !card.contains("data-slot=\"accepted\""),
+        "{card}"
+    );
+    let waiting = queue(&after.body);
+    assert!(
+        waiting.contains(NONE_WAITING)
+            && !waiting.contains("data-slot=\"waiting\"")
+            && !waiting.contains("data-proposal"),
+        "{waiting}"
+    );
+    let all = r.pulled(0).await;
+    assert_eq!(all.body.matches(r#""fact":"#).count(), 2, "{}", all.body);
+    for unsent in ["Use npm.", "Squash"] {
+        assert!(!all.body.contains(unsent), "{unsent}: {}", all.body);
+    }
+}
+
+/// A review form sent again, say after a lost answer, decides nothing twice:
+/// it is answered as the first time. Its request used for another decision,
+/// with other words or by another reviewer is refused, as is another review
+/// of a proposal already reviewed; an edit the service does not take comes
+/// back with what was typed. None of them writes anything.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_review_form_sent_again_decides_once(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let [plain, reworded, unwanted] = [(); 3].map(|()| Uuid::now_v7());
+    r.propose(plain, 0, "Use pnpm.").await;
+    r.propose(reworded, 0, "Squash the migrations.").await;
+    r.propose(unwanted, 0, "Use npm.").await;
+
+    // An edit the service does not take: too long a fact, then none.
+    let tally = r.tally().await;
+    let long = "x".repeat(600);
+    for fact in [long.as_str(), " "] {
+        let typed = typed_words(fact, "unsaved-draft");
+        let refused = r
+            .review(&r.grace_cookie, "amend", (reworded, 1), &typed)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::OK,
+            "shown again, not redirected"
+        );
+        assert_eq!(standing(&refused.body, reworded, 1), "waiting");
+        let card = opened(&refused.body);
+        assert_eq!(card.matches("role=\"alert\"").count(), 1, "{card}");
+        if fact == long {
+            assert_eq!(
+                refused_with(&refused.body),
+                "A fact may be at most 500 characters."
+            );
+        }
+        assert!(
+            card.contains(&format!("value=\"{fact}\"")) && card.contains("value=\"unsaved-draft\""),
+            "what was typed is kept: {card}"
+        );
+        assert!(
+            start_tag(card, "class=\"min-w-0 flex-1\"").contains(" open"),
+            "the refused edit stands open: {card}"
+        );
+        assert!(
+            card.contains("<bdi>Squash the migrations.</bdi>"),
+            "the proposal is shown as it was: {card}"
+        );
+        assert!(queue(&refused.body).contains(&reworded.to_string()));
+    }
+    assert_eq!(r.tally().await, tally);
+    assert!(r.pulled(0).await.body.starts_with(r#"{"memories":[],"#));
+
+    for (id, intent, words, done) in [
+        (plain, "accept", String::new(), "Proposal accepted."),
+        (
+            reworded,
+            "amend",
+            typed_words("Edit the creating migration.", ""),
+            "Proposal accepted.",
+        ),
+        (unwanted, "decline", String::new(), "Proposal declined."),
+    ] {
+        let at = r.proposal(id, 1);
+        let form = review_form(intent, id, 1, &words);
+        let first = app.post(&at, Some(&r.grace_cookie), &form).await;
+        assert_flashed_to(&first, &at, done);
+        let tally = r.tally().await;
+        let given = r.pulled(0).await.body;
+        let again = app.post(&at, Some(&r.grace_cookie), &form).await;
+        assert_flashed_to(&again, &at, done);
+        // Its request for another decision, with other words, or from
+        // another reviewer.
+        let another = if intent == "decline" {
+            "accept"
+        } else {
+            "decline"
+        };
+        let otherwise = form.replace(&format!("intent={intent}"), &format!("intent={another}"));
+        let mut misused = vec![(&r.grace_cookie, otherwise), (&r.ada_cookie, form.clone())];
+        if intent == "amend" {
+            misused.push((&r.grace_cookie, form.replace("creating", "first")));
+        }
+        for (cookie, form) in &misused {
+            let refused = app.post(&at, Some(cookie), form).await;
+            assert_eq!(refused.status, StatusCode::OK, "{form}");
+            assert_eq!(refused_with(&refused.body), USED_DIFFERENTLY, "{form}");
+        }
+        // Another review of it, under a request of its own.
+        let late = r.review(&r.ada_cookie, another, (id, 1), "").await;
+        assert_eq!(late.status, StatusCode::OK, "{intent}");
+        assert_eq!(refused_with(&late.body), ALREADY_REVIEWED, "{intent}");
+        assert!(!opened(&late.body).contains("<form"), "{intent}");
+        assert_eq!(r.tally().await, tally, "{intent}");
+        assert_eq!(r.pulled(0).await.body, given, "{intent}");
+    }
+}
+
+/// New words for an accepted memory wait beside what the team is given, and
+/// a decline leaves that in force. A review form made before the proposer
+/// changed or withdrew the proposal decides nothing: its answer is that
+/// version's own address, which says what became of it and points to the
+/// version that waits now, without acting on it. An address that names no
+/// proposal of this workspace's team holds nothing.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_review_form_never_decides_a_later_version(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.propose(id, 0, "Use pnpm.").await;
+    let accepted = r.review(&r.grace_cookie, "accept", (id, 1), "").await;
+    assert_flashed_to(&accepted, &r.proposal(id, 1), "Proposal accepted.");
+
+    // New words for it wait beside what the team is given.
+    r.propose(id, 2, "Use pnpm 9.").await;
+    let listed = app.get(&r.page, Some(&r.ada_cookie)).await;
+    let row = between(
+        queue(&listed.body),
+        &format!("data-proposal=\"{id}\" data-version=\"3\""),
+        "</li>",
+    );
+    assert!(
+        row.contains("<bdi>Use pnpm 9.</bdi>") && row.contains("Replaces approved wording"),
+        "{row}"
+    );
+    let at = r.proposal(id, 3);
+    let page = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&page.body, id, 3), "waiting");
+    let card = opened(&page.body);
+    let proposed = between(card, r#"data-slot="proposed""#, r#"data-slot="approved""#);
+    assert!(
+        proposed.contains("Proposed, version 3") && proposed.contains("<bdi>Use pnpm 9.</bdi>"),
+        "{proposed}"
+    );
+    let approved = between(card, r#"data-slot="approved""#, "<details");
+    for said in [
+        "Given to the team now, version 2",
+        "<bdi>Use pnpm.</bdi>",
+        "Accepting this proposal replaces what the team is given now.",
+    ] {
+        assert!(approved.contains(said), "{said}: {approved}");
+    }
+    assert_eq!(card.matches(r#"name="base" value="3""#).count(), 3);
+    // The first proposal's address keeps its outcome, and points to what
+    // waits now.
+    let old = app.get(&r.proposal(id, 1), Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&old.body, id, 1), "accepted");
+    let card = opened(&old.body);
+    let now = between(card, r#"data-slot="waiting-now""#, "</p>");
+    assert!(
+        now.contains(&format!("href=\"{}\"", at.replace('&', "&amp;")))
+            && now.contains("Open version 3"),
+        "{now}"
+    );
+    assert!(!card.contains("<form"), "{card}");
+
+    // Its proposer changes it while a reviewer has version 3 open.
+    r.propose(id, 3, "Use pnpm 10.").await;
+    let tally = r.tally().await;
+    for (intent, words) in [
+        ("accept", String::new()),
+        ("amend", typed_words("Use pnpm 9, always.", "")),
+        ("decline", String::new()),
+    ] {
+        let stale = r.review(&r.ada_cookie, intent, (id, 3), &words).await;
+        assert_eq!(stale.status, StatusCode::OK, "shown again, not redirected");
+        assert_eq!(standing(&stale.body, id, 3), "superseded", "{intent}");
+        assert_eq!(refused_with(&stale.body), CHANGED_SINCE, "{intent}");
+        let card = opened(&stale.body);
+        assert!(
+            card.contains("<bdi>Use pnpm 9.</bdi>") && !card.contains("<form"),
+            "{intent}: {card}"
+        );
+        assert!(
+            outcome(card).contains("Its proposer changed it: this version was never reviewed."),
+            "{intent}: {card}"
+        );
+        let now = between(card, r#"data-slot="waiting-now""#, "</p>");
+        assert!(now.contains("Open version 4"), "{intent}: {now}");
+    }
+    assert_eq!(r.tally().await, tally);
+    let given = r.pulled(0).await;
+    assert!(
+        given.body.contains(r#""fact":"Use pnpm.""#) && !given.body.contains("Use pnpm 9"),
+        "{}",
+        given.body
+    );
+    let waiting = app.get(&r.page, Some(&r.ada_cookie)).await;
+    let waiting = queue(&waiting.body);
+    assert!(
+        waiting.contains(&format!("data-proposal=\"{id}\" data-version=\"4\""))
+            && waiting.matches("data-proposal=").count() == 1,
+        "the newest alone waits: {waiting}"
+    );
+
+    // Declined, the replacement leaves what the team is given in force.
+    let at = r.proposal(id, 4);
+    let declined = r.review(&r.grace_cookie, "decline", (id, 4), "").await;
+    assert_flashed_to(&declined, &at, "Proposal declined.");
+    let given = r.pulled(0).await;
+    assert_eq!(
+        given.body.matches(r#""fact":"#).count(),
+        1,
+        "{}",
+        given.body
+    );
+    for said in [r#""head":{"version":2,"base":1,"#, r#""fact":"Use pnpm.""#] {
+        assert!(given.body.contains(said), "{said}: {}", given.body);
+    }
+    let old = app.get(&r.proposal(id, 1), Some(&r.ada_cookie)).await;
+    assert!(!opened(&old.body).contains("data-slot=\"waiting-now\""));
+
+    // Proposed again, then withdrawn while a reviewer has it open.
+    r.propose(id, 4, "Use pnpm 11.").await;
+    let at = r.proposal(id, 5);
+    let page = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&page.body, id, 5), "waiting");
+    let withdrawal = proposal_json(id, 5, "Use pnpm 11.", "retired");
+    r.send(&r.linus_cli, &withdrawal).await;
+    let tally = r.tally().await;
+    for intent in ["accept", "decline"] {
+        let late = r.review(&r.ada_cookie, intent, (id, 5), "").await;
+        assert_eq!(late.status, StatusCode::OK, "{intent}");
+        assert_eq!(standing(&late.body, id, 5), "withdrawn", "{intent}");
+        assert_eq!(refused_with(&late.body), CHANGED_SINCE, "{intent}");
+        let card = opened(&late.body);
+        assert!(
+            outcome(card).contains("Its proposer withdrew it: this version was never reviewed.")
+                && !card.contains("<form")
+                && !card.contains("data-slot=\"waiting-now\""),
+            "{intent}: {card}"
+        );
+        assert!(queue(&late.body).contains(NONE_WAITING), "{intent}");
+    }
+    assert_eq!(r.tally().await, tally);
+    // The version changed earlier still says so, and no longer points on.
+    let old = app.get(&r.proposal(id, 3), Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&old.body, id, 3), "superseded");
+    assert!(!opened(&old.body).contains("data-slot=\"waiting-now\""));
+
+    // No address but a proposal's opens anything: not what an acceptance or
+    // a withdrawal made, a version never made, or a personal memory.
+    let alone = Uuid::now_v7();
+    r.send(&r.linus_cli, &change_json(alone, 0, "Mine alone.", ""))
+        .await;
+    for (named, version) in [
+        (id, 2),
+        (id, 6),
+        (id, 7),
+        (id, 0),
+        (id, -1),
+        (alone, 1),
+        (Uuid::now_v7(), 1),
+    ] {
+        let path = r.proposal(named, version);
+        let reply = app.get(&path, Some(&r.ada_cookie)).await;
+        assert_workspace_missing(&reply, &path);
+        assert!(!reply.body.contains("Mine alone."), "{path}");
+    }
+    let half = format!("{}?proposal={id}", r.page);
+    let reply = app.get(&half, Some(&r.ada_cookie)).await;
+    assert_workspace_missing(&reply, &half);
+    for misspelt in [
+        "?proposal=nope&version=1".to_owned(),
+        format!("?proposal={id}&version=one"),
+    ] {
+        let reply = app
+            .get(&format!("{}{misspelt}", r.page), Some(&r.ada_cookie))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{misspelt}");
+    }
+    let unnamed = app
+        .get(&format!("{}?version=1", r.page), Some(&r.ada_cookie))
+        .await;
+    assert_eq!(unnamed.status, StatusCode::OK);
+    assert!(!unnamed.body.contains("data-slot=\"proposal\""));
+
+    // Its proposer leaves, and his memories with him, while a reviewer has
+    // his newest proposal open: its form is answered as its address is.
+    let last = Uuid::now_v7();
+    r.propose(last, 0, "Use pnpm 12.").await;
+    let at = r.proposal(last, 1);
+    let page = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&page.body, last, 1), "waiting");
+    let removed = app
+        .post(
+            &ws(r.lab, "/members"),
+            Some(&r.ada_cookie),
+            &format!("intent=remove&person={}", r.linus),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::SEE_OTHER, "{}", removed.body);
+    let tally = r.tally().await;
+    for intent in ["accept", "decline"] {
+        let gone = r.review(&r.grace_cookie, intent, (last, 1), "").await;
+        assert_workspace_missing(&gone, intent);
+        assert!(!gone.body.contains("pnpm"), "{intent}");
+    }
+    let reply = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_workspace_missing(&reply, &at);
+    assert_eq!(r.tally().await, tally);
+}
+
+/// A review form is decided by who its sender is when it arrives. A member
+/// decides nothing, their own proposal neither; nor does an admin made a
+/// member, or removed, since the page with its forms was shown. Each is
+/// shown nothing of the proposal, which waits on.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_review_form_is_refused_once_its_sender_may_not_review(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.propose(id, 0, "Use pnpm.").await;
+    let at = r.proposal(id, 1);
+    let members = ws(r.lab, "/members");
+    let refuses = async |cookie: &str, who: &str| {
+        let tally = r.tally().await;
+        for (intent, words) in [
+            ("accept", String::new()),
+            ("amend", typed_words("Use pnpm 9.", "")),
+            ("decline", String::new()),
+        ] {
+            let refused = r.review(cookie, intent, (id, 1), &words).await;
+            assert_workspace_missing(&refused, who);
+            assert!(!refused.body.contains("pnpm"), "{who}, {intent}");
+        }
+        assert_eq!(r.tally().await, tally, "{who}");
+    };
+    refuses(&r.linus_cookie, "its proposer").await;
+    refuses(&r.tim_cookie, "a teammate").await;
+
+    // Grace has the proposal open, with its forms, when Ada makes her a
+    // member.
+    let page = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&page.body, id, 1), "waiting");
+    assert!(opened(&page.body).contains(r#"name="intent" value="accept""#));
+    let role = |role: &str| format!("intent=role&person={}&role={role}", r.grace);
+    let demoted = app
+        .post(&members, Some(&r.ada_cookie), &role("member"))
+        .await;
+    assert_eq!(demoted.status, StatusCode::SEE_OTHER, "{}", demoted.body);
+    refuses(&r.grace_cookie, "an admin made a member").await;
+    let page = app.get(&r.page, Some(&r.grace_cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        !page.body.contains("review-queue") && !page.body.contains("pnpm"),
+        "a member has no queue"
+    );
+
+    // An admin again, with the proposal open, when Ada removes her.
+    let promoted = app
+        .post(&members, Some(&r.ada_cookie), &role("admin"))
+        .await;
+    assert_eq!(promoted.status, StatusCode::SEE_OTHER, "{}", promoted.body);
+    let page = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&page.body, id, 1), "waiting");
+    let removed = app
+        .post(
+            &members,
+            Some(&r.ada_cookie),
+            &format!("intent=remove&person={}", r.grace),
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::SEE_OTHER, "{}", removed.body);
+    refuses(&r.grace_cookie, "an admin removed").await;
+
+    // It waited through all of it, and whoever still runs the workspace
+    // decides it.
+    assert!(r.pulled(0).await.body.starts_with(r#"{"memories":[],"#));
+    let page = app.get(&r.page, Some(&r.ada_cookie)).await;
+    assert_eq!(
+        element_text(queue(&page.body), r#"data-slot="waiting""#),
+        "1"
+    );
+    let accepted = r.review(&r.ada_cookie, "accept", (id, 1), "").await;
+    assert_flashed_to(&accepted, &at, "Proposal accepted.");
+}
+
+/// A workspace that takes no write still shows whoever runs it what waits
+/// and what was decided. It takes no decision, and not the retry of one made
+/// before either: each form comes back on its proposal with the restriction
+/// and what was typed, and nothing is written.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_restricted_workspace_shows_its_reviews_and_takes_none(pool: PgPool) {
+    let open = app(pool.clone());
+    let r = Reviewing::new(&open).await;
+    let [waits, decided] = [(); 2].map(|()| Uuid::now_v7());
+    r.propose(waits, 0, "Use pnpm.").await;
+    r.propose(decided, 0, "Use npm.").await;
+    // One is decided, and the other's page shown, before the workspace
+    // stops taking writes.
+    let done = review_form("decline", decided, 1, "");
+    let declined = open
+        .post(&r.proposal(decided, 1), Some(&r.ada_cookie), &done)
+        .await;
+    assert_flashed_to(&declined, &r.proposal(decided, 1), "Proposal declined.");
+    let at = r.proposal(waits, 1);
+    let page = open.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&page.body, waits, 1), "waiting");
+
+    let app = App::new(
+        Auth::new(pool.clone(), None, Arc::new(RestrictedWorkspaces)),
+        pool,
+    );
+    let restriction = "This workspace is read-only until activated.";
+    let tally = r.tally().await;
+    for (intent, words) in [
+        ("accept", String::new()),
+        ("amend", typed_words("Use pnpm 9.", "unsaved-draft")),
+        ("decline", String::new()),
+    ] {
+        let form = review_form(intent, waits, 1, &words);
+        let refused = app.post(&at, Some(&r.grace_cookie), &form).await;
+        assert_eq!(refused.status, StatusCode::OK, "{intent}");
+        assert_eq!(standing(&refused.body, waits, 1), "waiting", "{intent}");
+        assert_eq!(refused_with(&refused.body), restriction, "{intent}");
+        let card = opened(&refused.body);
+        assert_eq!(
+            card.contains("value=\"Use pnpm 9.\"") && card.contains("value=\"unsaved-draft\""),
+            intent == "amend",
+            "{intent}: {card}"
+        );
+    }
+    // The retry of a decision made before is refused as well.
+    let retried = app
+        .post(&r.proposal(decided, 1), Some(&r.ada_cookie), &done)
+        .await;
+    assert_eq!(retried.status, StatusCode::OK);
+    assert_eq!(refused_with(&retried.body), restriction);
+    assert_eq!(standing(&retried.body, decided, 1), "declined");
+    assert_eq!(r.tally().await, tally);
+    assert!(r.pulled(0).await.body.starts_with(r#"{"memories":[],"#));
+
+    // Reading goes on, for whoever runs it and nobody else.
+    let page = app.get(&r.page, Some(&r.ada_cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(between(&page.body, "role=\"status\"", "</div>").contains(restriction));
+    let waiting = queue(&page.body);
+    assert_eq!(element_text(waiting, r#"data-slot="waiting""#), "1");
+    assert!(waiting.contains(&waits.to_string()), "{waiting}");
+    let hidden = app.get(&at, Some(&r.tim_cookie)).await;
+    assert_workspace_missing(&hidden, &at);
+    let page = app.get(&r.page, Some(&r.tim_cookie)).await;
+    assert!(!page.body.contains("review-queue"));
+}
+
+/// A review form reaches the one proposal its fields name, in the workspace
+/// whose page took it, for a sender who reviews there. Another workspace's
+/// memory, a personal one, a version that is no proposal, a field that is no
+/// id, a form from another site or one without a session changes nothing
+/// anywhere; a memory's own forms stay its author's.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_review_form_reaches_only_the_proposal_it_names(pool: PgPool) {
+    use telmoni_auth::test_support::memory_tally;
+
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    // Eve's workspace, where Ada is a member and Linus proposes too.
+    let eve = app.person("eve").await;
+    let other = app
+        .auth
+        .create_workspace(eve, "Elsewhere")
+        .await
+        .unwrap()
+        .id;
+    app.join(other, r.ada, Role::Member).await;
+    app.join(other, r.linus, Role::Member).await;
+    // And another of Ada's own, where she reviews what Linus proposes.
+    let annex = app.auth.create_workspace(r.ada, "Annex").await.unwrap().id;
+    app.join(annex, r.linus, Role::Member).await;
+    let [ours, theirs, annexed, alone, hers_alone] = [(); 5].map(|()| Uuid::now_v7());
+    r.propose(ours, 0, "Use pnpm.").await;
+    r.send(&r.linus_cli, &change_json(alone, 0, "Mine alone.", ""))
+        .await;
+    let ada_cli = signed_in_cli(&app, r.ada).await;
+    r.send(&ada_cli, &unsure_json(hers_alone, "Hers alone."))
+        .await;
+    for (workspace, id) in [(other, theirs), (annex, annexed)] {
+        let sent = cli_json(
+            &app,
+            "POST",
+            &format!("/cli/v1/workspaces/{workspace}/memories"),
+            &r.linus_cli,
+            Some(&proposal_json(id, 0, "Kept elsewhere.", "proposed")),
+        )
+        .await;
+        assert_eq!(sent.status, StatusCode::OK, "{}", sent.body);
+    }
+    let tallies = async || {
+        [
+            r.tally().await,
+            memory_tally(&app.pool, other).await,
+            memory_tally(&app.pool, annex).await,
+        ]
+    };
+    let before = tallies().await;
+    let their_page = ws(other, "/memory");
+    let annex_page = ws(annex, "/memory");
+    let nowhere = ws(WorkspaceId::generate(), "/memory");
+    let at = r.proposal(ours, 1);
+
+    // Each is answered as an address that holds nothing.
+    let mut forms = Vec::new();
+    for (intent, words) in [
+        ("accept", String::new()),
+        ("amend", typed_words("Hijacked.", "")),
+        ("decline", String::new()),
+    ] {
+        forms.extend([
+            // Another workspace's proposal, sent to this one's page: one
+            // she may not read there, and one she reviews there.
+            (
+                &r.ada_cookie,
+                &r.page,
+                review_form(intent, theirs, 1, &words),
+            ),
+            (
+                &r.ada_cookie,
+                &r.page,
+                review_form(intent, annexed, 1, &words),
+            ),
+            // This one's, sent to the page of another she runs.
+            (
+                &r.ada_cookie,
+                &annex_page,
+                review_form(intent, ours, 1, &words),
+            ),
+            // This one's and its own, sent to a page where she reviews nothing.
+            (
+                &r.ada_cookie,
+                &their_page,
+                review_form(intent, ours, 1, &words),
+            ),
+            (
+                &r.ada_cookie,
+                &their_page,
+                review_form(intent, theirs, 1, &words),
+            ),
+            (
+                &r.ada_cookie,
+                &nowhere,
+                review_form(intent, ours, 1, &words),
+            ),
+            // A personal memory, her own that waits for nobody too, and
+            // versions that are no proposal.
+            (
+                &r.ada_cookie,
+                &r.page,
+                review_form(intent, alone, 1, &words),
+            ),
+            (
+                &r.ada_cookie,
+                &r.page,
+                review_form(intent, hers_alone, 1, &words),
+            ),
+            (&r.ada_cookie, &r.page, review_form(intent, ours, 2, &words)),
+            (&r.ada_cookie, &r.page, review_form(intent, ours, 0, &words)),
+            (
+                &r.ada_cookie,
+                &r.page,
+                review_form(intent, ours, -1, &words),
+            ),
+            // A stranger, here and where no workspace is.
+            (
+                &r.mallory_cookie,
+                &r.page,
+                review_form(intent, ours, 1, &words),
+            ),
+            (
+                &r.mallory_cookie,
+                &nowhere,
+                review_form(intent, ours, 1, &words),
+            ),
+        ]);
+    }
+    for (cookie, page, form) in &forms {
+        let reply = app.post(page, Some(cookie), form).await;
+        assert_workspace_missing(&reply, form);
+        for private in ["pnpm", "Kept elsewhere", "Mine alone", "Hers alone"] {
+            assert!(!reply.body.contains(private), "{private}: {form}");
+        }
+    }
+    // The memory's own forms stay its author's.
+    for own in ["edit", "retire"] {
+        let form = review_form(own, ours, 1, &typed_words("Hijacked.", ""));
+        let reply = app.post(&r.page, Some(&r.ada_cookie), &form).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{form}");
+        assert!(!reply.body.contains("pnpm"), "{form}");
+    }
+    // A field that is no id, or no decision, is no form of this page's.
+    let good = review_form("accept", ours, 1, "");
+    let request = good.rsplit_once('=').expect("a request id").1;
+    for (field, bad) in [
+        (format!("memory={ours}"), "memory=nope".to_owned()),
+        ("base=1".into(), "base=one".into()),
+        ("base=1".into(), "base=1.5".into()),
+        ("base=1".into(), "base=99999999999999999999".into()),
+        (format!("request={request}"), "request=nope".into()),
+        (format!("&request={request}"), String::new()),
+        ("intent=accept".into(), "intent=approve".into()),
+    ] {
+        let form = good.replace(&field, &bad);
+        assert_ne!(form, good, "{field}");
+        let reply = app.post(&at, Some(&r.ada_cookie), &form).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{form}");
+    }
+    // From another site, or with no session.
+    let crossed = app
+        .post_from("https://evil.example", &at, Some(&r.ada_cookie), &good)
+        .await;
+    assert_eq!(crossed.status, StatusCode::FORBIDDEN);
+    let signed_out = app.post(&at, None, &good).await;
+    assert_eq!(signed_out.status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        signed_out.location(),
+        Some(format!("/auth/login?return_to={}", query_value(&at)).as_str())
+    );
+
+    assert_eq!(tallies().await, before, "nothing was written anywhere");
+    let page = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&page.body, ours, 1), "waiting");
+    assert!(r.pulled(0).await.body.starts_with(r#"{"memories":[],"#));
+
+    // The fields say what is decided, whatever address the form was sent to.
+    let accepted = app
+        .post(&r.proposal(alone, 7), Some(&r.ada_cookie), &good)
+        .await;
+    assert_flashed_to(&accepted, &at, "Proposal accepted.");
+    let after = tallies().await;
+    assert_eq!(added(before[0], after[0]), [1, 1, 1, 1]);
+    assert_eq!(after[1..], before[1..]);
+
+    // A request id used for one proposal decides another as its form says,
+    // and leaves the first's outcome as it was.
+    let next = Uuid::now_v7();
+    r.propose(next, 0, "Use pnpm 9.").await;
+    let reused = good
+        .replace(&ours.to_string(), &next.to_string())
+        .replace("intent=accept", "intent=decline");
+    let declined = app.post(&at, Some(&r.ada_cookie), &reused).await;
+    assert_flashed_to(&declined, &r.proposal(next, 1), "Proposal declined.");
+    let page = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&page.body, ours, 1), "accepted");
+    let again = app.post(&at, Some(&r.ada_cookie), &good).await;
+    assert_flashed_to(&again, &at, "Proposal accepted.");
+    let given = r.pulled(0).await;
+    assert_eq!(
+        given.body.matches(r#""fact":"#).count(),
+        1,
+        "{}",
+        given.body
+    );
+    assert!(given.body.contains(r#""fact":"Use pnpm.""#));
+}
+
+/// Two reviewers who decide one version at once record one outcome,
+/// whichever way each decided. The other is shown it, and nothing is
+/// written, given to the team or recorded twice; one reviewer's form sent
+/// twice at once decides once.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn two_reviewers_of_one_version_record_one_outcome(pool: PgPool) {
+    use telmoni_auth::test_support::logged;
+
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    for (first, second, recorded, done) in [
+        ("accept", "decline", "accepted", "Proposal accepted."),
+        ("decline", "accept", "declined", "Proposal declined."),
+        ("accept", "accept", "accepted", "Proposal accepted."),
+    ] {
+        let id = Uuid::now_v7();
+        r.propose(id, 0, "Use pnpm.").await;
+        let tally = r.tally().await;
+        let given = r.pulled(0).await.body.matches(r#""fact":"#).count();
+        let (won, lost) = r
+            .at_once(
+                id,
+                (&r.ada_cookie, &review_form(first, id, 1, "")),
+                (&r.grace_cookie, &review_form(second, id, 1, "")),
+            )
+            .await;
+        assert_flashed_to(&won, &r.proposal(id, 1), done);
+        assert_eq!(lost.status, StatusCode::OK, "shown again, not redirected");
+        assert_eq!(refused_with(&lost.body), ALREADY_REVIEWED, "{first}");
+        assert_eq!(standing(&lost.body, id, 1), recorded, "{first}");
+        let card = opened(&lost.body);
+        assert!(
+            outcome(card).contains("by <bdi>ada</bdi>") && !card.contains("<form"),
+            "{first}: {card}"
+        );
+        let made = i64::from(first == "accept");
+        assert_eq!(
+            added(tally, r.tally().await),
+            [made, made, 1, 1],
+            "one version and one publication if accepted, one review, one event"
+        );
+        let now = r.pulled(0).await.body.matches(r#""fact":"#).count();
+        assert_eq!(now, given + usize::from(first == "accept"), "{first}");
+    }
+    // One form sent twice at once, as a second press sends it, decides
+    // once, and both are answered that it did.
+    let id = Uuid::now_v7();
+    r.propose(id, 0, "Use pnpm.").await;
+    let tally = r.tally().await;
+    let form = review_form("accept", id, 1, "");
+    let pressed = (r.ada_cookie.as_str(), form.as_str());
+    let (first, second) = r.at_once(id, pressed, pressed).await;
+    for reply in [&first, &second] {
+        assert_flashed_to(reply, &r.proposal(id, 1), "Proposal accepted.");
+    }
+    assert_eq!(added(tally, r.tally().await), [1, 1, 1, 1]);
+    assert_eq!(logged(&app.pool, r.lab, "memory.accepted").await, 3);
+    assert_eq!(logged(&app.pool, r.lab, "memory.declined").await, 1);
+}
+
+/// A proposal for the team goes from its proposer's machine to a teammate's
+/// by a review in the console, and no other way. It waits in the reviewers'
+/// queue and in no pull of the teammate's; the words a reviewer accepts in
+/// its place are all the teammate is sent, under the proposer's and the
+/// reviewer's names, and a decline sends nothing. An admin made a member
+/// while the page stood open decides nothing, and of two reviewers at once
+/// one does. Each decision is one audit event in its reviewer's name, and no
+/// log line holds a word of any of it.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_team_proposal_is_reviewed_through_the_console(pool: PgPool) {
+    use telmoni_auth::test_support::logged;
+
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let log = Capture::start();
+    let [edited, unwanted, kept] = [(); 3].map(|()| Uuid::now_v7());
+    let nothing_new = |read: i64| format!(r#"{{"memories":[],"cursor":{read},"more":false}}"#);
+
+    // Proposed from a machine, it waits in the reviewers' queue, and in no
+    // pull of a teammate's.
+    r.propose(edited, 0, "Squash the migrations.").await;
+    for cookie in [&r.ada_cookie, &r.grace_cookie] {
+        let listed = app.get(&r.page, Some(cookie)).await;
+        let row = between(
+            queue(&listed.body),
+            &format!("data-proposal=\"{edited}\" data-version=\"1\""),
+            "</li>",
+        );
+        assert!(
+            row.contains("<bdi>Squash the migrations.</bdi>")
+                && row.contains("Proposed by <bdi>linus</bdi>"),
+            "{row}"
+        );
+    }
+    let before = r.pulled(0).await;
+    assert_eq!(before.body, nothing_new(0));
+    let read = cursor(&before);
+
+    // A reviewer opens it and accepts it in other words.
+    let at = r.proposal(edited, 1);
+    let page = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&page.body, edited, 1), "waiting");
+    let typed = typed_words("Edit the creating migration.", "Until the first release.");
+    let accepted = r
+        .review(&r.grace_cookie, "amend", (edited, 1), &typed)
+        .await;
+    assert_flashed_to(&accepted, &at, "Proposal accepted.");
+    // The teammate is sent the words accepted, and none of the proposal's.
+    let sent = r.pulled(read).await;
+    assert_eq!(sent.body.matches(r#""fact":"#).count(), 1, "{}", sent.body);
+    for said in [
+        format!(r#""id":"{edited}","audience":"team","head":{{"version":2,"base":1,"#),
+        r#""memory":{"fact":"Edit the creating migration.","reason":"Until the first release.","kind":"preference","#
+            .into(),
+        r#""state":"active","source":{"by":"developer"}}"#.into(),
+        r#""proposer":"linus","review":{"proposal":1,"outcome":"accepted","accepted":2,"reviewer":"grace","#
+            .into(),
+    ] {
+        assert!(sent.body.contains(&said), "{said}: {}", sent.body);
+    }
+    assert!(!sent.body.contains("Squash"), "{}", sent.body);
+    assert!(cursor(&sent) > read, "his place moved on");
+    let read = cursor(&sent);
+    // The queue is empty, and the old address says what was decided.
+    let after = app.get(&at, Some(&r.ada_cookie)).await;
+    assert_eq!(standing(&after.body, edited, 1), "accepted");
+    let card = opened(&after.body);
+    assert!(
+        outcome(card).contains("Accepted in other words by <bdi>grace</bdi>")
+            && card.contains("<bdi>Squash the migrations.</bdi>")
+            && card.contains("<bdi>Edit the creating migration.</bdi>")
+            && !card.contains("<form"),
+        "{card}"
+    );
+    assert!(queue(&after.body).contains(NONE_WAITING));
+
+    // A decline sends the teammate nothing and leaves his place where it
+    // was; the proposer's own machine learns of it.
+    r.propose(unwanted, 0, "Use npm.").await;
+    let at = r.proposal(unwanted, 1);
+    let declined = r.review(&r.ada_cookie, "decline", (unwanted, 1), "").await;
+    assert_flashed_to(&declined, &at, "Proposal declined.");
+    assert_eq!(r.pulled(read).await.body, nothing_new(read));
+    let after = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&after.body, unwanted, 1), "declined");
+    assert!(outcome(opened(&after.body)).contains("Declined by <bdi>ada</bdi>"));
+    assert!(queue(&after.body).contains(NONE_WAITING));
+    let own = cli_json(&app, "GET", &r.feed, &r.linus_cli, None).await;
+    assert!(
+        own.body
+            .contains(r#""review":{"proposal":1,"outcome":"declined","reviewer":"ada","#),
+        "{}",
+        own.body
+    );
+
+    // An admin made a member while the proposal stood open decides nothing.
+    r.propose(kept, 0, "Run the gate first.").await;
+    let at = r.proposal(kept, 1);
+    let page = app.get(&at, Some(&r.grace_cookie)).await;
+    assert_eq!(standing(&page.body, kept, 1), "waiting");
+    let members = ws(r.lab, "/members");
+    let role = |role: &str| format!("intent=role&person={}&role={role}", r.grace);
+    let demoted = app
+        .post(&members, Some(&r.ada_cookie), &role("member"))
+        .await;
+    assert_eq!(demoted.status, StatusCode::SEE_OTHER, "{}", demoted.body);
+    let tally = r.tally().await;
+    let late = r.review(&r.grace_cookie, "accept", (kept, 1), "").await;
+    assert_workspace_missing(&late, &at);
+    assert!(!late.body.contains("Run the gate"));
+    assert_eq!(r.tally().await, tally);
+    assert_eq!(r.pulled(read).await.body, nothing_new(read));
+
+    // An admin again, she and the owner decide it at once: one of them does.
+    let promoted = app
+        .post(&members, Some(&r.ada_cookie), &role("admin"))
+        .await;
+    assert_eq!(promoted.status, StatusCode::SEE_OTHER, "{}", promoted.body);
+    let tally = r.tally().await;
+    let (won, lost) = r
+        .at_once(
+            kept,
+            (&r.ada_cookie, &review_form("accept", kept, 1, "")),
+            (&r.grace_cookie, &review_form("decline", kept, 1, "")),
+        )
+        .await;
+    assert_flashed_to(&won, &at, "Proposal accepted.");
+    assert_eq!(lost.status, StatusCode::OK, "shown again, not redirected");
+    assert_eq!(refused_with(&lost.body), ALREADY_REVIEWED);
+    assert_eq!(standing(&lost.body, kept, 1), "accepted");
+    assert_eq!(added(tally, r.tally().await), [1, 1, 1, 1]);
+    let sent = r.pulled(read).await;
+    assert_eq!(sent.body.matches(r#""fact":"#).count(), 1, "{}", sent.body);
+    for said in [
+        r#""fact":"Run the gate first.""#,
+        r#""proposer":"linus","review":{"proposal":1,"outcome":"accepted","accepted":2,"reviewer":"ada","#,
+    ] {
+        assert!(sent.body.contains(said), "{said}: {}", sent.body);
+    }
+    assert!(cursor(&sent) > read, "his place moved on");
+    // Read from the start, the feed holds the two accepted, oldest first.
+    let all = r.pulled(0).await;
+    assert_eq!(cursor(&all), cursor(&sent));
+    let places = [edited, kept].map(|id| {
+        all.body
+            .find(&format!(r#""id":"{id}""#))
+            .unwrap_or_else(|| panic!("{id} was not sent"))
+    });
+    assert!(places.is_sorted(), "{}", all.body);
+    assert_eq!(all.body.matches(r#""fact":"#).count(), 2, "{}", all.body);
+
+    // Each decision is one audit event in its reviewer's name; a refused
+    // form is none.
+    assert_eq!(logged(&app.pool, r.lab, "memory.accepted").await, 2);
+    assert_eq!(logged(&app.pool, r.lab, "memory.declined").await, 1);
+    let audit = app.get(&ws(r.lab, "/audit-log"), Some(&r.ada_cookie)).await;
+    assert_eq!(audit.status, StatusCode::OK);
+    for (action, id, who, said, detail) in [
+        (
+            "memory.accepted",
+            edited,
+            r.grace,
+            "Accepted a memory for the team",
+            ", version 1, accepted as version 2",
+        ),
+        (
+            "memory.declined",
+            unwanted,
+            r.ada,
+            "Declined a memory for the team",
+            ", version 1",
+        ),
+        (
+            "memory.accepted",
+            kept,
+            r.ada,
+            "Accepted a memory for the team",
+            ", version 1, accepted as version 2",
+        ),
+    ] {
+        let rows: Vec<_> = audit
+            .body
+            .split("<tr ")
+            .filter(|row| {
+                row.starts_with(&format!("data-action=\"{action}\""))
+                    && row.contains(&id.to_string())
+            })
+            .collect();
+        let [row] = rows.as_slice() else {
+            panic!("{} events of {action} name {id}", rows.len())
+        };
+        for held in [said.to_owned(), who.to_string(), format!("{id}{detail}<")] {
+            assert!(row.contains(&held), "{held}: {row}");
+        }
+    }
+
+    let text = log.text();
+    for id in [edited, kept] {
+        assert!(
+            text.lines().any(|line| {
+                line.contains("event=\"memory.accepted\"")
+                    && line.contains(&format!("memory_id={id}"))
+            }),
+            "the acceptance of {id} is logged by its id"
+        );
+    }
+    for private in [
+        "Squash",
+        "migration",
+        "first release",
+        "npm",
+        "gate first",
+        "@example.com",
+        "linus",
+        "grace",
+    ] {
+        assert!(!text.contains(private), "{private} was logged");
+    }
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_memory_page_credits_the_reviewers_edit(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.propose(id, 0, "Initial words").await;
+    let response = r
+        .review(
+            &r.grace_cookie,
+            "amend",
+            (id, 1),
+            &typed_words("Reviewer words", ""),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::SEE_OTHER);
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    let card = between(&page.body, &format!("data-memory=\"{id}\""), "</li>");
+    assert!(card.contains("Reviewer words"));
+    assert!(card.contains("Edited and accepted by <bdi>grace</bdi>"));
+    assert!(
+        !card.contains("Written by you"),
+        "author credited for reviewer rewrite"
+    );
+    // A delayed machine still working from the original proposal makes the
+    // approval a competing version. Its attribution must follow it there.
+    r.propose(id, 1, "From another machine").await;
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    let conflict = between(&page.body, r#"data-slot="conflict""#, "</ul>");
+    assert!(conflict.contains("Edited and accepted by <bdi>grace</bdi>"));
+    assert!(conflict.contains("Given to the team now"));
+    assert_eq!(page.body.matches("Reviewer words").count(), 1);
+    assert!(!conflict.contains("Written by you"));
+}
+
+/// The credit belongs to the edit that made that version alone: a later
+/// replacement another reviewer accepted unchanged is its author's, and a
+/// personal rewrite is never a reviewer's. No machine is sent the credit.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_memory_page_credits_only_the_edit_that_made_a_version(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.propose(id, 0, "Agent words").await;
+    let amended = r
+        .review(
+            &r.grace_cookie,
+            "amend",
+            (id, 1),
+            &typed_words("Grace words", ""),
+        )
+        .await;
+    assert_eq!(amended.status, StatusCode::SEE_OTHER);
+    let rewrite = review_form("edit", id, 2, &typed_words("Linus words", ""));
+    let rewritten = app.post(&r.page, Some(&r.linus_cookie), &rewrite).await;
+    assert_eq!(rewritten.status, StatusCode::SEE_OTHER);
+    let accepted = r.review(&r.ada_cookie, "accept", (id, 3), "").await;
+    assert_eq!(accepted.status, StatusCode::SEE_OTHER);
+    let mine = Uuid::now_v7();
+    r.send(&r.linus_cli, &change_json(mine, 0, "Personal words", ""))
+        .await;
+    let personal = review_form("edit", mine, 1, &typed_words("Personal rewrite", ""));
+    let saved = app.post(&r.page, Some(&r.linus_cookie), &personal).await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER);
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    let card = between(&page.body, &format!("data-memory=\"{id}\""), "</li>");
+    assert!(
+        card.contains("<bdi>Written by you</bdi> · Accepted by <bdi>ada</bdi>"),
+        "{card}"
+    );
+    let own = between(&page.body, &format!("data-memory=\"{mine}\""), "</li>");
+    for card in [card, own] {
+        assert!(!card.contains("Edited and accepted"), "{card}");
+    }
+    let author = cli_json(&app, "GET", &r.feed, &r.linus_cli, None).await;
+    let teammate = r.pulled(0).await;
+    for body in [&author.body, &teammate.body] {
+        assert!(
+            body.contains("Linus words") && !body.contains("edited_by"),
+            "{body}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_memory_page_distinguishes_declined_and_waiting_replacements(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.propose(id, 0, "Still published").await;
+    assert_eq!(
+        r.review(&r.grace_cookie, "accept", (id, 1), "")
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    r.propose(id, 2, "New draft").await;
+    assert_eq!(
+        r.review(&r.grace_cookie, "decline", (id, 3), "")
+            .await
+            .status,
+        StatusCode::SEE_OTHER
+    );
+    let feed = cli_json(&app, "GET", &r.feed, &r.linus_cli, None).await;
+    assert!(feed.body.contains("Still published") && feed.body.contains("declined"));
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    let card = between(&page.body, &format!("data-memory=\"{id}\""), "</li>");
+    assert!(card.contains("New draft"));
+    assert!(card.contains(r#"data-state="proposed""#));
+    assert!(
+        card.contains(">declined</span>") && !card.contains(">proposed</span>"),
+        "the declined version should be badged declined"
+    );
+    assert!(card.contains("Declined by <bdi>grace</bdi>"));
+    assert!(card.contains("Still published"));
+    assert!(!card.contains("Review pending"));
+    r.propose(id, 3, "Another attempt").await;
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    let card = between(&page.body, &format!("data-memory=\"{id}\""), "</li>");
+    assert!(card.contains("Review pending") && card.contains("Still published"));
+    assert!(card.contains(r#"data-state="proposed""#));
+    assert!(
+        card.contains(">proposed</span>") && !card.contains(">declined</span>"),
+        "a new proposal should be badged proposed"
+    );
+    assert!(!card.contains("Declined by"));
+    assert_eq!(
+        r.review(&r.ada_cookie, "accept", (id, 4), "").await.status,
+        StatusCode::SEE_OTHER
+    );
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    let card = between(&page.body, &format!("data-memory=\"{id}\""), "</li>");
+    assert!(card.contains("Accepted by <bdi>ada</bdi>") && card.contains("Saved by"));
+    assert!(!card.contains("Still published"));
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_memory_page_resolves_a_concurrent_cli_edit(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.send(&r.linus_cli, &change_json(id, 0, "Before", ""))
+        .await;
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    assert!(page.body.contains("name=\"base\" value=\"1\""));
+    r.send(&r.linus_cli, &change_json(id, 1, "Concurrent", ""))
+        .await;
+    let words = typed_words("Resolved", "Explanation");
+    let refused = app
+        .post(
+            &r.page,
+            Some(&r.linus_cookie),
+            &review_form("edit", id, 1, &words),
+        )
+        .await;
+    for expected in [
+        telmoni_auth::service::STALE_FORM,
+        "Concurrent",
+        "Resolved",
+        "Explanation",
+        "name=\"base\" value=\"2\"",
+    ] {
+        assert!(refused.body.contains(expected), "{expected}");
+    }
+    let saved = app
+        .post(
+            &r.page,
+            Some(&r.linus_cookie),
+            &review_form("edit", id, 2, &words),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::SEE_OTHER);
+    let feed = cli_json(&app, "GET", &r.feed, &r.linus_cli, None).await;
+    assert!(
+        feed.body.contains("Resolved")
+            && feed.body.contains("Explanation")
+            && feed.body.contains("\"version\":3")
+    );
+    assert_eq!(
+        telmoni_auth::test_support::logged(&app.pool, r.lab, "memory.changed").await,
+        2
+    );
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_memory_page_shows_where_each_conflicting_version_applies(pool: PgPool) {
+    let app = app(pool);
+    let r = Reviewing::new(&app).await;
+    let id = Uuid::now_v7();
+    r.send(&r.linus_cli, &change_json(id, 0, "Before", ""))
+        .await;
+    let rival = change_json(id, 1, "Keep this", "")
+        .replace("acme/api", "acme/worker")
+        .replace(
+            r#""kind":"preference""#,
+            r#""kind":"decision","clients":["editor"],"models":["compact"]"#,
+        );
+    r.send(&r.linus_cli, &rival).await;
+    r.send(&r.linus_cli, &change_json(id, 1, "Keep this", ""))
+        .await;
+    let page = app.get(&r.page, Some(&r.linus_cookie)).await;
+    assert!(page.body.contains("data-slot=\"conflict\"") && page.body.contains("acme/api"));
+    let form = review_form("edit", id, 3, &typed_words("Keep this", ""));
+    assert_eq!(
+        app.post(&r.page, Some(&r.linus_cookie), &form).await.status,
+        StatusCode::SEE_OTHER
+    );
+    let feed = cli_json(&app, "GET", &r.feed, &r.linus_cli, None).await;
+    assert!(
+        feed.body.contains("acme/api")
+            && feed.body.contains(r#""rivals":[]"#)
+            && !feed.body.contains("acme/worker")
+    );
+    let conflict = between(&page.body, r#"data-slot="conflict""#, "</ul>");
+    for field in ["acme/worker", "decision", "editor", "compact"] {
+        assert!(conflict.contains(field), "rival missing {field}");
+    }
 }

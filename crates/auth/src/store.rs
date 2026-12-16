@@ -13,7 +13,10 @@ use telmoni_types::{
         WorkspaceSummary,
     },
     evaluation::{AgentTally, Evaluation, KindTally, Recorded, Run, Tests},
-    memory::{Audience, Memory, Scope, Source, State as MemoryState, Version, View},
+    memory::{
+        Audience, Memory, Outcome, Proposal, Review, Scope, Source, Standing, State as MemoryState,
+        Version, View,
+    },
 };
 use uuid::Uuid;
 
@@ -335,6 +338,133 @@ pub async fn founder_email(
         .await
         .map_err(database_error)?
         .ok_or(Error::Unauthenticated)
+}
+
+/// What became of a new deletion code.
+pub enum CodePut {
+    Kept,
+    /// One went less than a minute ago.
+    TooSoon,
+    /// Ten wrong codes in the last day.
+    Spent,
+}
+
+/// `hash` as `person`'s deletion code, for fifteen minutes, in place of any
+/// before it. A day's wrong codes are counted across them.
+pub async fn put_deletion_code(
+    db: &mut PgConnection,
+    person: PersonId,
+    hash: &[u8; 32],
+) -> Result<CodePut, Error> {
+    let first: Option<i32> = sqlx::query_scalar(
+        "INSERT INTO deletion_codes (person_id, code_hash, expires_at)
+         VALUES ($1, $2, now() + interval '15 minutes')
+         ON CONFLICT (person_id) DO NOTHING RETURNING 1",
+    )
+    .bind(person.0)
+    .bind(hash.as_slice())
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(database_error)?;
+    if first.is_some() {
+        return Ok(CodePut::Kept);
+    }
+    let (too_soon, spent): (bool, bool) = sqlx::query_as(
+        "SELECT sent_at > now() - interval '1 minute',
+                misses >= 10 AND counting_at > now() - interval '1 day'
+         FROM deletion_codes WHERE person_id = $1 FOR UPDATE",
+    )
+    .bind(person.0)
+    .fetch_one(&mut *db)
+    .await
+    .map_err(database_error)?;
+    if spent {
+        return Ok(CodePut::Spent);
+    }
+    if too_soon {
+        return Ok(CodePut::TooSoon);
+    }
+    // A day past the first wrong code, the count starts again.
+    sqlx::query(
+        "UPDATE deletion_codes SET code_hash = $2, sent_at = now(),
+                expires_at = now() + interval '15 minutes',
+                misses = CASE WHEN counting_at <= now() - interval '1 day' THEN 0 ELSE misses END,
+                counting_at = CASE WHEN counting_at <= now() - interval '1 day'
+                                   THEN now() ELSE counting_at END
+         WHERE person_id = $1",
+    )
+    .bind(person.0)
+    .bind(hash.as_slice())
+    .execute(db)
+    .await
+    .map_err(database_error)?;
+    Ok(CodePut::Kept)
+}
+
+/// What a typed deletion code turned out to be.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CodeCheck {
+    Right,
+    /// Wrong, and counted.
+    Wrong,
+    /// None sent, or none still live.
+    Missing,
+    /// Ten wrong codes in the last day.
+    Spent,
+}
+
+/// Checks `hash` against `person`'s deletion code, counting a wrong one.
+pub async fn check_deletion_code(
+    db: &mut PgConnection,
+    person: PersonId,
+    hash: &[u8; 32],
+) -> Result<CodeCheck, Error> {
+    let found: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT code_hash = $2, expires_at > now(),
+                misses >= 10 AND counting_at > now() - interval '1 day'
+         FROM deletion_codes WHERE person_id = $1 FOR UPDATE",
+    )
+    .bind(person.0)
+    .bind(hash.as_slice())
+    .fetch_optional(&mut *db)
+    .await
+    .map_err(database_error)?;
+    let Some((right, live, spent)) = found else {
+        return Ok(CodeCheck::Missing);
+    };
+    if spent {
+        return Ok(CodeCheck::Spent);
+    }
+    if !live {
+        return Ok(CodeCheck::Missing);
+    }
+    if right {
+        return Ok(CodeCheck::Right);
+    }
+    sqlx::query(
+        "UPDATE deletion_codes
+         SET misses = CASE WHEN counting_at <= now() - interval '1 day' THEN 1 ELSE misses + 1 END,
+             counting_at = CASE WHEN counting_at <= now() - interval '1 day'
+                                THEN now() ELSE counting_at END
+         WHERE person_id = $1",
+    )
+    .bind(person.0)
+    .execute(db)
+    .await
+    .map_err(database_error)?;
+    Ok(CodeCheck::Wrong)
+}
+
+/// Whether `person`'s last deletion code is still live; `None` for none sent.
+pub async fn deletion_code_live(
+    db: &mut PgConnection,
+    person: PersonId,
+) -> Result<Option<bool>, Error> {
+    sqlx::query_scalar("SELECT expires_at > now() FROM deletion_codes WHERE person_id = $1")
+        .bind(person.0)
+        .fetch_optional(db)
+        .await
+        .map_err(database_error)
 }
 
 pub async fn workspace_signups_open(db: &mut PgConnection) -> Result<bool, Error> {
@@ -1502,12 +1632,14 @@ pub async fn lock_sync(db: &mut PgConnection, workspace: WorkspaceId) -> Result<
     .await
 }
 
-/// A memory of the acting person's as it stands: whose agents it is for, and
-/// its newest version and that version's state.
+/// A memory of the acting person's as it stands: whose agents it is for, its
+/// newest version and that version's state, and whether the team is given a
+/// version of it that has not been withdrawn.
 pub struct MemoryHead {
     pub audience: Audience,
     pub version: i64,
     pub state: MemoryState,
+    pub published: bool,
 }
 
 /// The acting person's memory, locked until the transaction ends; `None`
@@ -1517,12 +1649,14 @@ pub async fn lock_memory(
     workspace: WorkspaceId,
     id: MemoryId,
 ) -> Result<Option<MemoryHead>, Error> {
-    let row: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT m.audience, m.version, v.state
+    let row: Option<(String, i64, String, bool)> = sqlx::query_as(
+        "SELECT m.audience, m.version, v.state, EXISTS (
+             SELECT 1 FROM team_memories t WHERE t.workspace_id = m.workspace_id
+               AND t.memory_id = m.id AND t.retired IS NULL)
          FROM memories m
          JOIN memory_versions v
            ON v.workspace_id = m.workspace_id AND v.memory_id = m.id AND v.version = m.version
-         WHERE m.workspace_id = $1 AND m.id = $2
+         WHERE m.workspace_id = $1 AND m.id = $2 AND m.author_id = app.person_id()
          FOR UPDATE OF m",
     )
     .bind(workspace.0)
@@ -1530,11 +1664,12 @@ pub async fn lock_memory(
     .fetch_optional(db)
     .await
     .map_err(database_error)?;
-    row.map(|(audience, version, state)| {
+    row.map(|(audience, version, state, published)| {
         Ok(MemoryHead {
             audience: stored("memories.audience", &audience)?,
             version,
             state: stored("memory_versions.state", &state)?,
+            published,
         })
     })
     .transpose()
@@ -1583,11 +1718,12 @@ pub async fn insert_memory_version(
         Source::Developer => ("developer", None, None),
         Source::Agent { client, model } => ("agent", Some(client), model.as_ref()),
     };
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO memory_versions (workspace_id, memory_id, version, base, request_id, fact,
              reason, kind, scope, repository, paths, clients, models, state, source,
              source_client, source_model)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         ON CONFLICT (workspace_id, memory_id, request_id) DO NOTHING",
     )
     .bind(workspace.0)
     .bind(id.0)
@@ -1609,11 +1745,17 @@ pub async fn insert_memory_version(
     .execute(db)
     .await
     .map_err(database_error)?;
+    if inserted.rows_affected() == 0 {
+        return Err(Error::Conflict(
+            "That request already made a version.".into(),
+        ));
+    }
     Ok(())
 }
 
-/// Make `version` the memory's newest and move it to the end of the feed;
-/// false when it is no longer the acting person's to change.
+/// Make `version` the memory's newest and move it to the end of its author's
+/// feed; false when it is no longer the acting person's to change, or, for a
+/// review, to review.
 pub async fn advance_memory(
     db: &mut PgConnection,
     workspace: WorkspaceId,
@@ -1642,6 +1784,7 @@ struct MemoryRow {
     version: i64,
     base: i64,
     written_at: String,
+    edited_by: Option<String>,
     fact: String,
     reason: Option<String>,
     kind: String,
@@ -1654,9 +1797,49 @@ struct MemoryRow {
     source: String,
     source_client: Option<String>,
     source_model: Option<String>,
+    // A team memory's proposer and review, on a view's rows alone.
+    #[sqlx(default)]
+    proposer: Option<String>,
+    #[sqlx(default)]
+    retired_version: Option<i64>,
+    #[sqlx(default)]
+    retired_at: Option<String>,
+    #[sqlx(default)]
+    published: bool,
+    #[sqlx(default)]
+    rival: bool,
+    #[sqlx(default)]
+    reviewed: Option<i64>,
+    #[sqlx(default)]
+    outcome: Option<String>,
+    #[sqlx(default)]
+    accepted: Option<i64>,
+    #[sqlx(default)]
+    reviewer: Option<String>,
+    #[sqlx(default)]
+    reviewed_at: Option<String>,
 }
 
 impl MemoryRow {
+    /// The review the row carries, if any.
+    fn review(&mut self) -> Result<Option<Review>, Error> {
+        let (Some(proposal), Some(outcome), Some(reviewer), Some(reviewed_at)) = (
+            self.reviewed,
+            self.outcome.take(),
+            self.reviewer.take(),
+            self.reviewed_at.take(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Review {
+            proposal,
+            outcome: stored("memory_reviews.outcome", &outcome)?,
+            accepted: self.accepted,
+            reviewer,
+            reviewed_at,
+        }))
+    }
+
     fn version(self) -> Result<Version, Error> {
         let scope = match (self.scope.as_str(), self.repository) {
             ("everywhere", None) => Scope::Everywhere,
@@ -1679,6 +1862,7 @@ impl MemoryRow {
             version: self.version,
             base: self.base,
             written_at: self.written_at,
+            edited_by: self.edited_by,
             memory: Memory {
                 fact: self.fact,
                 reason: self.reason,
@@ -1693,20 +1877,28 @@ impl MemoryRow {
     }
 }
 
-/// The columns of the version `v` a [`MemoryRow`] reads, once for both
-/// queries that fill one.
+/// The editor belongs to this version, even when the most recent review
+/// concerns a different proposal.
 macro_rules! memory_columns {
     () => {
         "v.version, v.base,
          app.utc(v.written_at) AS written_at, v.fact, v.reason, v.kind, v.scope,
          v.repository, v.paths, v.clients, v.models, v.state, v.source,
-         v.source_client, v.source_model"
+         v.source_client, v.source_model,
+         CASE WHEN v.state = 'active' AND v.source = 'developer' AND v.base > 0 THEN (
+             SELECT edit.reviewer_label FROM memory_reviews edit
+             WHERE edit.workspace_id = v.workspace_id AND edit.memory_id = v.memory_id
+               AND edit.version = v.base AND edit.accepted = v.version AND edit.edited
+         ) END AS edited_by"
     };
 }
 
-/// The memories the query `$picked` names, as their author reads them, in
-/// its order (`ord`), each with its place in the feed: `$picked` selects
-/// `workspace_id, id, audience, version, seq, ord` from `memories`.
+/// The memories the query `$picked` names, in its order (`ord`), each with
+/// its place in the feed: `$picked` selects `workspace_id, id, audience,
+/// author_id, version, seq, mine, ord` from the private or published feed. One of the acting
+/// person's (`mine`) is read with its rivals and its newest review; a team
+/// memory of someone else's is the version `$picked` names alone, with the
+/// review that accepted it.
 macro_rules! memory_views {
     ($picked:literal) => {
         concat!(
@@ -1715,35 +1907,76 @@ macro_rules! memory_views {
             ")
              SELECT p.id AS memory_id, p.audience, p.version AS head, p.seq, ",
             memory_columns!(),
-            "
+            ",
+             CASE WHEN p.audience = 'team'
+                  THEN coalesce(t.proposer, app.person_label(a.display_name, a.name, a.email)) END AS proposer,
+             CASE WHEN NOT p.mine THEN t.retired END AS retired_version,
+             CASE WHEN NOT p.mine THEN app.utc(t.retired_at) END AS retired_at,
+             coalesce(p.mine AND h.state = 'proposed' AND t.retired IS NULL
+                      AND v.version = t.accepted, false) AS published,
+             v.version > h.base AND v.version < p.version AS rival,
+             r.version AS reviewed, r.outcome, r.accepted, r.reviewer_label AS reviewer,
+             app.utc(r.reviewed_at) AS reviewed_at
              FROM p
+             LEFT JOIN team_memories t ON t.workspace_id = p.workspace_id AND t.memory_id = p.id
              JOIN memory_versions h
                ON h.workspace_id = p.workspace_id AND h.memory_id = p.id AND h.version = p.version
              JOIN memory_versions v
                ON v.workspace_id = p.workspace_id AND v.memory_id = p.id
-              AND (v.version = p.version OR (v.version > h.base AND v.version < p.version))
+              AND (v.version = p.version
+                   OR (p.mine AND h.state = 'proposed' AND t.retired IS NULL AND v.version = t.accepted)
+                   OR (p.mine AND v.version > h.base AND v.version < p.version))
+             LEFT JOIN persons a ON a.id = p.author_id
+             LEFT JOIN LATERAL (
+                 SELECT x.version, x.outcome, x.accepted, x.reviewer_label, x.reviewed_at
+                 FROM memory_reviews x
+                 WHERE x.workspace_id = p.workspace_id AND x.memory_id = p.id
+                   AND (p.mine OR (t.retired IS NULL AND x.accepted = p.version))
+                 ORDER BY x.version DESC LIMIT 1
+             ) r ON true
              ORDER BY p.ord, v.version DESC"
         )
     };
 }
 
 /// Rows grouped into views, each with its place in the feed: a memory's
-/// newest version comes first, its rivals after it.
+/// newest version comes first, then its rivals and any prior approval still in force.
 fn memory_views(rows: Vec<MemoryRow>) -> Result<Vec<(i64, View)>, Error> {
     let mut views: Vec<(i64, View)> = Vec::new();
-    for row in rows {
+    for mut row in rows {
         let id = MemoryId::from(row.memory_id);
         let (seq, head, audience) = (row.seq, row.head, row.audience.clone());
-        let version = row.version()?;
+        let (proposer, review) = (row.proposer.take(), row.review()?);
+        let (published, rival) = (row.published, row.rival);
+        let retirement = row.retired_version.zip(row.retired_at.take());
+        let mut version = row.version()?;
+        let newest = version.version == head;
+        // A withdrawal changes only the approved version's state and revision.
+        if let Some((number, at)) = retirement {
+            version.base = version.version;
+            version.version = number;
+            version.written_at = at;
+            version.memory.state = MemoryState::Retired;
+        }
         match views.last_mut() {
-            Some((_, view)) if view.id == id => view.rivals.push(version),
-            _ if version.version == head => views.push((
+            Some((_, view)) if view.id == id => {
+                if published {
+                    view.published = Some(version.clone());
+                }
+                if rival {
+                    view.rivals.push(version);
+                }
+            }
+            _ if newest => views.push((
                 seq,
                 View {
                     id,
                     audience: stored("memories.audience", &audience)?,
                     head: version,
                     rivals: Vec::new(),
+                    published: None,
+                    proposer,
+                    review,
                 },
             )),
             _ => return Err(unreadable("memories.version")),
@@ -1752,8 +1985,22 @@ fn memory_views(rows: Vec<MemoryRow>) -> Result<Vec<(i64, View)>, Error> {
     Ok(views)
 }
 
-/// The acting person's memories there changed after `since`, oldest change
-/// first: at most `limit`, each with its place in the feed.
+/// Changes when a published memory disappears with its author.
+pub async fn memory_generation(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+) -> Result<Option<String>, Error> {
+    sqlx::query_scalar("SELECT memory_generation::text FROM workspaces WHERE id = $1")
+        .bind(workspace.0)
+        .fetch_optional(db)
+        .await
+        .map_err(database_error)?
+        .ok_or(Error::NotFound)
+}
+
+/// What the acting person's machines are given there after `since`, oldest
+/// change first: their own memories, and the team memories accepted from
+/// everyone else's proposals. At most `limit`, each with its place in the feed.
 pub async fn memories_since(
     db: &mut PgConnection,
     workspace: WorkspaceId,
@@ -1761,8 +2008,15 @@ pub async fn memories_since(
     limit: i64,
 ) -> Result<Vec<(i64, View)>, Error> {
     let rows: Vec<MemoryRow> = sqlx::query_as(memory_views!(
-        "SELECT workspace_id, id, audience, version, seq, row_number() OVER (ORDER BY seq) AS ord
-         FROM memories WHERE workspace_id = $1 AND seq > $2 ORDER BY seq LIMIT $3"
+        "SELECT *, row_number() OVER (ORDER BY seq) AS ord FROM (
+             SELECT workspace_id, id, audience, author_id, version, seq, true AS mine
+             FROM memories
+             WHERE workspace_id = $1 AND author_id = app.person_id() AND seq > $2
+             UNION ALL
+             SELECT workspace_id, memory_id, 'team', author_id, accepted, seq, false
+             FROM team_memories
+             WHERE workspace_id = $1 AND author_id <> app.person_id() AND seq > $2
+         ) given ORDER BY seq LIMIT $3"
     ))
     .bind(workspace.0)
     .bind(since)
@@ -1780,9 +2034,10 @@ pub async fn memories(
     limit: i64,
 ) -> Result<Vec<View>, Error> {
     let rows: Vec<MemoryRow> = sqlx::query_as(memory_views!(
-        "SELECT workspace_id, id, audience, version, seq,
+        "SELECT workspace_id, id, audience, author_id, version, seq, true AS mine,
                 row_number() OVER (ORDER BY seq DESC) AS ord
-         FROM memories WHERE workspace_id = $1 ORDER BY seq DESC LIMIT $2"
+         FROM memories WHERE workspace_id = $1 AND author_id = app.person_id()
+         ORDER BY seq DESC LIMIT $2"
     ))
     .bind(workspace.0)
     .bind(limit)
@@ -1802,8 +2057,8 @@ pub async fn memory(
     id: MemoryId,
 ) -> Result<Option<View>, Error> {
     let rows: Vec<MemoryRow> = sqlx::query_as(memory_views!(
-        "SELECT workspace_id, id, audience, version, seq, 1 AS ord
-         FROM memories WHERE workspace_id = $1 AND id = $2"
+        "SELECT workspace_id, id, audience, author_id, version, seq, true AS mine, 1 AS ord
+         FROM memories WHERE workspace_id = $1 AND id = $2 AND author_id = app.person_id()"
     ))
     .bind(workspace.0)
     .bind(id.0)
@@ -1823,7 +2078,8 @@ macro_rules! memory_version {
             "
              FROM memory_versions v
              JOIN memories m ON m.workspace_id = v.workspace_id AND m.id = v.memory_id
-             WHERE v.workspace_id = $1 AND v.memory_id = $2 AND ",
+             WHERE v.workspace_id = $1 AND v.memory_id = $2 AND m.author_id = app.person_id()
+               AND ",
             $which
         )
     };
@@ -1868,6 +2124,319 @@ pub async fn memory_version(
         .await
         .map_err(database_error)?;
     row.map(audience_and_version).transpose()
+}
+
+/// A proposal's own row, or the row of the one version set beside it.
+#[derive(FromRow)]
+struct ProposalRow {
+    #[sqlx(flatten)]
+    said: MemoryRow,
+    beside: bool,
+    /// The state of the version written next after the proposal's, if any.
+    replaced_by: Option<String>,
+    waiting: Option<i64>,
+    total: i64,
+}
+
+/// The proposals for the team the query `$picked` names, in its order
+/// (`ord`): `$picked` selects `workspace_id, id, version, ord, total`, each
+/// version one proposed. A proposal is read with its review and, in a row
+/// after its own (`beside`), the one version its reader compares it with: the
+/// words accepted, or, while it waits, what the team is given now.
+macro_rules! proposals {
+    ($picked:literal) => {
+        concat!(
+            "WITH p AS (",
+            $picked,
+            ")
+             SELECT m.id AS memory_id, m.audience, m.version AS head, m.seq, ",
+            memory_columns!(),
+            ",
+             app.person_label(a.display_name, a.name, a.email) AS proposer,
+             r.version AS reviewed, r.outcome, r.accepted, r.reviewer_label AS reviewer,
+             app.utc(r.reviewed_at) AS reviewed_at,
+             v.version <> p.version AS beside, n.state AS replaced_by,
+             CASE WHEN m.version > p.version AND h.state = 'proposed' AND NOT EXISTS (
+                      SELECT 1 FROM memory_reviews x
+                      WHERE x.workspace_id = m.workspace_id AND x.memory_id = m.id
+                        AND x.version = m.version)
+                  THEN m.version END AS waiting,
+             p.total
+             FROM p
+             JOIN memories m ON m.workspace_id = p.workspace_id AND m.id = p.id
+             JOIN memory_versions h
+               ON h.workspace_id = m.workspace_id AND h.memory_id = m.id AND h.version = m.version
+             LEFT JOIN memory_versions n
+               ON n.workspace_id = m.workspace_id AND n.memory_id = m.id
+              AND n.version = p.version + 1
+             LEFT JOIN team_memories t ON t.workspace_id = m.workspace_id AND t.memory_id = m.id
+             LEFT JOIN memory_reviews r
+               ON r.workspace_id = m.workspace_id AND r.memory_id = m.id AND r.version = p.version
+             JOIN memory_versions v
+               ON v.workspace_id = m.workspace_id AND v.memory_id = m.id
+              AND (v.version = p.version
+                   OR v.version = r.accepted
+                   OR (r.version IS NULL AND m.version = p.version AND t.retired IS NULL
+                       AND v.version = t.accepted))
+             LEFT JOIN persons a ON a.id = m.author_id
+             ORDER BY p.ord, beside"
+        )
+    };
+}
+
+/// Rows grouped into proposals, each with how many its query found: a
+/// proposal's own row comes first, then the version set beside it.
+fn proposals(rows: Vec<ProposalRow>) -> Result<Matches<Proposal>, Error> {
+    let total = rows.first().map_or(0, |row| row.total);
+    let mut shown: Vec<Proposal> = Vec::new();
+    for row in rows {
+        let mut said = row.said;
+        let id = MemoryId::from(said.memory_id);
+        if row.beside {
+            let other = said.version()?;
+            match shown.last_mut() {
+                Some(Proposal {
+                    id: last, standing, ..
+                }) if *last == id => match standing {
+                    Standing::Waiting { approved } => *approved = Some(other),
+                    Standing::Reviewed { accepted, .. } => *accepted = Some(other),
+                    Standing::Superseded | Standing::Withdrawn => {
+                        return Err(unreadable("memory_versions.version"));
+                    }
+                },
+                _ => return Err(unreadable("memory_versions.version")),
+            }
+            continue;
+        }
+        let head = said.head;
+        let proposer = said.proposer.take().unwrap_or_default();
+        let review = said.review()?;
+        let proposed = said.version()?;
+        let standing = match review {
+            Some(review) => Standing::Reviewed {
+                review,
+                accepted: None,
+            },
+            None if proposed.version == head => Standing::Waiting { approved: None },
+            // Never reviewed: what its proposer wrote next says which.
+            None => match row
+                .replaced_by
+                .as_deref()
+                .map(|state| stored("memory_versions.state", state))
+                .transpose()?
+            {
+                Some(MemoryState::Retired) => Standing::Withdrawn,
+                _ => Standing::Superseded,
+            },
+        };
+        shown.push(Proposal {
+            id,
+            proposer,
+            proposed,
+            standing,
+            waiting: row.waiting,
+        });
+    }
+    Ok(Matches {
+        shown,
+        total: count(total),
+    })
+}
+
+/// The proposals for the team that wait for review there, the longest wait
+/// first: a team memory's newest version, proposed and not yet reviewed. The
+/// first `limit` the acting person sees, and how many there are.
+pub async fn waiting_proposals(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    limit: i64,
+) -> Result<Matches<Proposal>, Error> {
+    let rows: Vec<ProposalRow> = sqlx::query_as(proposals!(
+        "SELECT m.workspace_id, m.id, m.version, row_number() OVER (ORDER BY m.seq) AS ord,
+                count(*) OVER () AS total
+         FROM memories m
+         JOIN memory_versions v
+           ON v.workspace_id = m.workspace_id AND v.memory_id = m.id AND v.version = m.version
+         WHERE m.workspace_id = $1 AND m.audience = 'team' AND v.state = 'proposed'
+           AND NOT EXISTS (
+               SELECT 1 FROM memory_reviews r
+               WHERE r.workspace_id = m.workspace_id AND r.memory_id = m.id
+                 AND r.version = m.version)
+         ORDER BY m.seq LIMIT $2"
+    ))
+    .bind(workspace.0)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    proposals(rows)
+}
+
+/// One proposal for the team, its version `version` and no later one, as the
+/// acting person reads it; `None` when they see no such proposal there.
+pub async fn proposal(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    version: i64,
+) -> Result<Option<Proposal>, Error> {
+    let rows: Vec<ProposalRow> = sqlx::query_as(proposals!(
+        "SELECT m.workspace_id, m.id, v.version, 1 AS ord, 1::bigint AS total
+         FROM memories m
+         JOIN memory_versions v ON v.workspace_id = m.workspace_id AND v.memory_id = m.id
+         WHERE m.workspace_id = $1 AND m.id = $2 AND v.version = $3
+           AND m.audience = 'team' AND v.state = 'proposed'"
+    ))
+    .bind(workspace.0)
+    .bind(id.0)
+    .bind(version)
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    Ok(proposals(rows)?.shown.pop())
+}
+
+/// A team memory as a reviewer finds it, locked until the transaction ends:
+/// its newest version, whatever that says; `None` when the acting person sees
+/// no team memory by that id there.
+pub async fn lock_team_memory(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+) -> Result<Option<Version>, Error> {
+    let row: Option<MemoryRow> = sqlx::query_as(concat!(
+        "SELECT m.id AS memory_id, m.audience, m.version AS head, m.seq, ",
+        memory_columns!(),
+        "
+         FROM memories m
+         JOIN memory_versions v
+           ON v.workspace_id = m.workspace_id AND v.memory_id = m.id AND v.version = m.version
+         WHERE m.workspace_id = $1 AND m.id = $2 AND m.audience = 'team'
+         FOR UPDATE OF m"
+    ))
+    .bind(workspace.0)
+    .bind(id.0)
+    .fetch_optional(db)
+    .await
+    .map_err(database_error)?;
+    row.map(MemoryRow::version).transpose()
+}
+
+/// The reviews of a team memory the review `request` made, or of its proposal
+/// `version`: at most one each, with whether the reviewer and edit match this retry.
+pub async fn memory_reviews(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    (version, request): (i64, RequestId),
+    edit: Option<(&str, Option<&str>)>,
+) -> Result<Vec<(RequestId, Review, bool)>, Error> {
+    #[derive(FromRow)]
+    struct ReviewRow {
+        request_id: Uuid,
+        proposal: i64,
+        outcome: String,
+        accepted: Option<i64>,
+        reviewer: String,
+        reviewed_at: String,
+        same: bool,
+    }
+    let rows: Vec<ReviewRow> = sqlx::query_as(
+        "SELECT request_id, version AS proposal, outcome, accepted,
+                reviewer_label AS reviewer, app.utc(reviewed_at) AS reviewed_at,
+                coalesce(reviewer_id = app.person_id(), false) AND edited = $5
+                AND (NOT edited OR EXISTS (
+                    SELECT 1 FROM memory_versions v
+                    WHERE v.workspace_id = $1 AND v.memory_id = $2 AND v.version = r.accepted
+                      AND v.fact = $6 AND v.reason IS NOT DISTINCT FROM $7)) AS same
+         FROM memory_reviews r
+         WHERE workspace_id = $1 AND memory_id = $2 AND (version = $3 OR request_id = $4)",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .bind(version)
+    .bind(request.0)
+    .bind(edit.is_some())
+    .bind(edit.map(|(fact, _)| fact))
+    .bind(edit.and_then(|(_, reason)| reason))
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                RequestId::from(row.request_id),
+                Review {
+                    proposal: row.proposal,
+                    outcome: stored("memory_reviews.outcome", &row.outcome)?,
+                    accepted: row.accepted,
+                    reviewer: row.reviewer,
+                    reviewed_at: row.reviewed_at,
+                },
+                row.same,
+            ))
+        })
+        .collect()
+}
+
+/// The acting person's review of the proposal `version`, made by `request`:
+/// declined, or accepted as the version `accepted`. Their name is kept as it
+/// is now.
+pub async fn insert_memory_review(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    (version, request): (i64, RequestId),
+    accepted: Option<i64>,
+    edited: bool,
+) -> Result<Review, Error> {
+    let outcome = if accepted.is_some() {
+        Outcome::Accepted
+    } else {
+        Outcome::Declined
+    };
+    let (reviewer, reviewed_at): (String, String) = sqlx::query_as(
+        "INSERT INTO memory_reviews (workspace_id, memory_id, version, request_id, outcome,
+             accepted, edited, reviewer_id, reviewer_label)
+         SELECT $1, $2, $3, $4, $5, $6, $7, p.id, app.person_label(p.display_name, p.name, p.email)
+         FROM persons p WHERE p.id = app.person_id()
+         RETURNING reviewer_label, app.utc(reviewed_at)",
+    )
+    .bind(workspace.0)
+    .bind(id.0)
+    .bind(version)
+    .bind(request.0)
+    .bind(outcome.as_str())
+    .bind(accepted)
+    .bind(edited)
+    .fetch_one(db)
+    .await
+    .map_err(database_error)?;
+    Ok(Review {
+        proposal: version,
+        outcome,
+        accepted,
+        reviewer,
+        reviewed_at,
+    })
+}
+
+/// Give every member's machines `version` of the team memory, at the end of
+/// the feed (`app.publish_memory`): false unless a review accepted it, or it
+/// is its author's retirement of one accepted before.
+pub async fn publish_memory(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    id: MemoryId,
+    version: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT app.publish_memory($1, $2, $3)")
+        .bind(workspace.0)
+        .bind(id.0)
+        .bind(version)
+        .fetch_one(db)
+        .await
+        .map_err(database_error)
 }
 
 #[derive(FromRow)]

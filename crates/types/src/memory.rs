@@ -21,7 +21,8 @@ names! {
     pub enum Audience {
         /// Its author's alone.
         Personal = "personal",
-        /// The workspace's once reviewed; until then its author's alone to see.
+        /// Every member's once its owner or an admin accepts it; until then
+        /// its author's and its reviewers' alone to see.
         Team = "team",
     }
 }
@@ -50,6 +51,16 @@ names! {
         Stale = "stale",
         /// Withdrawn, and kept so that every machine learns it was.
         Retired = "retired",
+    }
+}
+
+names! {
+    /// What a review of a proposal for the team came to.
+    pub enum Outcome {
+        /// Accepted, as proposed or as its reviewer edited it.
+        Accepted = "accepted",
+        /// Declined: no agent but its author's is given it.
+        Declined = "declined",
     }
 }
 
@@ -122,18 +133,87 @@ pub struct Version {
     /// The version it was made from; 0 for the first.
     pub base: i64,
     pub written_at: String,
+    /// The console credits the reviewer who supplied this version's wording.
+    #[serde(skip)]
+    pub edited_by: Option<String>,
     pub memory: Memory,
 }
 
-/// A memory as its author's machines read it: its newest version and, while
-/// edits made from one version on two machines both stand, the others since
-/// that version, newest first. A change from the newest version settles them.
+/// A memory as a person's machines read it. To its author: its newest
+/// version and, while edits made from one version on two machines both stand,
+/// the others since that version, newest first; a change from the newest
+/// version settles them. To another member, a team memory as accepted: the
+/// accepted version alone, or its retirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct View {
     pub id: MemoryId,
     pub audience: Audience,
     pub head: Version,
     pub rivals: Vec<Version>,
+    /// The approved version still in force while its author sees a later proposal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<Version>,
+    /// The proposer, by their name at publication or their current name before it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposer: Option<String>,
+    /// A team memory's review: to its author the newest, to anyone else the
+    /// one that accepted what they are given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Review>,
+}
+
+/// How one proposal for the team was reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Review {
+    /// The version proposed.
+    pub proposal: i64,
+    pub outcome: Outcome,
+    /// The version its acceptance made, in the words accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<i64>,
+    /// Who reviewed it, by the name they went by then.
+    pub reviewer: String,
+    pub reviewed_at: String,
+}
+
+/// A proposal for the team as whoever reviews it reads it: one version of a
+/// team memory, and never a later one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub id: MemoryId,
+    /// Who proposed it, by the name they go by now.
+    pub proposer: String,
+    /// The version proposed.
+    pub proposed: Version,
+    pub standing: Standing,
+    /// A later version of its memory that waits for review now.
+    pub waiting: Option<i64>,
+}
+
+/// Where a proposal for the team stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// Waiting for its review. `approved` is what the team is given now,
+    /// which accepting it replaces.
+    Waiting { approved: Option<Version> },
+    /// Reviewed, and its outcome stands. `accepted` is the version its
+    /// acceptance made, in the words accepted.
+    Reviewed {
+        review: Review,
+        accepted: Option<Version>,
+    },
+    /// Never reviewed: its proposer wrote other words in its place.
+    Superseded,
+    /// Never reviewed: its proposer withdrew it, retiring the memory.
+    Withdrawn,
+}
+
+/// What a review came to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reviewed {
+    pub review: Review,
+    /// Sent before: nothing more was stored or recorded.
+    pub replayed: bool,
 }
 
 /// What a change came to.
@@ -148,9 +228,18 @@ pub struct Written {
 
 impl Change {
     /// Whether it may be stored ([`Memory::check`]).
+    /// A team memory is sent only as a proposal or its retirement: only a
+    /// review makes it any agent's but its author's.
     pub fn check(&self) -> Result<(), Error> {
         if self.base < 0 {
             return Err(Error::Invalid("A base version is 0 or more.".into()));
+        }
+        if self.audience == Audience::Team
+            && !matches!(self.memory.state, State::Proposed | State::Retired)
+        {
+            return Err(Error::Invalid(
+                "A team memory waits for review before any agent is given it.".into(),
+            ));
         }
         self.memory.check(self.audience)
     }
@@ -158,7 +247,7 @@ impl Change {
 
 impl Memory {
     /// Whether it may be stored: each text and list within bounds, and a team
-    /// memory in one repository and waiting for review, or withdrawn.
+    /// memory in one repository.
     pub fn check(&self, audience: Audience) -> Result<(), Error> {
         line("A fact", &self.fact, FACT_LEN)?;
         if let Some(reason) = &self.reason {
@@ -188,17 +277,10 @@ impl Memory {
                 label("A model's name", model)?;
             }
         }
-        if audience == Audience::Team {
-            if self.scope == Scope::Everywhere {
-                return Err(Error::Invalid(
-                    "A team memory belongs to one repository.".into(),
-                ));
-            }
-            if !matches!(self.state, State::Proposed | State::Retired) {
-                return Err(Error::Invalid(
-                    "A team memory waits for review before any agent is given it.".into(),
-                ));
-            }
+        if audience == Audience::Team && self.scope == Scope::Everywhere {
+            return Err(Error::Invalid(
+                "A team memory belongs to one repository.".into(),
+            ));
         }
         Ok(())
     }
@@ -365,6 +447,12 @@ mod tests {
         let mut withdrawn = proposed_for_the_team();
         withdrawn.memory.state = State::Retired;
         assert_eq!(withdrawn.check(), Ok(()));
+        // A review's acceptance stores what no machine may send.
+        let mut accepted = proposed_for_the_team().memory;
+        accepted.state = State::Active;
+        assert_eq!(accepted.check(Audience::Team), Ok(()));
+        accepted.scope = Scope::Everywhere;
+        assert!(accepted.check(Audience::Team).is_err());
         let mut nested = personal();
         nested.memory.scope = Scope::Paths {
             repository: "acme/api".into(),

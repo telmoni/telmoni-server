@@ -11,7 +11,7 @@ use sqlx::{
     migrate::MigrateError,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
-use telmoni_auth::{Auth, Billing, Entitlements, NoLimits};
+use telmoni_auth::{Auth, Billing, Entitlements, NoLimits, service::DeletionCodes};
 use telmoni_auth_provider::SignIn;
 use telmoni_mail::MailSender;
 use telmoni_oidc::{Oidc, OidcConfig};
@@ -42,6 +42,10 @@ pub struct Parts {
     pub billing: Option<Arc<dyn Billing>>,
     /// `None`: invitations are links to pass on, not mail.
     pub mail: Option<Arc<dyn MailSender>>,
+    /// Every account deletion takes a mailed code, and one without a verified
+    /// address is refused. Otherwise a code is asked for whenever mail goes
+    /// and the address is verified. Needs `mail`.
+    pub deletion_code_required: bool,
 }
 
 impl Default for Parts {
@@ -52,6 +56,7 @@ impl Default for Parts {
             sign_in: None,
             billing: None,
             mail: None,
+            deletion_code_required: false,
         }
     }
 }
@@ -258,6 +263,12 @@ pub async fn assemble(
     parts: Parts,
     build: Option<&Migrator>,
 ) -> anyhow::Result<Auth> {
+    let codes = match (parts.mail.is_some(), parts.deletion_code_required) {
+        (true, true) => DeletionCodes::Required,
+        (true, false) => DeletionCodes::WhenVerified,
+        (false, false) => DeletionCodes::Off,
+        (false, true) => anyhow::bail!("account deletion codes are required, and no mail goes"),
+    };
     let started = Instant::now();
     let pool = PgPoolOptions::new()
         .max_connections(settings.connections)
@@ -290,8 +301,9 @@ pub async fn assemble(
         billing = parts.billing.is_some(),
         "access settings"
     );
-    let auth =
-        Auth::new(pool, parts.sign_in, parts.entitlements).with_signups(settings.signups_open);
+    let auth = Auth::new(pool, parts.sign_in, parts.entitlements)
+        .with_signups(settings.signups_open)
+        .with_deletion_codes(codes);
     Ok(match parts.billing {
         Some(billing) => auth.with_billing(billing),
         None => auth,
@@ -467,6 +479,24 @@ mod tests {
         );
         assert!(read(&[APP, ("AUTH_DISABLE_SIGNUP", "yes")]).is_err());
         assert!(read(&[APP, ("AUTH_DISABLE_SIGNUP", "")]).is_err());
+    }
+
+    /// A deployment that requires deletion codes and sends no mail stops
+    /// before anything is touched.
+    #[sqlx::test(migrations = false)]
+    async fn required_deletion_codes_need_mail(_: PgPoolOptions, owner: PgConnectOptions) {
+        let parts = Parts {
+            deletion_code_required: true,
+            ..Parts::default()
+        };
+        let error = assemble(serving(owner), parts, None)
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(
+            error.to_string(),
+            "account deletion codes are required, and no mail goes"
+        );
     }
 
     /// A bad application login stops startup without exposing Postgres's error text.

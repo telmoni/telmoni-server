@@ -7,7 +7,7 @@ Telmoni puts the coding agents a developer already uses behind one chat in the t
 - accounts, each with a workspace made with it that its owner can rename, and as many more as they create, while workspace sign-ups are open;
 - workspaces: their members and roles, and invitations by link or email address;
 - an audit log and a documentation assistant, each a workspace's own;
-- what a developer's machines share with a workspace: memories, each its author's alone, and evaluation records every member reads, through `/cli/v1` and the console's Memory and Evaluations pages;
+- what a developer's machines share with a workspace: personal memories, team proposals that its owner and admins review in the console before any other member’s agent is given them, and evaluation records every member reads, through `/cli/v1` and the console's Memory and Evaluations pages;
 - sign-in through OpenID Connect and browser approval for CLI device sign-in.
 
 It is one Rust server, `telmoni-server`, over Postgres, where row-level security keeps each workspace's data its own. The web app is server-rendered with Topcoat: no wasm, no Node. A deployment can bring its own sign-in, mail, limits and billing through `telmoni_server::Parts`, and its own migrations beside the core's.
@@ -27,7 +27,7 @@ cargo xtask dev
 
 `cargo xtask dev` and `cargo xtask db` apply the migrations with the server's own `migrate` command before anything serves; the server never migrates. `cargo xtask check` runs cargo-deny when it is installed (`cargo install cargo-deny --version 0.19.4 --locked`) and skips it otherwise.
 
-`cargo xtask dev` starts Postgres, a local [Dex](https://dexidp.io) for sign-in and [Mailpit](https://mailpit.axllent.org) for mail, then serves http://127.0.0.1:3000 and rebuilds on every change. Sign in as `ada@example.com` or `grace@example.com`, password `password`, at that address only: it is the one redirect the local Dex knows. Invitation mail lands in http://127.0.0.1:8025. A first run copies `.env.example` to `.env`, which lists every setting. The local tasks use the server's dotenv syntax, including quoted values and spaces around `=`. An exported setting takes precedence. Use `127.0.0.1` for this stack. Keep the demo listener on loopback and off public tunnels because its sign-in accounts have published passwords.
+`cargo xtask dev` starts Postgres, a local [Dex](https://dexidp.io) for sign-in and [Mailpit](https://mailpit.axllent.org) for mail, then serves http://127.0.0.1:3000 and rebuilds on every change. Sign in as `ada@example.com` or `grace@example.com`, password `password`, at that address only: it is the one redirect the local Dex knows. Invitation and account deletion mail lands in http://127.0.0.1:8025. A first run copies `.env.example` to `.env`, which lists every setting. The local tasks use the server's dotenv syntax, including quoted values and spaces around `=`. An exported setting takes precedence. Use `127.0.0.1` for this stack. Keep the demo listener on loopback and off public tunnels because its sign-in accounts have published passwords.
 
 ## Tasks
 
@@ -65,7 +65,7 @@ APP_DATABASE_URL=postgresql://telmoni_app:…@db/telmoni telmoni-server # serves
 - A TLS-terminating proxy and an explicit `PUBLIC_URL` set to the HTTPS address people visit. Bind `HOST` to loopback for a same-host proxy or tunnel, or to a private interface reachable by the proxy. A container can use `0.0.0.0` on an isolated network.
 - If you trust forwarding headers, restrict access to the HTTP listener to your proxy chain. Set `TRUSTED_PROXY_HOPS` to the number of addresses your trusted proxies append to `X-Forwarded-For`, usually one for each proxy. The edge must replace client-supplied forwarding and location headers. `LOCATION_HEADERS` should name only proxy-supplied place fields such as city or country.
 
-To email invitations, set `SMTP_URL`. A username in the URL requires a password. Omit both for anonymous SMTP. Without `SMTP_URL`, you can share invitation links yourself.
+To email invitations and the code that confirms deleting an account, set `SMTP_URL`. A username in the URL requires a password. Omit both for anonymous SMTP. Without `SMTP_URL`, you can share invitation links yourself, and an account is deleted with its typed phrase alone.
 
 Servers sharing one PostgreSQL database share sign-in limits and the assistant's eight response slots. A restart preserves the rolling sign-in windows. If a worker exits unexpectedly, its slot becomes available at the response deadline.
 

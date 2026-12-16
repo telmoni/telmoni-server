@@ -428,10 +428,23 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 <p>
                     "Memory, under Agents, lists the memories your machines send to the workspace through the CLI's routes ("
                     <code>"/cli/v1"</code>
-                    "), the 500 last changed first: each one's words and the reason for it, its state (proposed, active, stale or retired), its kind, where it applies, and whether you wrote it or an agent saved it. Only you see your memories, one proposed for the team included."
+                    "), the 500 last changed first: each one's words and the reason for it, its status (proposed, declined, active, stale or retired), its kind, where it applies, and whether you wrote it, an agent saved it or a reviewer edited it. Only you see personal memories. A proposal for the team waits for the owner or an admin to review it. Other members' agents receive only approved wording."
                 </p>
                 <p>
-                    "Edit a memory's words, or retire it, on the page. The change is made from the version the page showed: if one of your machines changed the memory meanwhile, the page shows its newest version, keeping what you typed, to save again. When two machines changed a memory from the same version, both changes are shown until it is saved again from the newest. A change the page refuses is shown with what you typed, even for a memory past the 500 listed."
+                    "Edit a memory's words, or retire it, on the page. The change is made from the version the page showed: if one of your machines changed the memory meanwhile, the page shows its newest version, keeping what you typed, to save again. When versions conflict, compare their wording, kind, scope and restrictions. Saving resolves the conflict using the newest version’s kind, scope and restrictions. A change the page refuses is shown with what you typed, even for a memory past the 500 listed."
+                </p>
+                <p>
+                    "Your team memories show whether a proposal is waiting for review, who declined it or who accepted it. If you propose a replacement, the page also shows the approved version your team still receives until the replacement is accepted or the memory is retired."
+                </p>
+                <h2>"Reviewing for the team"</h2>
+                <p>
+                    "The owner and admins of a workspace review what its members propose for the team. Their Memory page lists the proposals that wait under Waiting for review, the longest wait first, with how many there are, and their own memories under Your memories. It lists up to 500 and says so when more wait. No other member sees the list, its count or a proposal that is not their own, and no agent but the proposer's is given a proposal."
+                </p>
+                <p>
+                    "Open a proposal to read what was proposed and why, who proposed it and when, its kind, and where it applies. When it would replace wording the team already has, that wording is shown beside it. Then accept it, edit its words and accept those, or decline it. Other members' agents receive an accepted proposal in the words accepted, with the names of its proposer and of its reviewer. A declined proposal is given to no agent but its proposer's own, and wording the team already had stays in force. An owner or admin reviews their own proposals the same way. A decision stands: other words need a new proposal."
+                </p>
+                <p>
+                    "A proposal's address names one version of it, and stays that version's address. After the review it shows what was decided and by whom, with the words accepted beside the words proposed when they differ. If its proposer changed or withdrew it before its review, the address says which, links to a later version when one waits, and a form opened before that decides nothing. When two reviewers decide the same version at once, the first decision stands and the second reviewer is shown it. A form sent twice decides once. To anyone who may not review, there is nothing at the address, nor to anyone once its proposer has left the workspace."
                 </p>
                 <h2>"Evaluations"</h2>
                 <p>
@@ -440,7 +453,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 <p>
                     "Each label in a memory or evaluation can contain up to "
                     (telmoni_types::name::LABEL_LEN)
-                    " characters. A read-only workspace still shows both pages, and takes no change from the page or a machine."
+                    " characters. A read-only workspace still shows both pages, with what waits for review and what was decided. It takes no review, and no change from the page or a machine."
                 </p>
                 <h2>"Usage"</h2>
                 <p>
@@ -478,13 +491,13 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         <tr>
                             <td>"Admin"</td>
                             <td>
-                                "Runs the workspace: invitations, roles, the audit log. Can rename the workspace, but cannot delete it."
+                                "Runs the workspace: invitations, roles, the audit log, and reviewing what members propose for the team. Can rename the workspace, but cannot delete it."
                             </td>
                         </tr>
                         <tr>
                             <td>"Member"</td>
                             <td>
-                                "Sees its members, but not its audit log, Usage, open invitations or Settings. Can leave."
+                                "Sees its members, but not its audit log, Usage, open invitations, Settings or what others propose for the team. Can leave."
                             </td>
                         </tr>
                     </tbody>
@@ -522,7 +535,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                         "Members: invited, joined, role changed, removed, left, deleted their account; invitations revoked or declined."
                     </li>
                     <li>
-                        "What machines share: a memory written, changed or retired, by its ID and version, never its words; an evaluation record shared, by its ID."
+                        "What machines share: a memory written, changed or retired, by its ID and version, never its words; a proposal for the team accepted or declined, by its memory's ID and versions, never its words; an evaluation record shared, by its ID."
                     </li>
                 </ul>
                 <h2>"Exporting it"</h2>
@@ -608,7 +621,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     (DELETION_WORD)
                     " followed by each workspace's name, one box per workspace. Match the capitalization shown. Leading, trailing and repeated whitespace are ignored. If you own none, type "
                     (DELETION_WORD)
-                    ". If you gain another workspace after opening the page, reload it to confirm the new name. Where billing is enabled, it can refuse deletion and show the reason before your account or workspaces are removed. After deletion, your browser goes through provider logout if supported."
+                    ". If you gain another workspace after opening the page, reload it to confirm the new name. Where this server sends mail and your provider verified your email address, Email me a code first: it mails a 6-digit code that works for 15 minutes, and Delete account asks for it. You can send a new code a minute after the last; ten wrong codes in a day stop the tries until the day is out. A deployment can require the code for every account, and then an account without a verified address cannot be deleted from the page. Where billing is enabled, it can refuse deletion and show the reason before your account or workspaces are removed. After deletion, your browser goes through provider logout if supported."
                 </p>
             }
             "self-hosting" => {
@@ -747,7 +760,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                                 <code>"MAIL_FROM"</code>
                             </td>
                             <td>
-                                "SMTP mail for self-hosted invitations ("
+                                "SMTP mail for self-hosted invitations and account deletion codes ("
                                 <code>"smtp://host:587?tls=required"</code>
                                 ", "
                                 <code>"smtps://user:pass@host"</code>

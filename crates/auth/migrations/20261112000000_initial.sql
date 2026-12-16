@@ -150,6 +150,19 @@ CREATE TABLE device_code_misses (
 );
 CREATE INDEX device_code_misses_person_idx ON device_code_misses (person_id, missed_at);
 
+-- The code mailed to confirm deleting an account: only the SHA-256 of the
+-- person's id and the code is kept, for fifteen minutes. A new one replaces
+-- it at most once a minute; ten wrong codes in a day stop the tries until
+-- the day is out, counted from the first.
+CREATE TABLE deletion_codes (
+    person_id   uuid        PRIMARY KEY REFERENCES persons (id) ON DELETE CASCADE,
+    code_hash   bytea       NOT NULL CHECK (octet_length(code_hash) = 32),
+    sent_at     timestamptz NOT NULL DEFAULT now(),
+    expires_at  timestamptz NOT NULL,
+    misses      integer     NOT NULL DEFAULT 0 CHECK (misses BETWEEN 0 AND 10),
+    counting_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Workspace creation can be closed while accounts and invitations remain available.
 CREATE TABLE feature_flags (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -169,6 +182,7 @@ GRANT SELECT (version, checksum, success) ON _sqlx_migrations TO telmoni_app;
 -- shared with. `is_default` marks the one made with its founder's account:
 -- at most one a person, renamed freely, deleted only with them.
 CREATE TABLE workspaces (
+    memory_generation uuid,
     id         uuid PRIMARY KEY,
     name       text        NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 80),
     created_by uuid        NOT NULL REFERENCES persons (id) ON DELETE CASCADE,
@@ -262,7 +276,7 @@ CREATE TABLE audit_events (
         'member.invited', 'member.joined', 'member.role_changed',
         'member.removed', 'member.left', 'member.account_deleted', 'invite.revoked',
         'invite.declined', 'memory.created', 'memory.changed', 'memory.retired',
-        'evaluation.recorded')),
+        'memory.accepted', 'memory.declined', 'evaluation.recorded')),
     detail       text        NOT NULL DEFAULT '',
     at           timestamptz NOT NULL DEFAULT clock_timestamp()
 );
@@ -391,6 +405,7 @@ BEGIN
 END
 $$;
 
+-- FOR SHARE also holds a reviewer's role against demotion.
 -- Hold a workspace the acting person is in, and their membership, until their
 -- write commits, so the workspace's deletion and their removal wait for the
 -- write. Taken before their own row: the deletion holds the workspace, then
@@ -402,7 +417,7 @@ BEGIN
     PERFORM 1 FROM workspaces WHERE id = workspace FOR KEY SHARE;
     IF NOT FOUND THEN RETURN false; END IF;
     PERFORM 1 FROM workspace_members
-        WHERE workspace_id = workspace AND person_id = app.person_id() FOR KEY SHARE;
+        WHERE workspace_id = workspace AND person_id = app.person_id() FOR SHARE;
     RETURN FOUND;
 END
 $$;
@@ -862,7 +877,9 @@ GRANT USAGE ON SEQUENCE sync_feed TO telmoni_app;
 -- kept: an edit made from an older version stands beside the newer ones
 -- until a change from the newest settles them, and a retirement is a version
 -- too, so a machine that last read before it learns of it. `seq` moves with
--- each version.
+-- each version and each review, for its author's machines.
+--
+-- A private head can advance while the last approval stays in team_memories.
 CREATE TABLE memories (
     workspace_id uuid NOT NULL,
     id uuid NOT NULL,
@@ -878,8 +895,18 @@ CREATE INDEX memories_feed ON memories (workspace_id, author_id, seq);
 ALTER TABLE memories ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, INSERT (workspace_id, id, author_id, audience, version, seq),
     UPDATE (version, seq) ON memories TO telmoni_app;
-CREATE POLICY memories_author ON memories TO telmoni_app
+CREATE POLICY memories_read ON memories FOR SELECT TO telmoni_app
+    USING (app.role_in(workspace_id) IS NOT NULL
+        AND (author_id = app.person_id()
+             OR (audience = 'team' AND app.manages(workspace_id))));
+CREATE POLICY memories_write ON memories FOR INSERT TO telmoni_app
+    WITH CHECK (author_id = app.person_id() AND app.role_in(workspace_id) IS NOT NULL);
+CREATE POLICY memories_author ON memories FOR UPDATE TO telmoni_app
     USING (author_id = app.person_id() AND app.role_in(workspace_id) IS NOT NULL);
+-- A review moves a team memory on: to the version it accepted, or its place in
+-- its author's feed for a decline.
+CREATE POLICY memories_review ON memories FOR UPDATE TO telmoni_app
+    USING (audience = 'team' AND app.manages(workspace_id));
 
 -- `telmoni_types::memory`, field for field.
 CREATE TABLE memory_versions (
@@ -910,14 +937,145 @@ CREATE TABLE memory_versions (
     CHECK ((source = 'agent') = (source_client IS NOT NULL)),
     CHECK (source = 'agent' OR source_model IS NULL)
 );
+-- The public pointer always names approved text. Withdrawal has its own
+-- number and time so the private retirement payload stays with the author.
+CREATE TABLE team_memories (
+    workspace_id uuid NOT NULL,
+    memory_id uuid NOT NULL,
+    author_id uuid NOT NULL,
+    proposer text NOT NULL,
+    accepted bigint NOT NULL,
+    seq bigint NOT NULL,
+    retired bigint CHECK (retired > accepted),
+    retired_at timestamptz,
+    CHECK ((retired IS NULL) = (retired_at IS NULL)),
+    PRIMARY KEY (workspace_id, memory_id),
+    FOREIGN KEY (workspace_id, memory_id, accepted)
+        REFERENCES memory_versions (workspace_id, memory_id, version) ON DELETE CASCADE
+);
+CREATE INDEX team_memories_feed ON team_memories (workspace_id, seq);
+ALTER TABLE team_memories ENABLE ROW LEVEL SECURITY;
+GRANT SELECT ON team_memories TO telmoni_app;
+CREATE POLICY team_memories_read ON team_memories FOR SELECT TO telmoni_app
+    USING (app.role_in(workspace_id) IS NOT NULL);
+
+-- A membership cascade leaves no version to pull. Invalidate even an empty feed.
+CREATE FUNCTION app.invalidate_memory_feed() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+BEGIN
+    UPDATE workspaces SET memory_generation = gen_random_uuid() WHERE id = OLD.workspace_id;
+    RETURN OLD;
+END
+$$;
+CREATE TRIGGER invalidate_memory_feed AFTER DELETE ON team_memories
+    FOR EACH ROW EXECUTE FUNCTION app.invalidate_memory_feed();
+
 -- Kept as written: a version is never changed or removed but with its memory.
+-- Its author reads every version, a reviewer every version of a team memory,
+-- and any other member only the one accepted.
 ALTER TABLE memory_versions ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, INSERT (workspace_id, memory_id, version, base, request_id, fact, reason, kind,
     scope, repository, paths, clients, models, state, source, source_client, source_model)
     ON memory_versions TO telmoni_app;
-CREATE POLICY memory_versions_author ON memory_versions TO telmoni_app
+CREATE POLICY memory_versions_read ON memory_versions FOR SELECT TO telmoni_app
     USING (EXISTS (SELECT 1 FROM memories m
-                   WHERE m.workspace_id = memory_versions.workspace_id AND m.id = memory_id));
+                   WHERE m.workspace_id = memory_versions.workspace_id AND m.id = memory_id)
+        OR EXISTS (SELECT 1 FROM team_memories t
+                   WHERE (t.workspace_id, t.memory_id, t.accepted) =
+                         (memory_versions.workspace_id, memory_versions.memory_id, memory_versions.version)));
+CREATE POLICY memory_versions_write ON memory_versions FOR INSERT TO telmoni_app
+    WITH CHECK (EXISTS (SELECT 1 FROM memories m
+                        WHERE m.workspace_id = memory_versions.workspace_id AND m.id = memory_id
+                          AND (m.author_id = app.person_id()
+                               OR (m.audience = 'team' AND app.manages(m.workspace_id)))));
+
+-- What a review of a proposal for the team came to, once for each version
+-- proposed: accepted, with the version made in the words accepted (the
+-- proposal's, or its reviewer's edit of them), or declined. The reviewer's
+-- name is kept as it was, as the audit log keeps its actor's.
+CREATE TABLE memory_reviews (
+    workspace_id uuid NOT NULL,
+    memory_id uuid NOT NULL,
+    version bigint NOT NULL,
+    -- The review's own id: sent again, it makes nothing more.
+    request_id uuid NOT NULL,
+    outcome text NOT NULL CHECK (outcome IN ('accepted', 'declined')),
+    accepted bigint CHECK (accepted = version + 1),
+    edited boolean NOT NULL DEFAULT false CHECK (NOT edited OR outcome = 'accepted'),
+    FOREIGN KEY (workspace_id, memory_id, accepted)
+        REFERENCES memory_versions (workspace_id, memory_id, version) ON DELETE CASCADE,
+    reviewer_id uuid REFERENCES persons (id) ON DELETE SET NULL,
+    reviewer_label text NOT NULL,
+    reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (workspace_id, memory_id, version),
+    UNIQUE (workspace_id, memory_id, request_id),
+    FOREIGN KEY (workspace_id, memory_id, version)
+        REFERENCES memory_versions (workspace_id, memory_id, version) ON DELETE CASCADE,
+    CHECK ((outcome = 'accepted') = (accepted IS NOT NULL))
+);
+CREATE INDEX memory_reviews_reviewer ON memory_reviews (reviewer_id) WHERE reviewer_id IS NOT NULL;
+ALTER TABLE memory_reviews ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT (workspace_id, memory_id, version, request_id, outcome, accepted,
+    reviewer_id, reviewer_label, edited) ON memory_reviews TO telmoni_app;
+CREATE POLICY memory_reviews_read ON memory_reviews FOR SELECT TO telmoni_app
+    USING (EXISTS (SELECT 1 FROM memories m
+                   WHERE m.workspace_id = memory_reviews.workspace_id AND m.id = memory_id)
+        OR EXISTS (SELECT 1 FROM team_memories t
+                   WHERE (t.workspace_id, t.memory_id, t.accepted) =
+                         (memory_reviews.workspace_id, memory_reviews.memory_id, memory_reviews.accepted)
+                     AND t.retired IS NULL));
+CREATE POLICY memory_reviews_write ON memory_reviews FOR INSERT TO telmoni_app
+    WITH CHECK (reviewer_id = app.person_id() AND app.manages(workspace_id)
+        AND EXISTS (SELECT 1 FROM memories m
+                    WHERE m.workspace_id = memory_reviews.workspace_id AND m.id = memory_id
+                      AND m.audience = 'team'
+                      AND m.version = coalesce(memory_reviews.accepted, memory_reviews.version))
+        AND EXISTS (SELECT 1 FROM memory_versions p
+                    WHERE (p.workspace_id, p.memory_id, p.version) =
+                          (memory_reviews.workspace_id, memory_reviews.memory_id, memory_reviews.version)
+                      AND p.state = 'proposed')
+        AND (accepted IS NULL OR EXISTS (
+            SELECT 1 FROM memory_versions a
+            WHERE (a.workspace_id, a.memory_id, a.version) =
+                  (memory_reviews.workspace_id, memory_reviews.memory_id, memory_reviews.accepted)
+              AND a.state = 'active' AND a.base = memory_reviews.version
+              AND a.request_id = memory_reviews.request_id)));
+
+-- Serialize direct publication with the feed. Only a review can replace the
+-- approved payload, even when its author withdraws it.
+CREATE FUNCTION app.publish_memory(workspace uuid, memory uuid, version bigint) RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    author uuid;
+    current_state text;
+    written timestamptz;
+BEGIN
+    IF app.role_in($1) IS NULL THEN RETURN false; END IF;
+    PERFORM pg_advisory_xact_lock(app.sync_lock($1));
+    SELECT m.author_id, v.state, v.written_at INTO author, current_state, written
+    FROM memories m JOIN memory_versions v
+      ON (v.workspace_id, v.memory_id, v.version) = (m.workspace_id, m.id, m.version)
+    WHERE m.workspace_id = $1 AND m.id = $2 AND m.audience = 'team' AND m.version = $3
+    FOR UPDATE OF m;
+    IF NOT FOUND THEN RETURN false; END IF;
+
+    IF current_state = 'retired' AND author = app.person_id() THEN
+        UPDATE team_memories SET retired = $3, retired_at = written, seq = nextval('sync_feed')
+        WHERE workspace_id = $1 AND memory_id = $2 AND retired IS NULL AND accepted < $3;
+        RETURN FOUND;
+    END IF;
+    IF current_state <> 'active' OR NOT app.manages($1) THEN RETURN false; END IF;
+    INSERT INTO team_memories AS t (workspace_id, memory_id, author_id, proposer, accepted, seq)
+    SELECT $1, $2, author, app.person_label(p.display_name, p.name, p.email), $3, nextval('sync_feed')
+    FROM persons p JOIN memory_reviews r ON r.workspace_id = $1 AND r.memory_id = $2
+    WHERE p.id = author AND r.accepted = $3 AND r.reviewer_id = app.person_id()
+    ON CONFLICT (workspace_id, memory_id) DO UPDATE
+        SET accepted = EXCLUDED.accepted, proposer = EXCLUDED.proposer, seq = EXCLUDED.seq,
+            retired = NULL, retired_at = NULL
+        WHERE coalesce(t.retired, t.accepted) < EXCLUDED.accepted;
+    RETURN FOUND;
+END
+$$;
 
 -- An evaluation's record, as one member shared it with the workspace: every
 -- member reads it, and nobody changes it once sent. Records outlive their
@@ -1090,7 +1248,8 @@ CREATE FUNCTION app.audit(workspace uuid, action text, detail text)
                             'memory.retired','evaluation.recorded') THEN true
             WHEN action IN ('member.created','workspace.created')
                 THEN app.role_in(workspace) = 'owner'
-            WHEN action IN ('workspace.renamed','member.invited','member.role_changed','member.removed','invite.revoked')
+            WHEN action IN ('workspace.renamed','member.invited','member.role_changed','member.removed','invite.revoked',
+                            'memory.accepted','memory.declined')
                 THEN app.manages(workspace)
             ELSE false END, false) THEN
             RAISE EXCEPTION 'You cannot record that action.' USING ERRCODE = '42501';
@@ -1311,6 +1470,8 @@ GRANT EXECUTE ON FUNCTION
     app.person_lock(uuid), app.identity_lock(text, text),
     app.address_lock(text), app.billing_lock(uuid),
     app.members_lock(uuid), app.agent_questions_lock(), app.sync_lock(uuid),
+    -- What machines share.
+    app.publish_memory(uuid, uuid, bigint),
     -- Sign-in and sessions.
     app.sign_in_salt(), app.sign_in_retry_after(text, integer),
     app.save_login_attempt(text, text, text), app.take_login_attempt(text),
@@ -1356,6 +1517,14 @@ ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, DELETE ON sessions TO telmoni_app;
 GRANT INSERT (token_hash, person_id, expires_at, provider_session, user_agent, location) ON sessions TO telmoni_app;
 CREATE POLICY sessions_own ON sessions TO telmoni_app
+    USING (person_id = app.person_id())
+    WITH CHECK (person_id = app.person_id());
+
+-- Deletion codes: each person's own.
+ALTER TABLE deletion_codes ENABLE ROW LEVEL SECURITY;
+GRANT SELECT, INSERT, DELETE ON deletion_codes TO telmoni_app;
+GRANT UPDATE (code_hash, sent_at, expires_at, misses, counting_at) ON deletion_codes TO telmoni_app;
+CREATE POLICY deletion_codes_own ON deletion_codes TO telmoni_app
     USING (person_id = app.person_id())
     WITH CHECK (person_id = app.person_id());
 

@@ -86,6 +86,48 @@ pub fn user_code(typed: &str) -> Option<String> {
         .then_some(code)
 }
 
+/// How many digits a deletion code has.
+const DELETION_CODE_LEN: usize = 6;
+
+/// A fresh deletion code: each digit from one of a token's six-bit
+/// characters, those below 60 falling evenly on the ten digits.
+#[must_use]
+pub fn new_deletion_code() -> String {
+    const SEXTETS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut code = String::with_capacity(DELETION_CODE_LEN);
+    while code.len() < DELETION_CODE_LEN {
+        let token = new_token();
+        let digits = token[..TOKEN_LEN - 1]
+            .chars()
+            .filter_map(|c| SEXTETS.find(c))
+            .filter(|&bits| bits < 60)
+            .filter_map(|bits| char::from_digit(u32::try_from(bits % 10).ok()?, 10));
+        code.extend(digits.take(DELETION_CODE_LEN - code.len()));
+    }
+    code
+}
+
+/// What a person typed as a deletion code, without spaces or hyphens;
+/// `None` when that is no deletion code.
+#[must_use]
+pub fn deletion_code(typed: &str) -> Option<String> {
+    let code: String = typed
+        .chars()
+        .filter(|&c| !c.is_whitespace() && c != '-')
+        .collect();
+    (code.len() == DELETION_CODE_LEN && code.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+}
+
+/// What the database stores in place of `person`'s deletion code: salted by
+/// their id, so one table of a million hashes does not answer every row.
+#[must_use]
+pub fn deletion_code_hash(person: uuid::Uuid, code: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(person.as_bytes());
+    hash.update(code.as_bytes());
+    hash.finalize().into()
+}
+
 /// A user code as people read it, in two halves: `BCDF-GHJK`.
 #[must_use]
 pub fn show_user_code(code: &str) -> String {
@@ -423,6 +465,31 @@ mod tests {
             );
         }
         assert_ne!(codes[0], codes[1]);
+    }
+
+    /// A deletion code is six digits, every digit turns up, and it is read
+    /// back with spaces or a hyphen.
+    #[test]
+    fn deletion_codes_draw_on_every_digit() {
+        let codes: Vec<String> = (0..1000).map(|_| new_deletion_code()).collect();
+        for code in &codes {
+            assert_eq!(deletion_code(code).as_deref(), Some(code.as_str()));
+        }
+        for digit in '0'..='9' {
+            assert!(codes.iter().any(|code| code.contains(digit)), "{digit}");
+        }
+        assert_ne!(codes[0], codes[1]);
+        assert_eq!(deletion_code(" 123 456 ").as_deref(), Some("123456"));
+        assert_eq!(deletion_code("123-456").as_deref(), Some("123456"));
+        for bad in ["", "12345", "1234567", "12345a", "١٢٣٤٥٦"] {
+            assert_eq!(deletion_code(bad), None, "{bad:?}");
+        }
+        let person = uuid::Uuid::from_u128(1);
+        assert_ne!(
+            deletion_code_hash(person, "123456"),
+            deletion_code_hash(uuid::Uuid::from_u128(2), "123456"),
+            "salted by the person"
+        );
     }
 
     /// A typed code is read in any case, with spaces and hyphens, and shown in halves.

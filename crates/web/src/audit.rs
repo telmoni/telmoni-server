@@ -48,6 +48,8 @@ pub fn label(action: AuditAction) -> &'static str {
         AuditAction::MemoryCreated => "Wrote a memory",
         AuditAction::MemoryChanged => "Changed a memory",
         AuditAction::MemoryRetired => "Retired a memory",
+        AuditAction::MemoryAccepted => "Accepted a memory for the team",
+        AuditAction::MemoryDeclined => "Declined a memory for the team",
         AuditAction::EvaluationRecorded => "Recorded an evaluation",
     }
 }

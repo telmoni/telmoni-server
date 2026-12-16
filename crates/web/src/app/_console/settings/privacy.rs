@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use telmoni_auth::service::{DELETION_WORD, deletion_phrase};
-use telmoni_types::{WorkspaceId, dto::SessionHolder};
+use telmoni_auth::service::{DELETION_CODE_MINUTES, DELETION_WORD, DeletionCheck, deletion_phrase};
+use telmoni_mail::{DeletionCode, MailError};
+use telmoni_types::{Error, PersonId, WorkspaceId, dto::SessionHolder};
 use topcoat::{
     Result,
     context::Cx,
@@ -21,10 +22,10 @@ use topcoat::{
 
 use crate::{
     components::{
-        BADGE, DANGER, ELLIPSIS, INPUT, ago, browser_name, cli_name, confirm, page_header,
-        section_card, table_card, utc_time,
+        BADGE, DANGER, ELLIPSIS, INPUT, SECONDARY_BUTTON, ago, browser_name, cli_name, confirm,
+        page_header, section_card, table_card, utc_time,
     },
-    guard::{auth, form_error, page_error, require_me, signed_out, this_session},
+    guard::{auth, form_error, mailer, page_error, require_me, signed_out, this_session},
     links,
     notice::{flash, form_notice, typed},
 };
@@ -47,6 +48,12 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .await
         .map_err(page_error)?;
     let owned = auth(cx).owned_workspaces(me.id).await.map_err(page_error)?;
+    let check = auth(cx).deletion_check(me.id).await.map_err(page_error)?;
+    // The phrases are typed once a code is on its way, when one is asked for.
+    let ready = matches!(
+        check,
+        DeletionCheck::Phrase | DeletionCheck::Code { sent: true, .. }
+    );
     let heading = "px-gutter py-2 font-medium";
     let cell = "px-gutter py-gutter align-middle";
     Ok(view! {
@@ -134,61 +141,102 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
             title: "Delete your account",
             danger: true,
             description: "Your memberships, sessions and settings go with it, and it cannot be undone.",
-            <form method="post" class="flex flex-col gap-gutter">
-                <input type="hidden" name="intent" value="delete">
-                if owned.is_empty() {
-                    <input
-                        type="text"
-                        name="confirm"
-                        value=(typed(cx, "confirm").unwrap_or_default())
-                        required=""
-                        autocomplete="off"
-                        placeholder=(DELETION_WORD)
-                        aria-label=(format!("Type {DELETION_WORD} to confirm"))
-                        class=(class!(INPUT, "sm:max-w-xs"))
-                    >
-                } else {
+            if check == DeletionCheck::Unavailable {
+                <p class="text-sm">
+                    "Your account has no verified email address to send a code to, so it cannot be deleted here. Ask this deployment's operator to delete it."
+                </p>
+            }
+            if let DeletionCheck::Code { email, sent } = &check {
+                <form
+                    method="post"
+                    class="flex flex-wrap items-center justify-between gap-gutter"
+                >
+                    <input type="hidden" name="intent" value="send_code">
                     <p class="text-sm">
-                        "You own these workspaces, so they are deleted too: their invitations and audit log go with them, and their other members lose access. To confirm, type "
-                        (DELETION_WORD)
-                        " and each one's name, as it is shown."
+                        "To confirm it's you, we email a code to "
+                        <strong class="font-medium"><bdi>(email)</bdi></strong>
+                        "."
                     </p>
-                    #[key(o.id.to_string())]
-                    for o in &owned {
-                        let field = format!("confirm-{}", o.id);
-                        let phrase = deletion_phrase(&o.name);
+                    <button type="submit" class=(SECONDARY_BUTTON)>
+                        if *sent {
+                            "Send a new code"
+                        } else {
+                            "Email me a code"
+                        }
+                    </button>
+                </form>
+            }
+            if ready {
+                <form method="post" class="flex flex-col gap-gutter">
+                    <input type="hidden" name="intent" value="delete">
+                    if owned.is_empty() {
+                        <input
+                            type="text"
+                            name="confirm"
+                            value=(typed(cx, "confirm").unwrap_or_default())
+                            required=""
+                            autocomplete="off"
+                            placeholder=(DELETION_WORD)
+                            aria-label=(format!("Type {DELETION_WORD} to confirm"))
+                            class=(class!(INPUT, "sm:max-w-xs"))
+                        >
+                    } else {
+                        <p class="text-sm">
+                            "You own these workspaces, so they are deleted too: their invitations and audit log go with them, and their other members lose access. To confirm, type "
+                            (DELETION_WORD)
+                            " and each one's name, as it is shown."
+                        </p>
+                        #[key(o.id.to_string())]
+                        for o in &owned {
+                            let field = format!("confirm-{}", o.id);
+                            let phrase = deletion_phrase(&o.name);
+                            <label class="flex flex-col gap-1 text-sm">
+                                <span
+                                    class="flex flex-wrap items-baseline justify-between gap-gutter"
+                                >
+                                    <span>
+                                        "Type "
+                                        <code>
+                                            (DELETION_WORD)
+                                            " "
+                                            <bdi>(&o.name)</bdi>
+                                        </code>
+                                    </span>
+                                    <span class="text-xs text-muted-foreground">
+                                        (who_is_in(o.members))
+                                    </span>
+                                </span>
+                                <input
+                                    type="text"
+                                    name=(&field)
+                                    value=(typed(cx, &field).unwrap_or_default())
+                                    required=""
+                                    autocomplete="off"
+                                    data-phrase=(&phrase)
+                                    class=(class!(INPUT, "sm:max-w-md"))
+                                >
+                            </label>
+                        }
+                    }
+                    if matches!(check, DeletionCheck::Code { .. }) {
                         <label class="flex flex-col gap-1 text-sm">
-                            <span
-                                class="flex flex-wrap items-baseline justify-between gap-gutter"
-                            >
-                                <span>
-                                    "Type "
-                                    <code>
-                                        (DELETION_WORD)
-                                        " "
-                                        <bdi>(&o.name)</bdi>
-                                    </code>
-                                </span>
-                                <span class="text-xs text-muted-foreground">
-                                    (who_is_in(o.members))
-                                </span>
-                            </span>
+                            "The 6-digit code we emailed you"
                             <input
                                 type="text"
-                                name=(&field)
-                                value=(typed(cx, &field).unwrap_or_default())
+                                name="code"
                                 required=""
-                                autocomplete="off"
-                                data-phrase=(&phrase)
-                                class=(class!(INPUT, "sm:max-w-md"))
+                                inputmode="numeric"
+                                autocomplete="one-time-code"
+                                maxlength="9"
+                                class=(class!(INPUT, "sm:max-w-xs"))
                             >
                         </label>
                     }
-                }
-                <div>
-                    <button type="submit" class=(DANGER)>"Delete account"</button>
-                </div>
-            </form>
+                    <div>
+                        <button type="submit" class=(DANGER)>"Delete account"</button>
+                    </div>
+                </form>
+            }
         )
     })
 }
@@ -200,7 +248,9 @@ enum Change {
         session: String,
     },
     EndAll,
-    /// `confirm`, or `confirm-<workspace id>` for each one owned.
+    SendCode,
+    /// `confirm`, or `confirm-<workspace id>` for each one owned, and `code`
+    /// when one was mailed.
     Delete {
         #[serde(flatten)]
         typed: HashMap<String, String>,
@@ -233,9 +283,12 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
             // Signed out as Sign out does: through the provider's sign-out.
             return Ok(signed_out(cx, ended.provider_session));
         }
+        Change::SendCode => send_code(cx, me.id).await?,
         Change::Delete { typed } => {
+            // The code is never written back into a page.
             let refill: Vec<(&str, &str)> = typed
                 .iter()
+                .filter(|(field, _)| *field != "code")
                 .map(|(field, text)| (field.as_str(), text.as_str()))
                 .collect();
             let refused = |e| form_error(cx, e, &refill);
@@ -251,7 +304,8 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
                 .account_logout_url(me.id, current, &links::home_absolute(cx))
                 .await
                 .map_err(refused)?;
-            auth.delete_account(me.id, plain, &phrases)
+            let code = typed.get("code").map_or("", String::as_str);
+            auth.delete_account(me.id, code, plain, &phrases)
                 .await
                 .map_err(refused)?;
             // The account is gone; so is this browser's cookie.
@@ -263,6 +317,46 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
         }
     }
     Ok(see_other(links::settings_privacy(cx)))
+}
+
+/// Mails a new deletion code; the page then asks for it.
+async fn send_code(cx: &Cx, person: PersonId) -> Result<()> {
+    let refused = |e| form_error(cx, e, &[]);
+    // Auth asks for codes only where mail goes, from the same parts.
+    let mailer = mailer(cx).ok_or_else(|| refused(Error::Internal))?;
+    let made = auth(cx).new_deletion_code(person).await.map_err(refused)?;
+    let mail = DeletionCode {
+        to: &made.to,
+        code: &made.code,
+        valid_minutes: DELETION_CODE_MINUTES,
+    };
+    let outcome = match mailer.send_deletion_code(&mail).await {
+        Ok(()) => {
+            tracing::info!(
+                event = "account.deletion_code_mailed",
+                person_id = %person,
+                "an account deletion code was mailed"
+            );
+            flash(
+                cx,
+                &format!("We emailed you a code. It works for {DELETION_CODE_MINUTES} minutes."),
+            );
+            return Ok(());
+        }
+        Err(MailError::Refused { .. }) => "refused",
+        Err(MailError::Uncertain { .. }) => "uncertain",
+        Err(MailError::Misconfigured { .. }) => "misconfigured",
+    };
+    tracing::warn!(
+        event = "account.deletion_code_mail_failed",
+        person_id = %person,
+        outcome,
+        "an account deletion code may not have been mailed"
+    );
+    Err(refused(Error::Conflict(
+        "We could not confirm the code was sent. If it doesn't arrive, send a new one in a minute."
+            .to_owned(),
+    )))
 }
 
 #[cfg(test)]

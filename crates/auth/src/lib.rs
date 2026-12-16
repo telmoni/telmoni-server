@@ -50,6 +50,26 @@ pub mod test_support {
         .expect("an audit count")
     }
 
+    /// What a write to `workspace`'s memories leaves behind, counted past the
+    /// policies: versions, what the team is given, reviews and audit events,
+    /// then the last place taken in its authors' feed and in the team's. A
+    /// refused write changes none of them.
+    pub async fn memory_tally(pool: &sqlx::PgPool, workspace: WorkspaceId) -> [i64; 6] {
+        let (versions, given, reviews, events, place, given_place) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM memory_versions WHERE workspace_id = $1),
+                    (SELECT count(*) FROM team_memories WHERE workspace_id = $1),
+                    (SELECT count(*) FROM memory_reviews WHERE workspace_id = $1),
+                    (SELECT count(*) FROM audit_events WHERE workspace_id = $1),
+                    (SELECT coalesce(max(seq), 0) FROM memories WHERE workspace_id = $1),
+                    (SELECT coalesce(max(seq), 0) FROM team_memories WHERE workspace_id = $1)",
+        )
+        .bind(workspace.0)
+        .fetch_one(pool)
+        .await
+        .expect("a memory tally");
+        [versions, given, reviews, events, place, given_place]
+    }
+
     /// What `create_invite_once` made: `None` for a replayed form, which it
     /// refuses as a conflict. Any other refusal fails the test.
     pub fn made(

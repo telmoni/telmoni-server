@@ -194,6 +194,17 @@ pub fn form_error(cx: &Cx, e: Error, typed: &[(&str, &str)]) -> topcoat::Error {
     refused(cx, e, links::here(cx), None, typed)
 }
 
+/// As [`form_error`], answered at `path`: the page of what the form named,
+/// wherever it was posted from. When that is not there, the page says so, as
+/// it does to anyone who opens it.
+pub fn form_error_to(cx: &Cx, e: Error, path: String, typed: &[(&str, &str)]) -> topcoat::Error {
+    if e != Error::NotFound {
+        return refused(cx, e, path, None, typed);
+    }
+    tracing::debug!(kind = e.kind(), "a form was refused");
+    rewrite(path, Body::empty()).method(Method::GET).into()
+}
+
 /// As [`form_error`], for a refusal about one `field`, shown under it.
 pub fn field_error(cx: &Cx, e: Error, field: &'static str, value: &str) -> topcoat::Error {
     field_error_to(cx, e, links::here(cx), field, value)
