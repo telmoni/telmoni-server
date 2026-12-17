@@ -5,10 +5,11 @@ fn main() {
         .render()
         .unwrap();
     // Icon sets, checked at compile time: Lucide for the interface, Simple
-    // Icons for the GitHub mark.
+    // Icons for the GitHub mark. Each is pinned to an `@iconify-json` release,
+    // so every build stages the same icons.
     topcoat::icon::iconify::BuildConfig::new()
-        .icon_set("lucide")
-        .icon_set("simple-icons")
+        .icon_set_version("lucide", "1.2.157")
+        .icon_set_version("simple-icons", "1.2.103")
         .stage()
         .unwrap();
 }
