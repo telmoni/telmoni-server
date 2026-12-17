@@ -46,7 +46,7 @@ use topcoat::{
 
 use crate::{
     components::{
-        BUTTON, CARD, Corners, GEIST_MONO, INTER, LetterKeys, LocalTime, PaperPage,
+        BADGE, BUTTON, CARD, Corners, GEIST_MONO, INTER, LetterKeys, LocalTime, PaperPage,
         SECONDARY_BUTTON, SPLASH_FRAME, Theme, message_page, paper_shell, visitor_is_signed_in,
     },
     guard::{auth, page_error},
@@ -340,8 +340,8 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
                         <h1
                             class="text-[clamp(3rem,6.1vw,5.75rem)] leading-[0.96] font-medium tracking-[-0.065em]"
                         >
-                            "Switch agents "
-                            <span class="block">"mid-task."</span>
+                            "Every coding agent, "
+                            <span class="block">"one terminal."</span>
                         </h1>
                         <div
                             class="mt-6 grid max-w-[42ch] gap-3 text-lg leading-relaxed"
@@ -350,7 +350,7 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
                                 "In separate terminals, you ask one coding agent for a summary and paste it into the next. If one agent calls the reviewer for you, it can be hard to tell what the reviewer was asked or which files it knew about."
                             </p>
                             <p>
-                                "Telmoni gives you one terminal chat. You choose the next agent, read its first handoff, and decide whether to send it."
+                                "Telmoni gives you one terminal chat over the agents you already use. Hand work from one to the next, run them side by side, measure which does best on your code, and keep what your team learns."
                             </p>
                         </div>
                         <div class="mt-8 flex flex-wrap items-center gap-gutter">
@@ -370,6 +370,7 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
                     </div>
                     chat_example()
                 </div>
+                offering()
                 <section
                     aria-labelledby="where-work-lives"
                     class="grid gap-8 border-t border-border py-10 sm:grid-cols-2 lg:grid-cols-3 lg:gap-x-14 lg:py-16"
@@ -385,15 +386,15 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
                         <p
                             class="mt-2 max-w-[40ch] leading-relaxed text-muted-foreground"
                         >
-                            "Each agent uses its own sign-in and models. Telmoni saves the conversation locally, so you can reopen it from the same folder tomorrow."
+                            "Each agent uses its own sign-in and models. Your chats, and every checkout an agent works in, stay on your machine."
                         </p>
                     </div>
                     <div>
-                        <h3 class="text-lg font-medium">"Shared project memory"</h3>
+                        <h3 class="text-lg font-medium">"What you choose to share"</h3>
                         <p
                             class="mt-2 max-w-[40ch] leading-relaxed text-muted-foreground"
                         >
-                            "Save a project rule and its reason once, with /remember in a chat. For example, keep unsaved edits after a failed save so the user can retry. Every agent Telmoni later starts in that folder, on your machine, begins with that decision already in hand."
+                            "Nothing syncs until you turn it on for a folder. Then only its memories and evaluation records go to the workspace you link, never your code or your chats."
                         </p>
                     </div>
                     <div>
@@ -416,6 +417,173 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
     })
 }
 
+/// Whether a promise on the splash works today or is planned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Available,
+    Coming,
+}
+
+/// What Telmoni offers, as the roadmap plans it: each line says whether it
+/// works yet, so the splash never passes a plan off as a feature.
+struct Pillar {
+    id: &'static str,
+    title: &'static str,
+    lead: &'static str,
+    lines: [(&'static str, Status); 4],
+}
+
+const OFFERING: [Pillar; 4] = [
+    Pillar {
+        id: "one-terminal",
+        title: "Every agent, one chat",
+        lead: "Keep the agents you pay for, and stop pasting summaries between them.",
+        lines: [
+            (
+                "Chat with an installed coding agent in your terminal, on its own sign-in.",
+                Status::Available,
+            ),
+            (
+                "Hand the chat to another agent mid-task, after reading exactly what it will be sent.",
+                Status::Coming,
+            ),
+            (
+                "Reopen a chat in the same folder, told what changed since.",
+                Status::Coming,
+            ),
+            (
+                "Use the same chat from your editor, as one agent over the ones you have.",
+                Status::Coming,
+            ),
+        ],
+    },
+    Pillar {
+        id: "side-by-side",
+        title: "Agents side by side",
+        lead: "Put more than one agent on the work, and stay the one who decides.",
+        lines: [
+            (
+                "Ask two agents the same question and read both answers together.",
+                Status::Coming,
+            ),
+            (
+                "Have another agent check a change, with any disagreement brought to you.",
+                Status::Coming,
+            ),
+            (
+                "Run tasks in parallel, each in its own clone, with one queue for what they ask you.",
+                Status::Coming,
+            ),
+            (
+                "Answer a waiting agent, or start a task, from another device.",
+                Status::Coming,
+            ),
+        ],
+    },
+    Pillar {
+        id: "evaluation",
+        title: "Evaluation on your own code",
+        lead: "Find out which agent and model do best on your tasks, not a benchmark's.",
+        lines: [
+            (
+                "Run several models on one task from the same starting point.",
+                Status::Coming,
+            ),
+            (
+                "Compare their test results, size of change, time and usage, then keep the one you choose.",
+                Status::Coming,
+            ),
+            (
+                "Add a judge that scores results blind, each pair read twice in swapped order.",
+                Status::Coming,
+            ),
+            (
+                "Share the records with your workspace to see what works across the team.",
+                Status::Coming,
+            ),
+        ],
+    },
+    Pillar {
+        id: "memory",
+        title: "Memory and setup, once",
+        lead: "Tell one agent something once, and every agent knows it.",
+        lines: [
+            (
+                "Save a project rule with /remember, and every agent starts with it.",
+                Status::Coming,
+            ),
+            (
+                "Sync memory across your machines and share it with your team, reviewed by its owners.",
+                Status::Coming,
+            ),
+            (
+                "Set up your MCP servers once for every agent.",
+                Status::Coming,
+            ),
+            (
+                "Invite teammates to a workspace, and choose who can manage access.",
+                Status::Available,
+            ),
+        ],
+    },
+];
+
+#[component]
+async fn offering(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        <section
+            aria-labelledby="what-telmoni-does"
+            class="grid gap-8 border-t border-border py-10 lg:py-16"
+        >
+            <div class="grid gap-3">
+                <h2 id="what-telmoni-does" class="text-3xl font-medium tracking-tight">
+                    "What Telmoni does"
+                </h2>
+                <p class="max-w-[60ch] leading-relaxed text-muted-foreground">
+                    "Telmoni is early. Each line says whether it works today or is on the way."
+                </p>
+            </div>
+            <div class="grid gap-x-14 gap-y-10 sm:grid-cols-2">
+                #[key(id)]
+                for Pillar { id, title, lead, lines } in OFFERING {
+                    <div data-pillar=(id)>
+                        <h3 class="text-lg font-medium">(title)</h3>
+                        <p
+                            class="mt-2 max-w-[48ch] leading-relaxed text-muted-foreground"
+                        >
+                            (lead)
+                        </p>
+                        <ul class="mt-4 grid gap-3">
+                            for (line, status) in lines {
+                                <li
+                                    class="flex items-start justify-between gap-4 leading-relaxed"
+                                >
+                                    <span class="min-w-0">(line)</span>
+                                    if status == Status::Available {
+                                        <span
+                                            data-status="available"
+                                            class=(class!(BADGE, "mt-0.5"))
+                                        >
+                                            "Available"
+                                        </span>
+                                    } else {
+                                        <span
+                                            data-status="coming"
+                                            class="mt-0.5 inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium text-muted-foreground ring-1 ring-border"
+                                        >
+                                            "Coming"
+                                        </span>
+                                    }
+                                </li>
+                            }
+                        </ul>
+                    </div>
+                }
+            </div>
+        </section>
+    })
+}
+
 #[component]
 async fn chat_example(cx: &Cx) -> Result<impl View> {
     let steps = [
@@ -428,7 +596,7 @@ async fn chat_example(cx: &Cx) -> Result<impl View> {
             <figcaption
                 class="mb-4 flex flex-wrap items-center justify-between gap-2 font-mono text-xs"
             >
-                <span>"Example terminal session"</span>
+                <span>"Example terminal session · coming"</span>
                 <span>"~/notebook"</span>
             </figcaption>
             <fieldset class=(class!(CARD, "chat-example min-w-0 p-4 sm:p-6"))>

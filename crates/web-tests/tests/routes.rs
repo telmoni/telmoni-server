@@ -2912,8 +2912,8 @@ async fn home_sends_signed_in_people_into_the_console(pool: PgPool) {
     }
     let hero = between(&splash.body, "<main", "</main>");
     let heading = between(hero, "<h1", "</h1>");
-    assert_eq!(between(heading, ">", "<"), "Switch agents ");
-    assert_eq!(element_text(heading, "<span"), "mid-task.");
+    assert_eq!(between(heading, ">", "<"), "Every coding agent, ");
+    assert_eq!(element_text(heading, "<span"), "one terminal.");
     assert!(start_tag(hero, ">Create an account</a>").contains(r#"href="/auth/signup""#));
     assert!(start_tag(hero, ">Set up the CLI</a>").contains(r#"href="/docs/cli""#));
     let example = between(hero, "<fieldset", "</fieldset>");
@@ -2924,6 +2924,29 @@ async fn home_sends_signed_in_people_into_the_console(pool: PgPool) {
         assert_eq!(control.contains(" checked"), step == "handoff");
         assert!(example.contains(&format!(r#"id="{step}-example""#)));
     }
+    // The example shows planned steps, and says so.
+    assert!(hero.contains("Example terminal session · coming"));
+    // Each promise says whether it works yet; only what ships says Available.
+    let offering = between(hero, r#"aria-labelledby="what-telmoni-does""#, "</section>");
+    for pillar in ["one-terminal", "side-by-side", "evaluation", "memory"] {
+        assert!(
+            offering.contains(&format!(r#"data-pillar="{pillar}""#)),
+            "{pillar}"
+        );
+    }
+    let lines: Vec<&str> = offering.split("<li").skip(1).collect();
+    assert_eq!(lines.len(), 16);
+    for line in &lines {
+        assert_eq!(line.matches("data-status=").count(), 1, "{line}");
+    }
+    let available: Vec<&str> = lines
+        .iter()
+        .filter(|line| line.contains(r#"data-status="available""#))
+        .map(|line| between(line, "<span", "</span>"))
+        .collect();
+    assert_eq!(available.len(), 2, "{available:?}");
+    assert!(available[0].contains("Chat with an installed coding agent in your terminal"));
+    assert!(available[1].contains("Invite teammates to a workspace"));
     let footer = between(&splash.body, "<footer", "</footer>");
     let navigation = between(footer, r#"aria-label="Footer""#, "</nav>");
     let (docs, rest) = navigation.split_once(">Documentation</a>").unwrap();
