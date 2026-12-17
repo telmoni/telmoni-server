@@ -39,7 +39,6 @@ pub const PLUS: IconData = iconify_icon!("lucide:plus");
 pub const SEARCH: IconData = iconify_icon!("lucide:search");
 pub const SETTINGS: IconData = iconify_icon!("lucide:settings");
 pub const SHIELD: IconData = iconify_icon!("lucide:shield-check");
-pub const SHIELD_ALERT: IconData = iconify_icon!("lucide:shield-alert");
 pub const SLIDERS: IconData = iconify_icon!("lucide:sliders-horizontal");
 pub const SQUARE: IconData = iconify_icon!("lucide:square");
 pub const TERMINAL: IconData = iconify_icon!("lucide:square-terminal");

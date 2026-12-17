@@ -26,8 +26,8 @@ use crate::app::{
         workspaces::workspace::{
             self as workspace,
             _sections::{
-                self as sections, audit_log, clients, evaluations, guard, machines, members,
-                memory, settings, usage,
+                self as sections, audit_log, clients, evaluations, machines, members, memory,
+                settings, usage,
             },
         },
     },
@@ -396,10 +396,6 @@ pub fn machines(cx: &Cx, workspace: WorkspaceId) -> String {
 
 pub fn clients(cx: &Cx, workspace: WorkspaceId) -> String {
     href!(clients::page, workspace::workspace: workspace).resolve(cx)
-}
-
-pub fn guard(cx: &Cx, workspace: WorkspaceId) -> String {
-    href!(guard::page, workspace::workspace: workspace).resolve(cx)
 }
 
 pub fn usage(cx: &Cx, workspace: WorkspaceId) -> String {

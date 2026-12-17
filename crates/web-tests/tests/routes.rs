@@ -3251,13 +3251,13 @@ async fn the_rail_names_whose_pages_it_lists(pool: PgPool) {
             at(&ws(lab, "/evaluations")),
             at(&ws(lab, "/machines")),
             at(&ws(lab, "/clients")),
-            at(&ws(lab, "/guard")),
             at(">Manage</p>"),
             at(&ws(lab, "/members")),
             at(&ws(lab, "/settings")),
         ];
         assert!(order.is_sorted(), "{path}: {rail}");
         assert!(!rail.contains(">Workspace</p>"), "{path}");
+        assert!(!rail.contains("/guard"), "{path}: {rail}");
     }
     let settings = app.get("/settings/account", Some(&session)).await;
     let rail = rail(&settings.body);
@@ -3619,8 +3619,8 @@ async fn the_workspaces_page_lists_every_membership_and_lets_a_member_leave(pool
 
 /// The agents' pages are any member's and say when they hold nothing: Memory
 /// and Evaluations that nothing was shared yet, Machines how to sign one in,
-/// Clients and Guard that they are not built; a stranger is not told the
-/// workspace exists.
+/// Clients that it is not built; a stranger is not told the workspace exists,
+/// and there is no Guard page.
 #[sqlx::test(migrations = "../auth/migrations")]
 async fn the_agents_pages_are_every_members_and_hold_nothing_yet(pool: PgPool) {
     let app = app(pool);
@@ -3636,7 +3636,6 @@ async fn the_agents_pages_are_every_members_and_hold_nothing_yet(pool: PgPool) {
             "No machines signed in. Run <code>telmoni login --endpoint http://127.0.0.1:3000/</code>",
         ),
         ("/clients", "Clients", "Nothing here yet."),
-        ("/guard", "Guard", "Nothing here yet."),
     ] {
         let path = ws(world.workspace_id, page);
         let page = app.get(&path, Some(&world.member_cookie)).await;
@@ -3651,6 +3650,9 @@ async fn the_agents_pages_are_every_members_and_hold_nothing_yet(pool: PgPool) {
         let hidden = app.get(&path, Some(&stranger)).await;
         assert_workspace_missing(&hidden, &path);
     }
+    let guard = ws(world.workspace_id, "/guard");
+    let page = app.get(&guard, Some(&world.member_cookie)).await;
+    assert_eq!(page.status, StatusCode::NOT_FOUND, "{guard}");
 }
 
 /// Each console page's title names it and where it is, and keeps it out of search engines.
@@ -3665,7 +3667,6 @@ async fn pages_are_titled_by_what_they_show(pool: PgPool) {
         (ws(lab, "/evaluations"), "Evaluations · Lab · Telmoni"),
         (ws(lab, "/machines"), "Machines · Lab · Telmoni"),
         (ws(lab, "/clients"), "Clients · Lab · Telmoni"),
-        (ws(lab, "/guard"), "Guard · Lab · Telmoni"),
         (ws(lab, "/members"), "Members · Lab · Telmoni"),
         (ws(lab, "/audit-log"), "Audit log · Lab · Telmoni"),
         (ws(lab, "/usage"), "Usage · Lab · Telmoni"),

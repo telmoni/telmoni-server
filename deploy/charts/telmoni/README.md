@@ -1,6 +1,6 @@
 # The telmoni chart
 
-Install this chart to offer the Telmoni workspace console and its APIs. The server handles Telmoni account sign-in, workspace membership and CLI device approval. The workspace's Memory, Evaluations, Clients and Guard pages are placeholders. [Server architecture](../../../ARCHITECTURE.md)
+Install this chart to offer the Telmoni workspace console and its APIs. The server handles Telmoni account sign-in, workspace membership and CLI device approval. The workspace's Clients page is a placeholder. [Server architecture](../../../ARCHITECTURE.md)
 
 The chart runs one server Deployment and a migration Job from the same image. Supply PostgreSQL with pgvector, an image registry and an OpenID Connect provider for sign-in. The documentation assistant, if enabled, uses models configured by the operator.
 

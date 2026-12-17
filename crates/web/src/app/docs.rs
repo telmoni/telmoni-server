@@ -353,7 +353,7 @@ async fn overview(cx: &Cx) -> Result<impl View> {
             " guide."
         </p>
         <p>
-            "The header's switcher moves between your workspaces; the sidebar holds the pages of the one you are in: its dashboard, then its agents' pages under Agents (Memory, Evaluations, Clients and Guard, which hold nothing yet), then the pages that run it under Manage. Press "
+            "The header's switcher moves between your workspaces; the sidebar holds the pages of the one you are in: its dashboard, then its agents' pages under Agents (Memory, Evaluations, Machines and Clients, the last not built yet), then the pages that run it under Manage. Press "
             <kbd>"⌘K"</kbd>
             " (or "
             <kbd>"Ctrl K"</kbd>

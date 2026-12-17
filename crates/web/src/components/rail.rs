@@ -14,7 +14,7 @@ use super::{
     console::{Here, Place},
     icons::{
         ARROW_LEFT, BELL, BRAIN, BUILDING, CREDIT_CARD, FLASK, GAUGE, HISTORY, LAYOUT_DASHBOARD,
-        MONITOR, SETTINGS, SHIELD, SHIELD_ALERT, SLIDERS, TERMINAL, USER, USERS,
+        MONITOR, SETTINGS, SHIELD, SLIDERS, TERMINAL, USER, USERS,
     },
 };
 use crate::{
@@ -118,7 +118,6 @@ pub(super) fn rail_items(cx: &Cx, here: &Here) -> Vec<RailSection> {
         row("Evaluations", links::evaluations(cx, o), FLASK, "e"),
         row("Machines", links::machines(cx, o), MONITOR, "a"),
         row("Clients", links::clients(cx, o), TERMINAL, "i"),
-        row("Guard", links::guard(cx, o), SHIELD_ALERT, "d"),
     ];
     let mut items = vec![row("Members", links::members(cx, o), USERS, "m")];
     if may(Action::ReadAuditLog) {
