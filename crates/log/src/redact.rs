@@ -33,8 +33,8 @@ const SENSITIVE_NAMES: [&str; 14] = [
 ];
 
 /// Key prefixes, matched at a word's start before [`MIN_KEY_TAIL`] or more key
-/// characters: providers', and the core's own CLI tokens.
-const KEY_PREFIXES: [&str; 9] = [
+/// characters: providers', and the core's own CLI and MCP tokens.
+const KEY_PREFIXES: [&str; 11] = [
     "sk_live_",
     "sk_test_",
     "rk_live_",
@@ -44,11 +44,17 @@ const KEY_PREFIXES: [&str; 9] = [
     "AIza",
     "re_",
     prefix::CLI_TOKEN,
+    prefix::MCP_ACCESS_TOKEN,
+    prefix::MCP_REFRESH_TOKEN,
 ];
 const MIN_KEY_TAIL: usize = 16;
 
 /// Whether a field's value is withheld because of its name, in any case.
 pub(crate) fn sensitive_name(name: &str) -> bool {
+    // rmcp records the request's Host on a refusal. It can be an IP address.
+    if name.eq_ignore_ascii_case("host") {
+        return true;
+    }
     SENSITIVE_NAMES.iter().any(|sensitive| {
         name.as_bytes()
             .windows(sensitive.len())
@@ -325,6 +331,8 @@ mod tests {
             "email",
             "code_verifier",
             "webhook_signature",
+            "host",
+            "Host",
         ] {
             assert!(sensitive_name(name), "{name}");
         }
@@ -425,10 +433,12 @@ mod tests {
         );
         assert_eq!(s("sk-proj-0123456789abcdefghij"), "[redacted]");
         assert_eq!(s("re_123456789_abcdefghijklmnop"), "[redacted]");
-        assert_eq!(
-            s(&format!("token tmc_{} here", "A1b2".repeat(11))),
-            "token [redacted] here"
-        );
+        for prefix in ["tmc_", "tma_", "tmr_"] {
+            assert_eq!(
+                s(&format!("token {prefix}{} here", "A1b2".repeat(11))),
+                "token [redacted] here"
+            );
+        }
         assert_eq!(
             s("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl end"),
             "jwt [redacted] end"

@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 dotenvy.workspace = true
+rmcp.workspace = true
 serde.workspace = true
 serde_urlencoded.workspace = true
 telmoni-agent.workspace = true
@@ -24,6 +25,7 @@ telmoni-auth-provider.workspace = true
 telmoni-types.workspace = true
 tokio.workspace = true
 topcoat.workspace = true
+tower-service.workspace = true
 tracing.workspace = true
 url = "2"
 

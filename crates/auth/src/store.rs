@@ -5,11 +5,11 @@ use std::collections::HashMap;
 
 use sqlx::{FromRow, PgConnection};
 use telmoni_types::{
-    AuditAction, Error, EvaluationId, InviteId, MemoryId, PersonId, RequestId, Role, RoleChangeId,
-    TokenHash, WorkspaceId,
+    AuditAction, Error, EvaluationId, InviteId, McpClientId, McpGrantId, MemoryId, PersonId,
+    RequestId, Role, RoleChangeId, TokenHash, WorkspaceId,
     dto::{
-        AuditEvent, IncomingInvite, InvitePreview, InviteState, InviteSummary, Machine,
-        MachineSession, Matches, Me, Member, OwnedWorkspace, RoleChange, SessionHolder,
+        AuditEvent, ConnectedClient, IncomingInvite, InvitePreview, InviteState, InviteSummary,
+        Machine, MachineSession, Matches, Me, Member, OwnedWorkspace, RoleChange, SessionHolder,
         SessionSummary, WorkspaceDetail, WorkspaceSummary,
     },
     evaluation::{AgentTally, Evaluation, KindTally, Recorded, Run, Tests},
@@ -1323,6 +1323,196 @@ pub async fn machines(db: &mut PgConnection) -> Result<Vec<MachineSession>, Erro
             last_seen_at: row.last_seen_at,
         })
         .collect())
+}
+
+// ── MCP clients ─────────────────────────────────────────────────────────────
+
+/// Register a client (`app.register_mcp_client`), while nobody is acting.
+pub async fn register_mcp_client(
+    db: &mut PgConnection,
+    name: &str,
+    redirect_uris: &[String],
+) -> Result<McpClientId, Error> {
+    let id: Option<Uuid> = sqlx::query_scalar("SELECT app.register_mcp_client($1, $2)")
+        .bind(name)
+        .bind(redirect_uris)
+        .fetch_one(db)
+        .await
+        .map_err(raised)?;
+    id.map(McpClientId::from)
+        .ok_or_else(|| unreadable("app.register_mcp_client"))
+}
+
+/// A client's name and the addresses it registered (`app.mcp_client`).
+pub async fn mcp_client(
+    db: &mut PgConnection,
+    client: McpClientId,
+) -> Result<Option<(String, Vec<String>)>, Error> {
+    sqlx::query_as("SELECT name, redirect_uris FROM app.mcp_client($1)")
+        .bind(client.0)
+        .fetch_optional(db)
+        .await
+        .map_err(database_error)
+}
+
+/// The acting person's consent, as a code's hash (`app.issue_mcp_code`):
+/// whether it was made.
+pub async fn issue_mcp_code(
+    db: &mut PgConnection,
+    browser: TokenHash,
+    code: &[u8; 32],
+    client: McpClientId,
+    workspace: WorkspaceId,
+    redirect_uri: &str,
+    challenge: &str,
+) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT app.issue_mcp_code($1, $2, $3, $4, $5, $6)")
+        .bind(browser.as_bytes())
+        .bind(code.as_slice())
+        .bind(client.0)
+        .bind(workspace.0)
+        .bind(redirect_uri)
+        .bind(challenge)
+        .fetch_one(db)
+        .await
+        .map_err(raised)
+}
+
+/// A grant as it is issued or refreshed: its id, whose it is, its workspace
+/// and the access token's seconds.
+pub type McpIssued = (McpGrantId, PersonId, WorkspaceId, i64);
+
+#[derive(FromRow)]
+struct IssuedRow {
+    grant_id: Uuid,
+    person: Uuid,
+    workspace: Uuid,
+    seconds_left: i64,
+}
+
+impl From<IssuedRow> for McpIssued {
+    fn from(row: IssuedRow) -> Self {
+        (
+            row.grant_id.into(),
+            row.person.into(),
+            row.workspace.into(),
+            row.seconds_left,
+        )
+    }
+}
+
+/// The hashes of a new access and refresh token.
+#[derive(Clone, Copy)]
+pub struct McpHashes {
+    pub access: TokenHash,
+    pub refresh: TokenHash,
+}
+
+/// Redeem a code, while nobody is acting (`app.redeem_mcp_code`).
+pub async fn redeem_mcp_code(
+    db: &mut PgConnection,
+    code: &[u8; 32],
+    client: McpClientId,
+    redirect_uri: &str,
+    proof: &str,
+    target: Option<WorkspaceId>,
+    new: McpHashes,
+) -> Result<Option<McpIssued>, Error> {
+    let row: Option<IssuedRow> =
+        sqlx::query_as("SELECT * FROM app.redeem_mcp_code($1, $2, $3, $4, $5, $6, $7)")
+            .bind(code.as_slice())
+            .bind(client.0)
+            .bind(redirect_uri)
+            .bind(proof)
+            .bind(target.map(|w| w.0))
+            .bind(new.access.as_bytes())
+            .bind(new.refresh.as_bytes())
+            .fetch_optional(db)
+            .await
+            .map_err(database_error)?;
+    Ok(row.map(McpIssued::from))
+}
+
+/// Trade a refresh token for a new pair, while nobody is acting
+/// (`app.refresh_mcp_grant`).
+pub async fn refresh_mcp_grant(
+    db: &mut PgConnection,
+    refresh: TokenHash,
+    client: McpClientId,
+    target: Option<WorkspaceId>,
+    new: McpHashes,
+) -> Result<Option<McpIssued>, Error> {
+    let row: Option<IssuedRow> =
+        sqlx::query_as("SELECT * FROM app.refresh_mcp_grant($1, $2, $3, $4, $5)")
+            .bind(refresh.as_bytes())
+            .bind(client.0)
+            .bind(target.map(|w| w.0))
+            .bind(new.access.as_bytes())
+            .bind(new.refresh.as_bytes())
+            .fetch_optional(db)
+            .await
+            .map_err(database_error)?;
+    Ok(row.map(McpIssued::from))
+}
+
+/// Whom an access token acts for, and where (`app.mcp_grant`).
+pub async fn mcp_grant(
+    db: &mut PgConnection,
+    access: TokenHash,
+) -> Result<Option<(McpGrantId, PersonId, WorkspaceId)>, Error> {
+    let row: Option<(Uuid, Uuid, Uuid)> =
+        sqlx::query_as("SELECT grant_id, person, workspace FROM app.mcp_grant($1)")
+            .bind(access.as_bytes())
+            .fetch_optional(db)
+            .await
+            .map_err(database_error)?;
+    Ok(row.map(|(grant, person, workspace)| (grant.into(), person.into(), workspace.into())))
+}
+
+/// The clients the acting person let into their workspaces, newest first.
+pub async fn connected_clients(db: &mut PgConnection) -> Result<Vec<ConnectedClient>, Error> {
+    #[derive(FromRow)]
+    struct Row {
+        id: Uuid,
+        client: String,
+        workspace_id: Uuid,
+        workspace_name: String,
+        connected_at: String,
+        last_used_at: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT g.id, c.name AS client, g.workspace_id, w.name AS workspace_name,
+                app.utc(g.created_at) AS connected_at, app.utc(g.last_active_at) AS last_used_at
+         FROM mcp_grants g
+         JOIN mcp_clients c ON c.id = g.client_id
+         JOIN workspaces w ON w.id = g.workspace_id
+         WHERE g.expires_at > now()
+         ORDER BY g.created_at DESC, g.id",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ConnectedClient {
+            grant: row.id.into(),
+            client: row.client,
+            workspace: row.workspace_id.into(),
+            workspace_name: row.workspace_name,
+            connected_at: row.connected_at,
+            last_used_at: row.last_used_at,
+        })
+        .collect())
+}
+
+/// End one of the acting person's grants: whether there was one.
+pub async fn revoke_mcp_grant(db: &mut PgConnection, grant: McpGrantId) -> Result<bool, Error> {
+    let ended = sqlx::query("DELETE FROM mcp_grants WHERE id = $1")
+        .bind(grant.0)
+        .execute(db)
+        .await
+        .map_err(database_error)?;
+    Ok(ended.rows_affected() == 1)
 }
 
 /// End one of the person's sessions, by its hash. Never anyone else's.

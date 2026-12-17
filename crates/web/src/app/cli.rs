@@ -18,17 +18,16 @@ use topcoat::{
     router::{
         Body, HeaderValue, StatusCode,
         content::Json,
-        error::bad_request,
         header, path_param, query_params,
-        request::{headers, uri},
+        request::uri,
         response::{IntoResponse, Response},
-        route, to_bytes,
+        route,
     },
 };
 
 use super::auth::login::{Step, retry_after};
 use crate::{
-    guard::{NO_STORE, auth, location, single_header, user_agent},
+    guard::{auth, bearer, json_object, location, machine_headers, user_agent},
     links,
 };
 
@@ -54,45 +53,11 @@ struct Refusal<'a> {
     error: &'a str,
 }
 
-/// The one bearer credential the request carries; none when it carries
-/// another scheme, or more than one `Authorization` header.
-fn bearer(cx: &Cx) -> Option<&str> {
-    single_header(headers(cx), header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
-        .map(|(_, secret)| secret)
-}
-
 /// `body` as JSON with `status`, as every answer here is sent.
 fn answer(cx: &Cx, status: StatusCode, body: impl Serialize) -> Result<Response> {
     let mut response = (status, Json(body)).into_response(cx)?;
     machine_headers(&mut response);
     Ok(response)
-}
-
-/// What every answer to a machine carries: never cached, sniffed or indexed.
-fn machine_headers(response: &mut Response) {
-    let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        "x-robots-tag",
-        HeaderValue::from_static("noindex, nofollow"),
-    );
-}
-
-/// Decode only JSON objects within the lane's body limit.
-async fn json_object<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T> {
-    let bytes = to_bytes(body, limit).await?;
-    // Serde also accepts a struct's fields as a positional JSON array.
-    if !bytes.trim_ascii_start().starts_with(b"{") {
-        return Err(bad_request("Expected a JSON object.").into());
-    }
-    Json::<T>::from_bytes(&bytes).map(|Json(value)| value)
 }
 
 /// A refusal in words, or in RFC 8628's codes.

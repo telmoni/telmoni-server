@@ -1033,6 +1033,149 @@ async fn an_event_needs_the_role_its_action_does(pool: PgPool) {
 /// The app runs only the `app.*` functions granted to it by name: those that
 /// work inside the others (joining by a row, writing the log, the holds,
 /// the triggers) are not its to call, and every new one starts closed.
+/// An MCP client connected by Ada and by Linus, each to Lab, and Linus's
+/// browser session (`linus-browser`): what the MCP tests start from.
+async fn connected(pool: &PgPool, w: &World) -> uuid::Uuid {
+    let client: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO mcp_clients (name, redirect_uris) VALUES ('Editor', ARRAY['https://editor.example/cb'])
+         RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO mcp_grants (client_id, workspace_id, person_id, access_hash, access_expires_at,
+                                 refresh_hash, expires_at)
+         VALUES ($1, $2, $3, $5, now() + interval '1 hour', $6, now() + interval '90 days'),
+                ($1, $2, $4, $7, now() + interval '1 hour', $8, now() + interval '90 days')",
+    )
+    .bind(client)
+    .bind(w.workspace.0)
+    .bind(w.ada.0)
+    .bind(w.linus.0)
+    .bind([11u8; 32].as_slice())
+    .bind([12u8; 32].as_slice())
+    .bind([21u8; 32].as_slice())
+    .bind([22u8; 32].as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, person_id, expires_at) VALUES ('linus-browser', $1, now() + interval '1 day')",
+    )
+    .bind(w.linus.0)
+    .execute(pool)
+    .await
+    .unwrap();
+    client
+}
+
+/// A person reads and ends only their own MCP grants, never a token's hash,
+/// and writes none directly; codes are the functions' alone. Every function
+/// a client calls refuses once somebody is acting, and a code is issued only
+/// to a member, for an address the client registered.
+#[sqlx::test(migrations = "./migrations")]
+async fn mcp_grants_are_their_persons_own(pool: PgPool) {
+    let w = world(&pool).await;
+    let client = connected(&pool, &w).await;
+
+    let mut linus = acting_as(&pool, Some(w.linus)).await;
+    assert_eq!(count(&mut linus, "mcp_grants").await, 1);
+    assert_eq!(count(&mut linus, "mcp_clients").await, 1);
+    for sql in [
+        "SELECT access_hash FROM mcp_grants",
+        "SELECT refresh_hash FROM mcp_grants",
+        "SELECT redirect_uris FROM mcp_clients",
+        "SELECT 1 FROM mcp_codes",
+        "INSERT INTO mcp_clients (name, redirect_uris) VALUES ('x', ARRAY['https://x.example'])",
+        "UPDATE mcp_grants SET expires_at = now() + interval '1000 days'",
+    ] {
+        assert!(affected(&mut linus, sql).await.is_err(), "{sql}");
+    }
+    let own = format!("DELETE FROM mcp_grants WHERE person_id = '{}'", w.ada);
+    assert_eq!(affected(&mut linus, &own).await.unwrap(), 0);
+    // Not for a stranger, nor for an address the client never registered.
+    for (workspace, uri, made) in [
+        (w.workspace, "https://evil.example/cb", false),
+        (
+            WorkspaceId::from(uuid::Uuid::now_v7()),
+            "https://editor.example/cb",
+            false,
+        ),
+        (w.workspace, "https://editor.example/cb", true),
+    ] {
+        let issued: bool =
+            sqlx::query_scalar("SELECT app.issue_mcp_code('linus-browser', $1, $2, $3, $4, $5)")
+                .bind([30u8; 32].as_slice())
+                .bind(client)
+                .bind(workspace.0)
+                .bind(uri)
+                .bind("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+                .fetch_one(&mut *linus)
+                .await
+                .unwrap();
+        assert_eq!(issued, made, "{uri}");
+    }
+    // Acting as anyone, the client's own steps find nothing.
+    let (registered, redeemed, refreshed, grant): (Option<uuid::Uuid>, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT app.register_mcp_client('x', ARRAY['https://x.example']),
+                    (SELECT count(*) FROM app.redeem_mcp_code($1, $2, 'https://editor.example/cb', '', NULL, $3, $4)),
+                    (SELECT count(*) FROM app.refresh_mcp_grant($5, $2, NULL, $3, $4)),
+                    (SELECT count(*) FROM app.mcp_grant($6))",
+        )
+        .bind([30u8; 32].as_slice())
+        .bind(client)
+        .bind([31u8; 32].as_slice())
+        .bind([32u8; 32].as_slice())
+        .bind([22u8; 32].as_slice())
+        .bind([21u8; 32].as_slice())
+        .fetch_one(&mut *linus)
+        .await
+        .unwrap();
+    assert_eq!((registered, redeemed, refreshed, grant), (None, 0, 0, 0));
+    assert_eq!(
+        affected(&mut linus, "DELETE FROM mcp_grants")
+            .await
+            .unwrap(),
+        1
+    );
+    linus.rollback().await.unwrap();
+
+    let mut mallory = acting_as(&pool, Some(w.mallory)).await;
+    assert_eq!(count(&mut mallory, "mcp_grants").await, 0);
+    assert_eq!(count(&mut mallory, "mcp_clients").await, 0);
+    mallory.rollback().await.unwrap();
+
+    // A grant, and a code waiting, end with the membership they were given in.
+    sqlx::query(
+        "INSERT INTO mcp_codes (code_hash, client_id, workspace_id, person_id, redirect_uri, challenge, expires_at)
+         VALUES ($1, $2, $3, $4, 'https://editor.example/cb', 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+                 now() + interval '5 minutes')",
+    )
+    .bind([30u8; 32].as_slice())
+    .bind(client)
+    .bind(w.workspace.0)
+    .bind(w.linus.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM workspace_members WHERE person_id = $1")
+        .bind(w.linus.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let left: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM mcp_grants WHERE person_id = $1),
+                (SELECT count(*) FROM mcp_codes WHERE person_id = $1)",
+    )
+    .bind(w.linus.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, (0, 0));
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
     let closed: Vec<String> = sqlx::query_scalar(
@@ -1055,6 +1198,7 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
             "is_member",
             "join_by",
             "live_session",
+            "mcp_register_lock",
             "notify_role_change",
             "recipient_lock",
             "revoke_member_grants",
@@ -1101,6 +1245,12 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
         "app.identity_known(text,text)",
         "app.identity_lock(text,text)",
         "app.invite_preview(bytea)",
+        "app.issue_mcp_code(bytea,bytea,uuid,uuid,text,text)",
+        "app.mcp_client(uuid)",
+        "app.mcp_grant(bytea)",
+        "app.redeem_mcp_code(bytea,uuid,text,text,uuid,bytea,bytea)",
+        "app.refresh_mcp_grant(bytea,uuid,uuid,bytea,bytea)",
+        "app.register_mcp_client(text,text[])",
         "app.invited_email(text)",
         "app.is_founding(uuid)",
         "app.managed_workspaces()",
@@ -1327,7 +1477,8 @@ async fn internal_tables_have_row_security_on(pool: PgPool) {
     let missing: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM unnest(ARRAY['sign_in_salt', 'sign_in_windows',
                                        'agent_passages', 'login_attempts', 'device_authorizations',
-                                       'device_code_misses']) AS name
+                                       'device_code_misses', 'mcp_clients', 'mcp_codes',
+                                       'mcp_grants']) AS name
          WHERE NOT row_security_active(name::regclass) ORDER BY name",
     )
     .fetch_all(&mut *tx)

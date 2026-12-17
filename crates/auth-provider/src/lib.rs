@@ -27,6 +27,27 @@ pub fn new_token() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn s256(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+/// The S256 challenge (RFC 7636 §4.2) a client's verifier answers; `None` for
+/// a verifier §4.1 does not allow: 43 to 128 unreserved characters.
+#[must_use]
+pub fn pkce_challenge(verifier: &str) -> Option<String> {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+    ((43..=128).contains(&verifier.len()) && verifier.bytes().all(allowed)).then(|| s256(verifier))
+}
+
+/// Whether `text` could be an S256 challenge: 32 bytes, unpadded base64url.
+#[must_use]
+pub fn is_pkce_challenge(text: &str) -> bool {
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Whether `text` is a [`new_token`]'s encoding, so junk is refused before any
 /// lookup. The engine refuses padding and stray trailing bits, so each token
 /// has one spelling.
@@ -70,7 +91,7 @@ impl Attempt {
     /// The PKCE challenge for this attempt's verifier (S256).
     #[must_use]
     pub fn pkce_challenge(&self) -> String {
-        URL_SAFE_NO_PAD.encode(Sha256::digest(self.pkce_verifier.as_bytes()))
+        s256(&self.pkce_verifier)
     }
 }
 

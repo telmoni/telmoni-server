@@ -90,6 +90,14 @@ id!(
     MachineId
 );
 id!(
+    /// A client registered to reach workspaces over MCP.
+    McpClientId
+);
+id!(
+    /// One client's access to one workspace, as a member let it in.
+    McpGrantId
+);
+id!(
     /// A memory, by the id the machine that first wrote it gave it.
     MemoryId
 );

@@ -18,6 +18,7 @@ use crate::app::{
         device,
         invite::token,
         new,
+        oauth::{self, authorize},
         settings::{
             account as settings_account, billing as settings_billing,
             notifications as settings_notifications, preferences as settings_preferences,
@@ -31,8 +32,9 @@ use crate::app::{
             },
         },
     },
+    _well_known,
     auth::{callback, login, logout, refused, signup},
-    docs, preferences,
+    docs, mcp, preferences,
 };
 
 pub const REPO_URL: &str = "https://github.com/telmoni/telmoni";
@@ -451,6 +453,71 @@ pub fn doc_export(cx: &Cx, slug: &str, format: docs::Format) -> String {
 
 pub fn doc_question(cx: &Cx) -> String {
     href!(docs::question).resolve(cx)
+}
+
+// ── MCP and its sign-in ─────────────────────────────────────────────────────
+
+/// A workspace's MCP endpoint, as a full URL: the resource its tokens are
+/// issued for.
+pub fn mcp_absolute(cx: &Cx, workspace: WorkspaceId) -> String {
+    href!(mcp::serve, mcp::workspace: workspace)
+        .absolute()
+        .resolve(cx)
+}
+
+/// The workspace whose endpoint `resource` names, as a client sends it back
+/// (RFC 8707): exactly [`mcp_absolute`]'s URL, or that with a trailing slash.
+pub fn mcp_workspace(cx: &Cx, resource: &str) -> Option<WorkspaceId> {
+    let resource = resource.strip_suffix('/').unwrap_or(resource);
+    let id = resource.rsplit('/').next()?;
+    let workspace = id.parse::<WorkspaceId>().ok()?;
+    (mcp_absolute(cx, workspace) == resource).then_some(workspace)
+}
+
+/// Where a client learns how to sign in to a workspace's endpoint (RFC 9728).
+pub fn protected_resource_absolute(cx: &Cx, workspace: WorkspaceId) -> String {
+    href!(_well_known::protected_resource, _well_known::workspace: workspace)
+        .absolute()
+        .resolve(cx)
+}
+
+/// This site as an OAuth issuer: its address, without a trailing slash.
+pub fn oauth_issuer(cx: &Cx) -> String {
+    let home = home_absolute(cx);
+    home.strip_suffix('/').map_or(home.clone(), str::to_owned)
+}
+
+/// The consent page, as its own form posts to it.
+pub fn oauth_authorize(cx: &Cx) -> String {
+    href!(authorize::page).resolve(cx)
+}
+
+/// The consent page for the request `asked`, as a client sends a person to it.
+pub fn oauth_authorize_with(cx: &Cx, asked: &impl Serialize) -> String {
+    href!(authorize::page).query(asked).resolve(cx)
+}
+
+pub fn oauth_authorize_absolute(cx: &Cx) -> String {
+    href!(authorize::page).absolute().resolve(cx)
+}
+
+pub fn oauth_token_absolute(cx: &Cx) -> String {
+    href!(oauth::token).absolute().resolve(cx)
+}
+
+pub fn oauth_register_absolute(cx: &Cx) -> String {
+    href!(oauth::register).absolute().resolve(cx)
+}
+
+/// A docs page as a full URL, for what machines read.
+pub fn doc_absolute(cx: &Cx, slug: &str) -> String {
+    debug_assert!(
+        docs::PAGES.iter().any(|page| page.slug == slug),
+        "no docs page {slug:?}"
+    );
+    href!(docs::article::page, docs::article::article: slug)
+        .absolute()
+        .resolve(cx)
 }
 
 /// A page of the docs by its slug in `docs::PAGES`; the empty slug is the

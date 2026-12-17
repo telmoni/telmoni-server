@@ -4,11 +4,12 @@
 //!
 //! ```text
 //! /, the files machines read          app.rs
-//! /auth, /cli, /docs, /plans,
+//! /.well-known/oauth-…                app/_well_known.rs
+//! /auth, /cli, /docs, /mcp, /plans,
 //!   /preferences, /webhooks           app/<segment>.rs
 //! (signed in, console layout)         app/_console.rs
 //!   /device, /new, /invite/{token},
-//!   /settings                         app/_console/<segment>
+//!   /oauth, /settings                 app/_console/<segment>
 //!   /workspaces/{workspace}/…         app/_console/workspaces/workspace (+ _sections)
 //! any other path: not found           app.rs (`not_found!()`)
 //! ```
@@ -17,9 +18,11 @@
 //! catch-all, which serves only what none of them does.
 
 pub mod _console;
+pub mod _well_known;
 pub mod auth;
 pub mod cli;
 pub mod docs;
+pub mod mcp;
 pub mod plans;
 pub mod preferences;
 pub mod webhooks;

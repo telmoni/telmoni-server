@@ -14,14 +14,17 @@ use std::{
 
 use futures_util::{StreamExt, stream};
 use sqlx::{PgConnection, PgPool};
-use telmoni_auth_provider::{Attempt, Email, Identity, Screen, SignIn, is_token, new_token};
+use telmoni_auth_provider::{
+    Attempt, Email, Identity, Screen, SignIn, is_pkce_challenge, is_token, new_token,
+    pkce_challenge,
+};
 use telmoni_types::{
-    Action, AuditAction, Error, EvaluationId, InviteId, MemoryId, PersonId, RequestId, Role,
-    RoleChangeId, TokenHash, WorkspaceId, can,
+    Action, AuditAction, Error, EvaluationId, InviteId, McpClientId, McpGrantId, MemoryId,
+    PersonId, RequestId, Role, RoleChangeId, TokenHash, WorkspaceId, can,
     dto::{
-        AuditLog, Created, Feed, IncomingInvite, InvitePreview, InviteSummary, MachineSession,
-        Matches, Me, Member, OwnedWorkspace, RoleChange, SessionSummary, Usage, WorkspaceDetail,
-        WorkspaceSummary,
+        AuditLog, ConnectedClient, Created, Feed, IncomingInvite, InvitePreview, InviteSummary,
+        MachineSession, Matches, Me, Member, OwnedWorkspace, RoleChange, SessionSummary, Usage,
+        WorkspaceDetail, WorkspaceSummary,
     },
     evaluation::{Evaluation, KindTally, Recorded, Uploaded},
     memory, name,
@@ -441,10 +444,7 @@ fn provider_name(raw: &str) -> Option<String> {
 /// A CLI session's token as stored; `None` for anything not shaped like one,
 /// a browser's token included.
 fn cli_token_hash(token: &str) -> Option<TokenHash> {
-    token
-        .strip_prefix(CLI_TOKEN_PREFIX)
-        .is_some_and(is_token)
-        .then(|| TokenHash::from(session::hash(token)))
+    prefixed_hash(token, CLI_TOKEN_PREFIX)
 }
 
 /// What a code that names no CLI sign-in waiting is refused with.
@@ -525,6 +525,61 @@ pub struct NewInvite {
 pub struct SignedIn {
     pub me: Me,
     pub seconds_left: i64,
+}
+
+/// The most addresses one MCP client registers, and the longest.
+pub const MCP_REDIRECT_URIS: usize = 5;
+pub const MCP_REDIRECT_URI_LEN: usize = 2000;
+/// What a client that registered without a name is called.
+const UNNAMED_CLIENT: &str = "Unnamed client";
+
+/// An MCP client as its consent page names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpClient {
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+}
+
+/// What a client is handed for its grant, once: the token to call with, the
+/// one to renew it by, and the access token's seconds.
+pub struct McpTokens {
+    pub access: String,
+    pub refresh: String,
+    pub expires_in: i64,
+}
+
+/// Whom an MCP call acts for, and the one workspace its grant reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpCaller {
+    pub person: PersonId,
+    pub workspace: WorkspaceId,
+    pub grant: McpGrantId,
+}
+
+/// A token with its prefix, by its hash; `None` for anything else.
+fn prefixed_hash(token: &str, prefix: &str) -> Option<TokenHash> {
+    token
+        .strip_prefix(prefix)
+        .is_some_and(is_token)
+        .then(|| TokenHash::from(session::hash(token)))
+}
+
+/// A fresh token with its prefix, and its hash.
+fn prefixed_token(prefix: &str) -> (String, TokenHash) {
+    let token = format!("{prefix}{}", new_token());
+    let hash = TokenHash::from(session::hash(&token));
+    (token, hash)
+}
+
+/// A new access and refresh pair, and their hashes for the store.
+fn mcp_pair() -> (String, String, store::McpHashes) {
+    let (access, access_hash) = prefixed_token(telmoni_types::prefix::MCP_ACCESS_TOKEN);
+    let (refresh, refresh_hash) = prefixed_token(telmoni_types::prefix::MCP_REFRESH_TOKEN);
+    let hashes = store::McpHashes {
+        access: access_hash,
+        refresh: refresh_hash,
+    };
+    (access, refresh, hashes)
 }
 
 /// The CLI keeps its sign-in with it through the sync transaction.
@@ -1225,6 +1280,224 @@ impl Auth {
                 "a CLI signed out"
             );
         }
+        Ok(())
+    }
+
+    // ── MCP clients ─────────────────────────────────────────────────────
+
+    /// Register a public client (RFC 7591) by its name and the addresses it
+    /// may send people back to, which the caller has checked: its id, and
+    /// its name as kept.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub async fn register_mcp_client(
+        &self,
+        name: Option<&str>,
+        redirect_uris: &[String],
+    ) -> Result<(McpClientId, String), Error> {
+        if redirect_uris.is_empty()
+            || redirect_uris.len() > MCP_REDIRECT_URIS
+            || redirect_uris
+                .iter()
+                .any(|uri| uri.len() > MCP_REDIRECT_URI_LEN)
+        {
+            return Err(Error::Invalid(format!(
+                "Register one to {MCP_REDIRECT_URIS} redirect URIs, each at most {MCP_REDIRECT_URI_LEN} characters."
+            )));
+        }
+        let name = name
+            .and_then(|name| session::printable(name, name::MAX_LEN))
+            .unwrap_or_else(|| UNNAMED_CLIENT.to_owned());
+        let mut tx = self.scoped(None).await?;
+        let client = store::register_mcp_client(&mut tx, &name, redirect_uris).await?;
+        let client = commit(tx, client).await?;
+        tracing::info!(
+            target: "telmoni_security",
+            event = "mcp.client_registered",
+            client_id = %client,
+            "an MCP client registered"
+        );
+        Ok((client, name))
+    }
+
+    /// The client a consent page names; `None` for one never registered or
+    /// forgotten.
+    pub async fn mcp_client(&self, client: McpClientId) -> Result<Option<McpClient>, Error> {
+        let mut tx = self.scoped(None).await?;
+        let found = store::mcp_client(&mut tx, client).await?;
+        commit(
+            tx,
+            found.map(|(name, redirect_uris)| McpClient {
+                name,
+                redirect_uris,
+            }),
+        )
+        .await
+    }
+
+    /// `person`, from the live browser session `browser`, lets `client` into
+    /// `workspace`: the code it redeems from `redirect_uri` with the verifier
+    /// of `challenge` (S256). A stranger to the workspace, or an address the
+    /// client never registered, is `NotFound`.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn issue_mcp_code(
+        &self,
+        person: PersonId,
+        browser: TokenHash,
+        client: McpClientId,
+        workspace: WorkspaceId,
+        redirect_uri: &str,
+        challenge: &str,
+    ) -> Result<String, Error> {
+        if !is_pkce_challenge(challenge) {
+            return Err(Error::Invalid(
+                "The client sent no usable PKCE challenge.".into(),
+            ));
+        }
+        let code = new_token();
+        let mut tx = self.scoped(Some(person)).await?;
+        let made = store::issue_mcp_code(
+            &mut tx,
+            browser,
+            &session::hash(&code),
+            client,
+            workspace,
+            redirect_uri,
+            challenge,
+        )
+        .await?;
+        if !commit(tx, made).await? {
+            return Err(Error::NotFound);
+        }
+        tracing::info!(
+            target: "telmoni_security",
+            event = "mcp.client_approved",
+            person_id = %person,
+            workspace_id = %workspace,
+            client_id = %client,
+            "a member let an MCP client in"
+        );
+        Ok(code)
+    }
+
+    /// A client redeems its code: once, from the address and with the
+    /// verifier it was issued for, and for `target`'s workspace when it names
+    /// one. `None` for anything else, the code spent.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub async fn redeem_mcp_code(
+        &self,
+        code: &str,
+        client: McpClientId,
+        redirect_uri: &str,
+        verifier: &str,
+        target: Option<WorkspaceId>,
+    ) -> Result<Option<McpTokens>, Error> {
+        if !is_token(code) {
+            return Ok(None);
+        }
+        // A verifier §4.1 refuses matches no challenge, and still spends the code.
+        let proof = pkce_challenge(verifier).unwrap_or_default();
+        let (access, refresh, hashes) = mcp_pair();
+        let mut tx = self.scoped(None).await?;
+        let issued = store::redeem_mcp_code(
+            &mut tx,
+            &session::hash(code),
+            client,
+            redirect_uri,
+            &proof,
+            target,
+            hashes,
+        )
+        .await?;
+        let Some((grant, person, workspace, expires_in)) = commit(tx, issued).await? else {
+            return Ok(None);
+        };
+        tracing::info!(
+            target: "telmoni_security",
+            event = "mcp.client_connected",
+            person_id = %person,
+            workspace_id = %workspace,
+            grant_id = %grant,
+            "an MCP client connected"
+        );
+        Ok(Some(McpTokens {
+            access,
+            refresh,
+            expires_in,
+        }))
+    }
+
+    /// A client renews its grant: a new pair, the old one spent. `None` once
+    /// the grant lapsed or was revoked, or for another client's token or
+    /// another workspace than `target`.
+    #[tracing::instrument(level = "debug", skip_all)]
+    pub async fn refresh_mcp_grant(
+        &self,
+        refresh: &str,
+        client: McpClientId,
+        target: Option<WorkspaceId>,
+    ) -> Result<Option<McpTokens>, Error> {
+        let Some(old) = prefixed_hash(refresh, telmoni_types::prefix::MCP_REFRESH_TOKEN) else {
+            return Ok(None);
+        };
+        let (access, refresh, hashes) = mcp_pair();
+        let mut tx = self.scoped(None).await?;
+        let issued = store::refresh_mcp_grant(&mut tx, old, client, target, hashes).await?;
+        Ok(commit(tx, issued)
+            .await?
+            .map(|(_, _, _, expires_in)| McpTokens {
+                access,
+                refresh,
+                expires_in,
+            }))
+    }
+
+    /// Whom a live access token acts for, and where; `None` for anything
+    /// else, a CLI's or a browser's token included.
+    pub async fn mcp_caller(&self, access: &str) -> Result<Option<McpCaller>, Error> {
+        let Some(hash) = prefixed_hash(access, telmoni_types::prefix::MCP_ACCESS_TOKEN) else {
+            return Ok(None);
+        };
+        let mut tx = self.scoped(None).await?;
+        let grant = store::mcp_grant(&mut tx, hash).await?;
+        commit(
+            tx,
+            grant.map(|(grant, person, workspace)| McpCaller {
+                person,
+                workspace,
+                grant,
+            }),
+        )
+        .await
+    }
+
+    /// The clients `person` let into their workspaces, newest first.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn connected_clients(&self, person: PersonId) -> Result<Vec<ConnectedClient>, Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        let clients = store::connected_clients(&mut tx).await?;
+        commit(tx, clients).await
+    }
+
+    /// `person` ends one of their grants; another's, or one already gone, is
+    /// `NotFound`.
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    pub async fn revoke_connected_client(
+        &self,
+        person: PersonId,
+        grant: McpGrantId,
+    ) -> Result<(), Error> {
+        let mut tx = self.scoped(Some(person)).await?;
+        let ended = store::revoke_mcp_grant(&mut tx, grant).await?;
+        if !commit(tx, ended).await? {
+            return Err(Error::NotFound);
+        }
+        tracing::info!(
+            target: "telmoni_security",
+            event = "mcp.client_revoked",
+            person_id = %person,
+            grant_id = %grant,
+            "a member revoked an MCP client"
+        );
         Ok(())
     }
 

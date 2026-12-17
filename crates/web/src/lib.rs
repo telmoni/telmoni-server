@@ -16,6 +16,7 @@ mod components;
 mod guard;
 mod links;
 mod load;
+mod mcp;
 mod notice;
 mod request_log;
 
@@ -145,6 +146,7 @@ fn build_router(
     proxies: Proxies,
 ) -> Router {
     tracing::debug!(trusted_proxy_hops = proxies.hops, "router configured");
+    let endpoint = mcp::Endpoint::new(&authority(&base));
     app::router()
         .layer(request_log::RequestLog)
         .trusted_proxies(TrustedProxies::new().nearest(usize::from(proxies.hops)))
@@ -160,7 +162,23 @@ fn build_router(
         .with(Locations::trusted(proxies))
         .with(app::docs::Corpus::default())
         .with(mail)
+        .with(endpoint)
         .build()
+}
+
+/// The host people reach the site at, and its port when the address names
+/// one: what a request's `Host` must say.
+fn authority(base: &BaseUrl) -> String {
+    url::Url::parse(base.as_str())
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?;
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// `PORT`: 3000 when unset; refused when set to something that is no port,

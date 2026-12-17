@@ -32,6 +32,10 @@ topcoat = { version = "0.12.1", features = ["tailwind", "icon-iconify", "font-fo
 topcoat-asset = "0.12.1"
 tokio   = { version = "1", features = ["full"] }
 http    = "1"
+# MCP's protocol and its streamable HTTP transport, served at /mcp/{workspace};
+# the OAuth that signs a client in is the core's own.
+rmcp    = { version = "3.15", default-features = false, features = ["server", "transport-streamable-http-server"] }
+tower-service = "0.3"
 
 # data
 sqlx       = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros", "migrate"] }

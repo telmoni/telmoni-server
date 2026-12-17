@@ -159,6 +159,11 @@ pub const PAGES: &[DocPage] = &[
         summary: "Chatting in the terminal or in an ACP editor, installing agents, terminal commands, signing the telmoni command in with a code approved in the browser, its session and the machine it registers, and its workspaces.",
     },
     DocPage {
+        slug: "mcp",
+        title: "MCP clients",
+        summary: "Connecting an MCP client to a workspace, what its token reaches, revoking it, and the endpoint's sign-in for client developers.",
+    },
+    DocPage {
         slug: "workspaces",
         title: "Workspaces",
         summary: "Your default workspace, creating another, its name, the one a sign-in opens in, limits, and deleting one.",

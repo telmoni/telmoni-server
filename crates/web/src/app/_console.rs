@@ -6,6 +6,7 @@
 pub mod device;
 pub mod invite;
 pub mod new;
+pub mod oauth;
 pub mod settings;
 pub mod workspaces;
 

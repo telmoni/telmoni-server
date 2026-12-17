@@ -8,6 +8,7 @@ Telmoni puts the coding agents a developer already uses behind one chat in the t
 - workspaces: their members and roles, and invitations by link or email address;
 - an audit log and a documentation assistant, each a workspace's own;
 - what a developer's machines share with a workspace: personal memories, team proposals that its owner and admins review in the console before any other member’s agent is given them, and evaluation records every member reads, through `/cli/v1` and the console's Memory and Evaluations pages;
+- an MCP endpoint for each workspace at `/mcp/{workspace}`, which a client reaches after a member approves it through OAuth in the console and which the member sees and revokes under Settings → Privacy (it offers no tools yet);
 - sign-in through OpenID Connect and browser approval for CLI device sign-in, each CLI sign-in registering a machine, optionally named when it is approved, that only its person sees on the Machines page, last seen as it is used, and that goes when Privacy signs it out or its 90 days end.
 
 It is one Rust server, `telmoni-server`, over Postgres, where row-level security keeps each workspace's data its own. The web app is server-rendered with Topcoat: no wasm, no Node. A deployment can bring its own sign-in, mail, limits and billing through `telmoni_server::Parts`, and its own migrations beside the core's.
@@ -89,7 +90,7 @@ The settings are on the docs pages every Telmoni server serves, `cargo xtask dev
 ARCHITECTURE.md       how a request is served, who may make it, and how a change is verified
 crates/telmoni        the telmoni-server binary
 crates/server         Parts, what a deployment supplies, the migrate command, and the database and sign-up settings
-crates/web            the web app and its start-up: the console, the docs and /cli/v1
+crates/web            the web app and its start-up: the console, the docs, /cli/v1, /mcp and its OAuth
 crates/auth           the service, its queries, and the one migration for every table
 crates/types          ids, roles, permissions and the other shared types
 crates/auth-provider  the sign-in contract; crates/oidc implements it for OpenID Connect

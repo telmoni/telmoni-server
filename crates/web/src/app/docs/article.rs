@@ -392,6 +392,37 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     " shows the one chosen."
                 </p>
             }
+            "mcp" => {
+                <h1 class="text-2xl">"MCP clients"</h1>
+                <p>
+                    "Connect an MCP client, such as an editor or a desktop assistant, to one of your workspaces. It signs in as you, to that workspace alone, and works only while you are a member of it. Telmoni offers connected clients no tools yet: connecting one tests the sign-in end to end, and the tools follow in a later release."
+                </p>
+                <h2>"Connecting a client"</h2>
+                <p>
+                    "In the client, add a remote MCP server at the workspace's endpoint: "
+                    <code>
+                        (links::home_absolute(cx))
+                        "mcp/"
+                    </code>
+                    " followed by the workspace's ID, as Settings → Workspaces lists it. The client opens this site's Connect a client page in your browser; sign in if asked. Check that the client it names is the one you just set up, and where you will be sent back to, then choose Connect. Cancel sends the client away with nothing."
+                </p>
+                <h2>"What a connection reaches"</h2>
+                <p>
+                    "A client gets a token for the one workspace you connected it to. The token lasts an hour, and the client renews it on its own for up to 90 days, after which it asks you to connect it again. Each call is checked against your membership: leaving the workspace, or its deletion, ends the connection, as deleting your account does."
+                </p>
+                <h2>"Revoking a client"</h2>
+                <p>
+                    "Settings → Privacy lists every client you connected, with its workspace, when it connected and when it was last used, to the minute. Revoke, in its … menu, ends its access at once."
+                </p>
+                <h2>"For client developers"</h2>
+                <p>
+                    "The endpoint uses MCP's Streamable HTTP transport without sessions. JSON-RPC requests get JSON replies. Accepted notifications get HTTP 202 Accepted with no body. Called without a valid token, it answers 401 with a WWW-Authenticate header naming its protected resource metadata (RFC 9728), at "
+                    <code>"/.well-known/oauth-protected-resource/mcp/"</code>
+                    " followed by the workspace's ID, which names this site as the authorization server; that server's metadata (RFC 8414) is at "
+                    <code>"/.well-known/oauth-authorization-server"</code>
+                    ". A client registers itself (RFC 7591) as a public client, with HTTPS, loopback HTTP or its own app scheme as redirect URIs; signs its person in with the authorization code flow, PKCE (S256), one of those redirect URIs, named at both steps, and the endpoint as its resource (RFC 8707); and renews with refresh tokens, each replaced when used. A token works only at the endpoint it was issued for. A request must name this site's own host."
+                </p>
+            }
             "workspaces" => {
                 <h1 class="text-2xl">"Workspaces"</h1>
                 <p>
@@ -624,6 +655,11 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     "Every browser you are signed in on, with the one you are using marked, and the Telmoni CLI wherever you signed it in ("
                     <a href=(links::doc(cx, "cli"))>"CLI"</a>
                     "), in a table: each one's device, location, when it signed in and how long ago it was active. A CLI's row names its machine as Machines does, with the start of its ID. Activity is recorded at most once a minute and displayed in minutes, hours or days. The location is a rough place name that the proxy in front of this site reports for the network a session signed in through, kept as it was then; a dash (—) means no location was available. Sign out, in a session's … menu, ends it; on the one you are using, it signs this browser out. Sign out of all devices ends every Telmoni session, this browser's too, and signs you out. Ending a session also refuses any CLI sign-in you approved that has not happened yet. Local sessions end immediately. Providers that support remote revocation are contacted afterwards; if that fails, a notice asks you to sign out at the provider too."
+                </p>
+                <p>
+                    "Connected MCP clients lists each client you let into one of your workspaces ("
+                    <a href=(links::doc(cx, "mcp"))>"MCP clients"</a>
+                    "): its name, as the client gave it, the workspace, and when it connected and was last used. Revoke, in its … menu, ends its access. Signing out of all devices leaves these connections in place."
                 </p>
                 <p>
                     "Deleting your account permanently deletes every workspace you own, your default one included, and removes your memberships elsewhere. In Privacy, type "

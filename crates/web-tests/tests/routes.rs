@@ -4537,7 +4537,7 @@ async fn the_docs_are_public_and_an_unknown_page_is_not_found(pool: PgPool) {
             Some((title, path))
         })
         .collect();
-    assert_eq!(pages.len(), 9, "{index}");
+    assert_eq!(pages.len(), 10, "{index}");
     for (title, path) in pages {
         let reply = app.get(path, None).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}");
@@ -8884,4 +8884,692 @@ async fn the_memory_page_shows_where_each_conflicting_version_applies(pool: PgPo
     for field in ["acme/worker", "decision", "editor", "compact"] {
         assert!(conflict.contains(field), "rival missing {field}");
     }
+}
+
+// MCP clients: OAuth's sign-in, the consent page and a workspace's endpoint.
+
+/// Where the test's client takes its person back to.
+const CLIENT_REDIRECT: &str = "http://127.0.0.1:7777/callback";
+/// The test client's PKCE verifier.
+const VERIFIER: &str = "a-pkce-verifier-of-at-least-forty-three-characters";
+
+/// A JSON answer's string field `name`.
+fn json_field<'a>(body: &'a str, name: &str) -> &'a str {
+    between(body, &format!("\"{name}\":\""), "\"")
+}
+
+/// A workspace's MCP endpoint, as a client names it.
+fn mcp_resource(workspace: WorkspaceId) -> String {
+    format!("{BASE}/mcp/{workspace}")
+}
+
+/// A client registered as `name`, sending people back to [`CLIENT_REDIRECT`]: its id.
+async fn registered_client(app: &App, name: &str) -> String {
+    let body = format!(r#"{{"client_name":"{name}","redirect_uris":["{CLIENT_REDIRECT}"]}}"#);
+    let reply = app
+        .send(
+            "POST",
+            "/oauth/register",
+            &[],
+            Some(("application/json", &body)),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    json_field(&reply.body, "client_id").to_owned()
+}
+
+/// The consent's query for `client` to reach `workspace`, with state `state`.
+fn authorize_query(client: &str, workspace: WorkspaceId, state: &str) -> String {
+    format!(
+        "response_type=code&client_id={client}&redirect_uri={}&code_challenge={}&code_challenge_method=S256&state={state}&resource={}",
+        query_value(CLIENT_REDIRECT),
+        telmoni_auth_provider::pkce_challenge(VERIFIER).unwrap(),
+        query_value(&mcp_resource(workspace)),
+    )
+}
+
+/// The value of `name` in the query of `url`, still encoded.
+fn query_param(url: &str, name: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_owned())
+}
+
+/// The consent answered `intent` by the browser `cookie`: the answer.
+async fn consent(app: &App, cookie: &str, intent: &str, query: &str) -> Reply {
+    app.post(
+        "/oauth/authorize",
+        Some(cookie),
+        &format!("intent={intent}&{query}"),
+    )
+    .await
+}
+
+/// A code `cookie`'s person gave `client` for `workspace`.
+async fn approved_code(app: &App, cookie: &str, client: &str, workspace: WorkspaceId) -> String {
+    let reply = consent(
+        app,
+        cookie,
+        "allow",
+        &authorize_query(client, workspace, "s1"),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+    let to = reply.location().unwrap();
+    assert!(to.starts_with(&format!("{CLIENT_REDIRECT}?")), "{to}");
+    assert_eq!(query_param(to, "state").as_deref(), Some("s1"));
+    assert_eq!(query_param(to, "iss"), Some(query_value(BASE)));
+    query_param(to, "code").expect("no code")
+}
+
+/// A token request of `form`, as a native client sends it: no cookie, no origin.
+async fn token_request(app: &App, form: &str) -> Reply {
+    app.send("POST", "/oauth/token", &[], Some((FORM, form)))
+        .await
+}
+
+/// `code` traded for tokens, proven by `verifier`.
+async fn redeemed(
+    app: &App,
+    client: &str,
+    code: &str,
+    verifier: &str,
+    workspace: WorkspaceId,
+) -> Reply {
+    token_request(
+        app,
+        &format!(
+            "grant_type=authorization_code&client_id={client}&code={}&redirect_uri={}&code_verifier={verifier}&resource={}",
+            query_value(code),
+            query_value(CLIENT_REDIRECT),
+            query_value(&mcp_resource(workspace)),
+        ),
+    )
+    .await
+}
+
+/// `refresh` traded for a new pair.
+async fn refreshed(app: &App, client: &str, refresh: &str) -> Reply {
+    token_request(
+        app,
+        &format!(
+            "grant_type=refresh_token&client_id={client}&refresh_token={}",
+            query_value(refresh)
+        ),
+    )
+    .await
+}
+
+/// An access and a refresh token.
+struct McpTokens {
+    access: String,
+    refresh: String,
+}
+
+fn tokens_of(reply: &Reply) -> McpTokens {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.cache_control(), Some(NO_STORE));
+    assert_eq!(reply.header("pragma"), Some("no-cache"));
+    assert!(reply.body.contains(r#""token_type":"Bearer""#));
+    assert!(reply.body.contains(r#""scope":"mcp""#));
+    McpTokens {
+        access: json_field(&reply.body, "access_token").to_owned(),
+        refresh: json_field(&reply.body, "refresh_token").to_owned(),
+    }
+}
+
+/// `client` connected to `workspace` by the browser `cookie`'s person.
+async fn connected_client(
+    app: &App,
+    cookie: &str,
+    client: &str,
+    workspace: WorkspaceId,
+) -> McpTokens {
+    let code = approved_code(app, cookie, client, workspace).await;
+    tokens_of(&redeemed(app, client, &code, VERIFIER, workspace).await)
+}
+
+/// MCP's opening request.
+const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}"#;
+
+/// `initialize` posted to `workspace`'s endpoint with `headers` besides MCP's own.
+async fn mcp_call(app: &App, workspace: WorkspaceId, headers: &[(&str, &str)]) -> Reply {
+    let mut all = vec![("accept", "application/json, text/event-stream")];
+    all.extend_from_slice(headers);
+    app.send(
+        "POST",
+        &format!("/mcp/{workspace}"),
+        &all,
+        Some(("application/json", INITIALIZE)),
+    )
+    .await
+}
+
+/// `initialize` with `token` as its bearer.
+async fn mcp_as(app: &App, workspace: WorkspaceId, token: &str) -> Reply {
+    let bearer = format!("Bearer {token}");
+    mcp_call(app, workspace, &[("authorization", &bearer)]).await
+}
+
+/// Whether `reply` is the endpoint's 401, with `error` if one is named.
+fn mcp_refused(reply: &Reply, workspace: WorkspaceId, error: Option<&str>) -> bool {
+    let challenge = format!(
+        r#"Bearer resource_metadata="{BASE}/.well-known/oauth-protected-resource/mcp/{workspace}", scope="mcp""#
+    );
+    let challenge = match error {
+        Some(error) => format!(r#"{challenge}, error="{error}""#),
+        None => challenge,
+    };
+    reply.status == StatusCode::UNAUTHORIZED
+        && reply.header("www-authenticate") == Some(challenge.as_str())
+        && reply.cache_control() == Some(NO_STORE)
+}
+
+/// A client finds how to sign in from the endpoint's 401, registers, is let in
+/// by a member on the consent page, trades the code for tokens and reaches the
+/// workspace as that member; the token reaches no other workspace, refreshing
+/// replaces both tokens, and revoking it on the Privacy page ends it; no token
+/// or code is ever logged.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn an_mcp_client_connects_through_consent_and_reaches_one_workspace(pool: PgPool) {
+    let app = app(pool);
+    let acme = app.peopled("Acme").await;
+    let other = app.peopled("Other").await;
+    let ws = acme.workspace_id;
+    let log = Capture::start();
+
+    // Discovery: the 401 points at the resource's metadata, which names this site.
+    let anonymous = mcp_call(&app, ws, &[]).await;
+    assert!(mcp_refused(&anonymous, ws, None), "{:?}", anonymous.headers);
+    let resource = app
+        .get(
+            &format!("/.well-known/oauth-protected-resource/mcp/{ws}"),
+            None,
+        )
+        .await;
+    assert_eq!(resource.status, StatusCode::OK);
+    assert_eq!(json_field(&resource.body, "resource"), mcp_resource(ws));
+    assert!(
+        resource
+            .body
+            .contains(&format!(r#""authorization_servers":["{BASE}"]"#))
+    );
+    let server = app
+        .get("/.well-known/oauth-authorization-server", None)
+        .await;
+    assert_eq!(server.status, StatusCode::OK);
+    assert_eq!(json_field(&server.body, "issuer"), BASE);
+    for (field, value) in [
+        ("authorization_endpoint", format!("{BASE}/oauth/authorize")),
+        ("token_endpoint", format!("{BASE}/oauth/token")),
+        ("registration_endpoint", format!("{BASE}/oauth/register")),
+    ] {
+        assert_eq!(json_field(&server.body, field), value);
+    }
+    assert!(
+        server
+            .body
+            .contains(r#""code_challenge_methods_supported":["S256"]"#)
+    );
+    assert!(
+        server
+            .body
+            .contains(r#""token_endpoint_auth_methods_supported":["none"]"#)
+    );
+
+    // The consent: signed out, it asks for a sign-in; signed in, it names
+    // the client as text, the workspace and where the person goes back to.
+    let client = registered_client(&app, "<b>Editor</b>").await;
+    let query = authorize_query(&client, ws, "s1");
+    let signed_out = app.get(&format!("/oauth/authorize?{query}"), None).await;
+    assert!(signed_out.status.is_redirection() && signed_out.location().is_some());
+    assert_eq!(signed_out.header("x-frame-options"), Some("DENY"));
+    let page = app
+        .get(
+            &format!("/oauth/authorize?{query}"),
+            Some(&acme.member_cookie),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.header("x-frame-options"), Some("DENY"));
+    assert_eq!(page.cache_control(), Some(NO_STORE));
+    assert!(page.body.contains("&lt;b&gt;Editor&lt;/b&gt;") && !page.body.contains("<b>Editor"));
+    assert!(page.body.contains(r#"<bdi data-workspace="">Acme</bdi>"#));
+    assert!(page.body.contains("up to 90 days"));
+    assert!(page.body.contains("http://127.0.0.1:7777"));
+    assert!(page.body.contains(r#"value="allow""#));
+
+    // A code is spent by its first trade, right or wrong.
+    let code = approved_code(&app, &acme.member_cookie, &client, ws).await;
+    let wrong = redeemed(&app, &client, &code, &format!("{VERIFIER}x"), ws).await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_field(&wrong.body, "error"), "invalid_grant");
+    let spent = redeemed(&app, &client, &code, VERIFIER, ws).await;
+    assert_eq!(json_field(&spent.body, "error"), "invalid_grant");
+    let code = approved_code(&app, &acme.member_cookie, &client, ws).await;
+    let issued = redeemed(&app, &client, &code, VERIFIER, ws).await;
+    assert_eq!(issued.cache_control(), Some(NO_STORE));
+    assert!(issued.body.contains(r#""expires_in":3600,"#));
+    let lifetime: bool =
+        sqlx::query_scalar("SELECT expires_at = created_at + interval '90 days' FROM mcp_grants")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(lifetime, "the grant lasts as long as the consent page says");
+    let tokens = tokens_of(&issued);
+    assert!(tokens.access.starts_with("tma_") && tokens.refresh.starts_with("tmr_"));
+
+    // The endpoint speaks MCP to the token's workspace, and to nothing else,
+    // not even another workspace of the same member's.
+    app.join(other.workspace_id, acme.member, Role::Member)
+        .await;
+    let reached = mcp_as(&app, ws, &tokens.access).await;
+    assert_eq!(reached.status, StatusCode::OK, "{}", reached.body);
+    assert!(
+        reached.body.contains(r#""name":"telmoni""#),
+        "{}",
+        reached.body
+    );
+    assert_eq!(reached.cache_control(), Some(NO_STORE));
+    let elsewhere = mcp_as(&app, other.workspace_id, &tokens.access).await;
+    assert!(mcp_refused(
+        &elsewhere,
+        other.workspace_id,
+        Some("invalid_token")
+    ));
+    let cli = signed_in_cli(&app, acme.member).await;
+    assert!(mcp_refused(
+        &mcp_as(&app, ws, &cli).await,
+        ws,
+        Some("invalid_token")
+    ));
+    let browser = mcp_call(&app, ws, &[("cookie", &acme.member_cookie)]).await;
+    assert!(mcp_refused(&browser, ws, None));
+
+    // Only this site's own name is served, not even another loopback one.
+    let bearer = format!("Bearer {}", tokens.access);
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("http://localhost:3000/mcp/{ws}"))
+        .header("host", "localhost:3000")
+        .header("authorization", &bearer)
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .body(Body::from(INITIALIZE))
+        .unwrap();
+    let forged = Reply::read(app.router.handle(request).await).await;
+    assert_eq!(forged.status, StatusCode::FORBIDDEN);
+
+    // Refreshing replaces both tokens.
+    let renewed = tokens_of(&refreshed(&app, &client, &tokens.refresh).await);
+    assert!(mcp_refused(
+        &mcp_as(&app, ws, &tokens.access).await,
+        ws,
+        Some("invalid_token")
+    ));
+    let replayed = refreshed(&app, &client, &tokens.refresh).await;
+    assert_eq!(json_field(&replayed.body, "error"), "invalid_grant");
+    assert_eq!(
+        mcp_as(&app, ws, &renewed.access).await.status,
+        StatusCode::OK
+    );
+
+    // The person sees the client under Privacy and revokes it there.
+    let privacy = app
+        .get("/settings/privacy", Some(&acme.member_cookie))
+        .await;
+    assert!(privacy.body.contains("&lt;b&gt;Editor&lt;/b&gt;"));
+    let grant = between(&privacy.body, "data-grant=\"", "\"").to_owned();
+    assert!(
+        !app.get("/settings/privacy", Some(&acme.owner_cookie))
+            .await
+            .body
+            .contains("data-grant=")
+    );
+    let theirs = app
+        .post(
+            "/settings/privacy",
+            Some(&acme.owner_cookie),
+            &format!("intent=revoke&grant={grant}"),
+        )
+        .await;
+    assert_eq!(
+        mcp_as(&app, ws, &renewed.access).await.status,
+        StatusCode::OK
+    );
+    assert!(!theirs.flashed("That client's access ended."));
+    let revoked = app
+        .post(
+            "/settings/privacy",
+            Some(&acme.member_cookie),
+            &format!("intent=revoke&grant={grant}"),
+        )
+        .await;
+    assert!(revoked.flashed("That client's access ended."));
+    assert!(mcp_refused(
+        &mcp_as(&app, ws, &renewed.access).await,
+        ws,
+        Some("invalid_token")
+    ));
+    let after = refreshed(&app, &client, &renewed.refresh).await;
+    assert_eq!(json_field(&after.body, "error"), "invalid_grant");
+
+    let text = log.text();
+    for secret in [
+        &tokens.access,
+        &tokens.refresh,
+        &renewed.access,
+        &renewed.refresh,
+        &code,
+    ] {
+        assert!(!text.contains(secret.as_str()), "a secret was logged");
+    }
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn mcp_notifications_match_the_guide(pool: PgPool) {
+    let app = app(pool);
+    let acme = app.peopled("Lab").await;
+    let ws = acme.workspace_id;
+    let client = registered_client(&app, "Editor").await;
+    let tokens = connected_client(&app, &acme.member_cookie, &client, ws).await;
+    let initialized = mcp_as(&app, ws, &tokens.access).await;
+    assert_eq!(initialized.status, StatusCode::OK);
+    assert!(
+        initialized
+            .header("content-type")
+            .is_some_and(|value| value.starts_with("application/json"))
+    );
+    let reply = app
+        .send(
+            "POST",
+            &format!("/mcp/{ws}"),
+            &[
+                ("authorization", &format!("Bearer {}", tokens.access)),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-protocol-version", "2025-06-18"),
+            ],
+            Some((
+                "application/json",
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            )),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED);
+    assert!(reply.body.is_empty());
+    let guide = app.get("/docs/mcp", None).await;
+    assert_eq!(guide.status, StatusCode::OK);
+    assert!(guide.body.contains("202 Accepted with no body"));
+}
+
+/// The consent page answers a request it cannot trust without following it,
+/// sends any other fault back to the client in OAuth's words, and gives no
+/// code for a workspace the person is not in.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn the_consent_page_refuses_what_it_cannot_grant(pool: PgPool) {
+    let app = app(pool);
+    let acme = app.peopled("Acme").await;
+    let other = app.peopled("Other").await;
+    let ws = acme.workspace_id;
+    let client = registered_client(&app, "Editor").await;
+    let cookie = acme.member_cookie.as_str();
+    let page = async |query: &str| {
+        app.get(&format!("/oauth/authorize?{query}"), Some(cookie))
+            .await
+    };
+    let good = authorize_query(&client, ws, "s1");
+
+    // Unknown client, or an address it never registered or left out: no
+    // link out at all.
+    for query in [
+        good.replace(&client, &Uuid::now_v7().to_string()),
+        good.replace(
+            &format!("&redirect_uri={}", query_value(CLIENT_REDIRECT)),
+            "",
+        ),
+        good.replace(
+            &query_value(CLIENT_REDIRECT),
+            &query_value("https://evil.test/callback"),
+        ),
+    ] {
+        let shown = page(&query).await;
+        assert_eq!(shown.status, StatusCode::OK);
+        assert!(shown.body.contains("role=\"alert\""));
+        for out in [
+            "href=\"https://evil.test",
+            "href=\"http://127.0.0.1:7777",
+            "data-destination",
+            "value=\"allow\"",
+        ] {
+            assert!(!shown.body.contains(out), "{out}");
+        }
+        let posted = consent(&app, cookie, "allow", &query).await;
+        assert!(!posted.location().unwrap().contains("code="));
+    }
+
+    // Faults the client can hear go back to it, with its state.
+    for (query, error) in [
+        (
+            good.replace("response_type=code", "response_type=token"),
+            "unsupported_response_type",
+        ),
+        (
+            good.replace("code_challenge_method=S256", "code_challenge_method=plain"),
+            "invalid_request",
+        ),
+        (
+            good.replace(
+                &query_value(&mcp_resource(ws)),
+                &query_value("https://elsewhere.test/mcp"),
+            ),
+            "invalid_target",
+        ),
+    ] {
+        let posted = consent(&app, cookie, "allow", &query).await;
+        let to = posted.location().unwrap();
+        assert!(to.starts_with(CLIENT_REDIRECT), "{to}");
+        assert_eq!(query_param(to, "error").as_deref(), Some(error));
+        assert_eq!(query_param(to, "state").as_deref(), Some("s1"));
+        assert!(query_param(to, "code").is_none());
+    }
+
+    // Another workspace's member gets no consent and no code.
+    let foreign = authorize_query(&client, other.workspace_id, "s1");
+    assert!(page(&foreign).await.body.contains("not a member"));
+    let posted = consent(&app, cookie, "allow", &foreign).await;
+    assert!(!posted.location().unwrap().contains("code="));
+    let codes: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_codes")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(codes, 0);
+
+    // Cancelling tells the client so.
+    let denied = consent(&app, cookie, "deny", &good).await;
+    let to = denied.location().unwrap();
+    assert_eq!(query_param(to, "error").as_deref(), Some("access_denied"));
+    assert!(query_param(to, "code").is_none());
+
+    // A cross-site post is turned away before it is read.
+    let forged = app
+        .post_from(
+            "https://evil.test",
+            "/oauth/authorize",
+            Some(cookie),
+            &format!("intent=allow&{good}"),
+        )
+        .await;
+    assert!(!forged.location().is_some_and(|to| to.contains("code=")));
+    let codes: i64 = sqlx::query_scalar("SELECT count(*) FROM mcp_codes")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(codes, 0);
+}
+
+/// Registration takes only public clients that send people back to HTTPS,
+/// loopback HTTP or an app's own scheme, and five addresses at most.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn mcp_registration_takes_only_public_clients_with_safe_addresses(pool: PgPool) {
+    let app = app(pool);
+    let register = async |body: &str| {
+        app.send(
+            "POST",
+            "/oauth/register",
+            &[],
+            Some(("application/json", body)),
+        )
+        .await
+    };
+    for (uri, kept) in [
+        ("https://client.test/callback", true),
+        ("http://localhost:4000/cb", true),
+        ("http://[::1]:4000/cb", true),
+        ("com.example.editor:/callback", true),
+        ("http://client.test/callback", false),
+        ("javascript:alert(1)", false),
+        ("data:text/html,hi", false),
+        ("https://client.test/callback#frag", false),
+        ("https://user@client.test/callback", false),
+    ] {
+        let reply = register(&format!(r#"{{"redirect_uris":["{uri}"]}}"#)).await;
+        assert_eq!(
+            reply.status == StatusCode::CREATED,
+            kept,
+            "{uri}: {}",
+            reply.body
+        );
+        if !kept {
+            assert_eq!(json_field(&reply.body, "error"), "invalid_redirect_uri");
+        }
+    }
+    let six = vec![format!("\"{CLIENT_REDIRECT}\""); 6].join(",");
+    let reply = register(&format!(r#"{{"redirect_uris":[{six}]}}"#)).await;
+    assert_eq!(json_field(&reply.body, "error"), "invalid_redirect_uri");
+    for metadata in [
+        r#""token_endpoint_auth_method":"client_secret_basic""#,
+        r#""grant_types":["client_credentials"]"#,
+        r#""response_types":["token"]"#,
+    ] {
+        let reply = register(&format!(
+            r#"{{"redirect_uris":["{CLIENT_REDIRECT}"],{metadata}}}"#
+        ))
+        .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(json_field(&reply.body, "error"), "invalid_client_metadata");
+    }
+    // The answer names the client as it is kept.
+    let unnamed = register(&format!(r#"{{"redirect_uris":["{CLIENT_REDIRECT}"]}}"#)).await;
+    assert_eq!(unnamed.status, StatusCode::CREATED);
+    assert_eq!(unnamed.cache_control(), Some(NO_STORE));
+    assert_eq!(json_field(&unnamed.body, "client_name"), "Unnamed client");
+    let padded = register(&format!(
+        r#"{{"client_name":"  Editor  ","redirect_uris":["{CLIENT_REDIRECT}"]}}"#
+    ))
+    .await;
+    assert_eq!(json_field(&padded.body, "client_name"), "Editor");
+}
+
+/// The token endpoint answers each fault in OAuth's words: a token for one
+/// workspace is not traded for another's, and an expired code, access token
+/// or grant is refused.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn mcp_tokens_end_when_they_expire_or_are_traded_for_elsewhere(pool: PgPool) {
+    let app = app(pool);
+    let acme = app.peopled("Acme").await;
+    let other = app.peopled("Other").await;
+    let ws = acme.workspace_id;
+    let client = registered_client(&app, "Editor").await;
+    let cookie = acme.member_cookie.as_str();
+
+    let code = approved_code(&app, cookie, &client, ws).await;
+    let elsewhere = redeemed(&app, &client, &code, VERIFIER, other.workspace_id).await;
+    assert_eq!(json_field(&elsewhere.body, "error"), "invalid_grant");
+    let unknown = token_request(&app, "grant_type=authorization_code&code=x").await;
+    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(json_field(&unknown.body, "error"), "invalid_client");
+    let grant = token_request(&app, &format!("grant_type=password&client_id={client}")).await;
+    assert_eq!(json_field(&grant.body, "error"), "unsupported_grant_type");
+    let target = token_request(
+        &app,
+        &format!(
+            "grant_type=refresh_token&client_id={client}&refresh_token=x&resource={}",
+            query_value("https://elsewhere.test/mcp")
+        ),
+    )
+    .await;
+    assert_eq!(json_field(&target.body, "error"), "invalid_target");
+
+    let code = approved_code(&app, cookie, &client, ws).await;
+    sqlx::query("UPDATE mcp_codes SET expires_at = now() - interval '1 second'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let late = redeemed(&app, &client, &code, VERIFIER, ws).await;
+    assert_eq!(json_field(&late.body, "error"), "invalid_grant");
+
+    let tokens = connected_client(&app, cookie, &client, ws).await;
+    let stolen = refreshed(
+        &app,
+        &registered_client(&app, "Thief").await,
+        &tokens.refresh,
+    )
+    .await;
+    assert_eq!(json_field(&stolen.body, "error"), "invalid_grant");
+    sqlx::query("UPDATE mcp_grants SET access_expires_at = now() - interval '1 second'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert!(mcp_refused(
+        &mcp_as(&app, ws, &tokens.access).await,
+        ws,
+        Some("invalid_token")
+    ));
+    let renewed = tokens_of(&refreshed(&app, &client, &tokens.refresh).await);
+    assert_eq!(
+        mcp_as(&app, ws, &renewed.access).await.status,
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE mcp_grants SET expires_at = now() - interval '1 second'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let lapsed = refreshed(&app, &client, &renewed.refresh).await;
+    assert_eq!(json_field(&lapsed.body, "error"), "invalid_grant");
+}
+
+/// Leaving a workspace ends every client connected to it as that member.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn leaving_a_workspace_ends_its_mcp_clients(pool: PgPool) {
+    let app = app(pool);
+    let acme = app.peopled("Acme").await;
+    let ws = acme.workspace_id;
+    let client = registered_client(&app, "Editor").await;
+    let tokens = connected_client(&app, &acme.member_cookie, &client, ws).await;
+    assert_eq!(
+        mcp_as(&app, ws, &tokens.access).await.status,
+        StatusCode::OK
+    );
+    app.auth
+        .remove_member(acme.member, ws, acme.member)
+        .await
+        .unwrap();
+    assert!(mcp_refused(
+        &mcp_as(&app, ws, &tokens.access).await,
+        ws,
+        Some("invalid_token")
+    ));
+    let after = refreshed(&app, &client, &tokens.refresh).await;
+    assert_eq!(json_field(&after.body, "error"), "invalid_grant");
+    let privacy = app
+        .get("/settings/privacy", Some(&acme.member_cookie))
+        .await;
+    assert!(
+        privacy
+            .body
+            .contains("No MCP client is connected to your workspaces.")
+    );
 }

@@ -1,5 +1,6 @@
 //! Who is asking, and turning the service's answers into responses.
 
+use serde::de::DeserializeOwned;
 use telmoni_auth::{Auth, service::SignedIn};
 use telmoni_types::{Error, PersonId, TokenHash, dto::Me};
 use topcoat::{
@@ -8,9 +9,13 @@ use topcoat::{
     cookie::{Cookies, SameSite, cookies},
     router::{
         Body, HeaderMap, HeaderValue, Method,
-        error::{SeeOther, internal_server_error, not_found, redirect, rewrite, see_other},
+        content::Json,
+        error::{
+            SeeOther, bad_request, internal_server_error, not_found, redirect, rewrite, see_other,
+        },
         header, request,
-        response::response_headers,
+        response::{Response, response_headers},
+        to_bytes,
     },
     session,
 };
@@ -44,6 +49,40 @@ pub fn location(cx: &Cx) -> Option<String> {
 pub fn single_header(headers: &HeaderMap, name: impl header::AsHeaderName) -> Option<&HeaderValue> {
     let mut values = headers.get_all(name).iter();
     values.next().filter(|_| values.next().is_none())
+}
+
+/// The one bearer credential the request carries; none when it carries
+/// another scheme, or more than one `Authorization` header.
+pub fn bearer(cx: &Cx) -> Option<&str> {
+    single_header(request::headers(cx), header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, secret)| secret)
+}
+
+/// What every answer to a machine carries: never cached, sniffed or indexed.
+pub fn machine_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "x-robots-tag",
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+}
+
+/// A machine's JSON object, within its lane's body limit.
+pub async fn json_object<T: DeserializeOwned>(body: Body, limit: usize) -> Result<T> {
+    let bytes = to_bytes(body, limit).await?;
+    // Serde also accepts a struct's fields as a positional JSON array.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(bad_request("Expected a JSON object.").into());
+    }
+    Json::<T>::from_bytes(&bytes).map(|Json(value)| value)
 }
 
 /// The name the client gives itself, if it sent one as text.

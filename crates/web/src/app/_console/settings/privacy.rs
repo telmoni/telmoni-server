@@ -1,5 +1,6 @@
 //! `/settings/privacy`: every browser and CLI the person is signed in on, to
-//! sign out of, and deleting their account.
+//! sign out of, the MCP clients they connected to their workspaces, to
+//! revoke, and deleting their account.
 
 use std::collections::HashMap;
 
@@ -47,6 +48,10 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .sessions(me.id, current)
         .await
         .map_err(page_error)?;
+    let clients = auth(cx)
+        .connected_clients(me.id)
+        .await
+        .map_err(page_error)?;
     let owned = auth(cx).owned_workspaces(me.id).await.map_err(page_error)?;
     let check = auth(cx).deletion_check(me.id).await.map_err(page_error)?;
     // The phrases are typed once a code is on its way, when one is asked for.
@@ -64,7 +69,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 <h2 class="text-base font-medium">"Where you're signed in"</h2>
                 confirm(
                     label: "Sign out of all devices",
-                    question: "Sign out everywhere, this browser included? Each will need to sign in again.",
+                    question: "Sign out everywhere, this browser included? Each will need to sign in again. Connected MCP clients stay connected until you revoke them below.",
                     <input type="hidden" name="intent" value="end_all">
                 )
             </div>
@@ -141,6 +146,62 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     }
                 </tbody>
             )
+        </section>
+        <section class="flex flex-col gap-gutter" aria-labelledby="connected-clients">
+            <h2 id="connected-clients" class="text-base font-medium">
+                "Connected MCP clients"
+            </h2>
+            if clients.is_empty() {
+                <p class="text-sm text-muted-foreground">
+                    "No MCP client is connected to your workspaces."
+                </p>
+            } else {
+                table_card(
+                    <thead
+                        class="border-b border-border text-left text-xs text-muted-foreground"
+                    >
+                        <tr>
+                            <th class=(heading)>"Client"</th>
+                            <th class=(heading)>"Workspace"</th>
+                            <th class=(heading)>"Connected"</th>
+                            <th class=(heading)>"Last used"</th>
+                            <th class=(heading)>
+                                <span class="sr-only">"Actions"</span>
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-border">
+                        #[key(c.grant.to_string())]
+                        for c in &clients {
+                            <tr data-grant=(c.grant.to_string())>
+                                <td class=(cell)>
+                                    <bdi class="wrap-anywhere">(&c.client)</bdi>
+                                </td>
+                                <td class=(cell)><bdi>(&c.workspace_name)</bdi></td>
+                                <td class=(class!(cell, "whitespace-nowrap"))>
+                                    utc_time(at: &c.connected_at)
+                                </td>
+                                <td class=(class!(cell, "whitespace-nowrap"))>
+                                    utc_time(at: &c.last_used_at)
+                                </td>
+                                <td class=(class!(cell, "text-right"))>
+                                    confirm(
+                                        label: "Revoke",
+                                        glyph: Some(ELLIPSIS),
+                                        question: "Revoke this client? It will need to be connected again.",
+                                        <input type="hidden" name="intent" value="revoke">
+                                        <input
+                                            type="hidden"
+                                            name="grant"
+                                            value=(c.grant.to_string())
+                                        >
+                                    )
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                )
+            }
         </section>
         section_card(
             title: "Delete your account",
@@ -253,6 +314,9 @@ enum Change {
         session: String,
     },
     EndAll,
+    Revoke {
+        grant: String,
+    },
     SendCode,
     /// `confirm`, or `confirm-<workspace id>` for each one owned, and `code`
     /// when one was mailed.
@@ -287,6 +351,14 @@ async fn change(cx: &Cx, Form(change): Form<Change>) -> Result<SeeOther> {
             }
             // Signed out as Sign out does: through the provider's sign-out.
             return Ok(signed_out(cx, ended.provider_session));
+        }
+        Change::Revoke { grant } => {
+            let refused = |e| form_error(cx, e, &[]);
+            let grant = grant.parse().map_err(|_| refused(Error::NotFound))?;
+            auth.revoke_connected_client(me.id, grant)
+                .await
+                .map_err(refused)?;
+            flash(cx, "That client's access ended.");
         }
         Change::SendCode => send_code(cx, me.id).await?,
         Change::Delete { typed } => {

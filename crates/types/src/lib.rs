@@ -52,8 +52,8 @@ pub mod role;
 pub use audit::AuditAction;
 pub use error::Error;
 pub use ids::{
-    ConversationId, EvaluationId, InviteId, MachineId, MemoryId, PersonId, RequestId, RoleChangeId,
-    TokenHash, TurnId, WorkspaceId,
+    ConversationId, EvaluationId, InviteId, MachineId, McpClientId, McpGrantId, MemoryId, PersonId,
+    RequestId, RoleChangeId, TokenHash, TurnId, WorkspaceId,
 };
 pub use role::{Action, Role, can};
 
@@ -62,6 +62,10 @@ pub use role::{Action, Role, can};
 pub mod prefix {
     /// A CLI session's bearer token.
     pub const CLI_TOKEN: &str = "tmc_";
+    /// An MCP client's access token, good for an hour.
+    pub const MCP_ACCESS_TOKEN: &str = "tma_";
+    /// An MCP client's refresh token, replaced each time it is used.
+    pub const MCP_REFRESH_TOKEN: &str = "tmr_";
 }
 
 /// Bytes as lowercase hexadecimal.

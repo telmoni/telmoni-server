@@ -1164,6 +1164,184 @@ CREATE POLICY evaluation_runs_send ON evaluation_runs FOR INSERT TO telmoni_app
                           AND e.sent_by = app.person_id()
                           AND e.xmin = pg_current_xact_id()::xid));
 
+-- ── MCP clients ─────────────────────────────────────────────────────────────
+
+-- Clients registered by RFC 7591, all public: no secret, PKCE instead. A
+-- client sends people back only to an address it registered. Registration is
+-- open, so a client nobody connected within a day is forgotten.
+CREATE TABLE mcp_clients (
+    id            uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    name          text        NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+    redirect_uris text[]      NOT NULL CHECK (cardinality(redirect_uris) BETWEEN 1 AND 5),
+    created_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX mcp_clients_created_idx ON mcp_clients (created_at);
+
+-- A member's consent, waiting for its client to redeem it: once, within five
+-- minutes, from the address it was issued for, with the verifier whose S256
+-- is `challenge`. It ends with the membership it was given in.
+CREATE TABLE mcp_codes (
+    code_hash    bytea       PRIMARY KEY CHECK (octet_length(code_hash) = 32),
+    client_id    uuid        NOT NULL REFERENCES mcp_clients (id) ON DELETE CASCADE,
+    workspace_id uuid        NOT NULL,
+    person_id    uuid        NOT NULL,
+    redirect_uri text        NOT NULL,
+    challenge    text        NOT NULL CHECK (challenge ~ '^[A-Za-z0-9_-]{43}$'),
+    expires_at   timestamptz NOT NULL,
+    FOREIGN KEY (workspace_id, person_id)
+        REFERENCES workspace_members (workspace_id, person_id) ON DELETE CASCADE
+);
+CREATE INDEX mcp_codes_expires_idx ON mcp_codes (expires_at);
+CREATE INDEX mcp_codes_member_idx ON mcp_codes (workspace_id, person_id);
+CREATE INDEX mcp_codes_client_idx ON mcp_codes (client_id);
+
+-- A client a member let into one workspace: an access token good for an hour
+-- and a refresh token replaced each time it is used, both kept as hashes, for
+-- 90 days. Leaving the workspace, or its going, ends it.
+CREATE TABLE mcp_grants (
+    id                uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    client_id         uuid        NOT NULL REFERENCES mcp_clients (id) ON DELETE CASCADE,
+    workspace_id      uuid        NOT NULL,
+    person_id         uuid        NOT NULL,
+    access_hash       bytea       NOT NULL UNIQUE CHECK (octet_length(access_hash) = 32),
+    access_expires_at timestamptz NOT NULL,
+    refresh_hash      bytea       NOT NULL UNIQUE CHECK (octet_length(refresh_hash) = 32),
+    created_at        timestamptz NOT NULL DEFAULT now(),
+    expires_at        timestamptz NOT NULL,
+    -- Touched at most once a minute as it is used (`app.mcp_grant`).
+    last_active_at    timestamptz NOT NULL DEFAULT now(),
+    FOREIGN KEY (workspace_id, person_id)
+        REFERENCES workspace_members (workspace_id, person_id) ON DELETE CASCADE
+);
+CREATE INDEX mcp_grants_person_idx ON mcp_grants (person_id);
+CREATE INDEX mcp_grants_member_idx ON mcp_grants (workspace_id, person_id);
+CREATE INDEX mcp_grants_client_idx ON mcp_grants (client_id);
+CREATE INDEX mcp_grants_expires_idx ON mcp_grants (expires_at);
+
+-- Registrations take turns, so the count of unconnected clients holds.
+CREATE FUNCTION app.mcp_register_lock() RETURNS bigint
+    LANGUAGE sql IMMUTABLE AS $$ SELECT hashtextextended('mcp.register', 11) $$;
+
+-- Registering a client, while nobody is acting: clients never connected
+-- within a day and lapsed grants go first, and past 1,000 clients never
+-- connected it is refused. The new client's id.
+CREATE FUNCTION app.register_mcp_client(client_name text, uris text[]) RETURNS uuid
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE made uuid;
+BEGIN
+    IF app.person_id() IS NOT NULL THEN RETURN NULL; END IF;
+    PERFORM pg_advisory_xact_lock(app.mcp_register_lock());
+    DELETE FROM mcp_grants g WHERE g.expires_at < now();
+    DELETE FROM mcp_codes k WHERE k.expires_at < now();
+    DELETE FROM mcp_clients c WHERE c.created_at < now() - interval '1 day'
+        AND NOT EXISTS (SELECT 1 FROM mcp_grants g WHERE g.client_id = c.id)
+        AND NOT EXISTS (SELECT 1 FROM mcp_codes k WHERE k.client_id = c.id);
+    IF (SELECT count(*) FROM mcp_clients c
+        WHERE NOT EXISTS (SELECT 1 FROM mcp_grants g WHERE g.client_id = c.id)) >= 1000 THEN
+        RAISE EXCEPTION 'Too many clients are registering. Try again tomorrow.' USING ERRCODE = '54000';
+    END IF;
+    INSERT INTO mcp_clients (name, redirect_uris) VALUES (client_name, uris) RETURNING id INTO made;
+    RETURN made;
+END
+$$;
+
+-- The client a consent page names: what it is called and where it may send
+-- people back to.
+CREATE FUNCTION app.mcp_client(client uuid) RETURNS TABLE (name text, redirect_uris text[])
+    LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+    AS $$ SELECT c.name, c.redirect_uris FROM mcp_clients c WHERE c.id = client $$;
+
+-- The acting person, from the live browser session `browser`, lets a client
+-- into a workspace of theirs: the code, by its hash, that the client redeems
+-- from `uri`, one of its own, with the verifier of `pkce`. Whether it was
+-- made: not for a stranger to the workspace, or an address the client never
+-- registered.
+CREATE FUNCTION app.issue_mcp_code(browser bytea, code bytea, client uuid, workspace uuid, uri text, pkce text)
+    RETURNS boolean
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE me uuid := app.person_id();
+BEGIN
+    IF me IS NULL THEN RETURN false; END IF;
+    PERFORM 1 FROM sessions s WHERE s.token_hash = browser AND s.person_id = me
+        AND s.kind = 'browser' AND s.expires_at > now();
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'This browser is signed out. Sign in again to connect a client.'
+            USING ERRCODE = '42501';
+    END IF;
+    IF NOT app.is_member(workspace, me)
+       OR NOT EXISTS (SELECT 1 FROM mcp_clients c WHERE c.id = client AND uri = ANY (c.redirect_uris)) THEN
+        RETURN false;
+    END IF;
+    INSERT INTO mcp_codes (code_hash, client_id, workspace_id, person_id, redirect_uri, challenge, expires_at)
+        VALUES (code, client, workspace, me, uri, pkce, now() + interval '5 minutes');
+    RETURN true;
+END
+$$;
+
+-- A client redeems a code, while nobody is acting: the code goes whatever the
+-- outcome, and becomes a grant only for the client and address it was issued
+-- to, before it lapsed, with the verifier's S256 (`proof`) and for `target`'s
+-- workspace when the client names one (RFC 8707), under the two hashes given.
+-- The grant, whose it is, its workspace and the access token's seconds;
+-- nothing otherwise.
+CREATE FUNCTION app.redeem_mcp_code(code bytea, client uuid, uri text, proof text, target uuid,
+                                    access bytea, refresh bytea)
+    RETURNS TABLE (grant_id uuid, person uuid, workspace uuid, seconds_left bigint)
+    LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE asked mcp_codes%ROWTYPE;
+BEGIN
+    IF app.person_id() IS NOT NULL THEN RETURN; END IF;
+    DELETE FROM mcp_codes k WHERE k.code_hash = code RETURNING * INTO asked;
+    IF NOT FOUND OR asked.expires_at <= now() OR asked.client_id <> client
+       OR asked.redirect_uri <> uri OR asked.challenge <> proof
+       OR asked.workspace_id <> coalesce(target, asked.workspace_id) THEN
+        RETURN;
+    END IF;
+    RETURN QUERY
+        INSERT INTO mcp_grants AS g (client_id, workspace_id, person_id, access_hash, access_expires_at,
+                                     refresh_hash, expires_at)
+        VALUES (client, asked.workspace_id, asked.person_id, access, now() + interval '1 hour',
+                refresh, now() + interval '90 days')
+        RETURNING g.id, g.person_id, g.workspace_id,
+                  floor(extract(epoch FROM g.access_expires_at - now()))::bigint;
+END
+$$;
+
+-- A client trades its refresh token for a new pair, while nobody is acting:
+-- the old pair stops working, and the new access token lasts no longer than
+-- the grant. As a redeemed code's answer, `target` too; nothing once the grant
+-- lapsed, was revoked, or is another client's or another workspace's.
+CREATE FUNCTION app.refresh_mcp_grant(refresh bytea, client uuid, target uuid, access_new bytea,
+                                      refresh_new bytea)
+    RETURNS TABLE (grant_id uuid, person uuid, workspace uuid, seconds_left bigint)
+    LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    UPDATE mcp_grants g
+        SET access_hash = access_new, refresh_hash = refresh_new,
+            access_expires_at = least(now() + interval '1 hour', g.expires_at)
+        WHERE app.person_id() IS NULL AND g.refresh_hash = refresh AND g.client_id = client
+          AND g.workspace_id = coalesce(target, g.workspace_id) AND g.expires_at > now()
+        RETURNING g.id, g.person_id, g.workspace_id,
+                  floor(extract(epoch FROM g.access_expires_at - now()))::bigint
+$$;
+
+-- Whom an MCP call acts for, and in which workspace, by its access token,
+-- while nobody is acting: touched at most once a minute.
+CREATE FUNCTION app.mcp_grant(access bytea)
+    RETURNS TABLE (grant_id uuid, person uuid, workspace uuid)
+    LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    WITH live AS MATERIALIZED (
+        SELECT g.id, g.person_id, g.workspace_id FROM mcp_grants g
+        WHERE app.person_id() IS NULL AND g.access_hash = access
+          AND g.access_expires_at > now() AND g.expires_at > now()
+    ),
+    touched AS (
+        UPDATE mcp_grants SET last_active_at = statement_timestamp()
+        WHERE mcp_grants.id = (SELECT live.id FROM live)
+          AND mcp_grants.last_active_at < statement_timestamp() - interval '1 minute'
+    )
+    SELECT live.id, live.person_id, live.workspace_id FROM live
+$$;
+
 -- Held until commit, so creation and redemption cannot race a creator's demotion.
 CREATE FUNCTION app.hold_inviter(workspace uuid, creator uuid) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
@@ -1500,6 +1678,11 @@ GRANT EXECUTE ON FUNCTION
     app.start_device_sign_in(bytea, text, text), app.poll_device_sign_in(bytea, bytea, text),
     app.device_request(text), app.answer_device_request(bytea, text, boolean, text), app.void_device_approvals(),
     app.cli_session(bytea), app.hold_machine(bytea), app.end_cli_session(bytea),
+    -- MCP clients, the codes members give them and their grants.
+    app.register_mcp_client(text, text[]), app.mcp_client(uuid),
+    app.issue_mcp_code(bytea, bytea, uuid, uuid, text, text),
+    app.redeem_mcp_code(bytea, uuid, text, text, uuid, bytea, bytea),
+    app.refresh_mcp_grant(bytea, uuid, uuid, bytea, bytea), app.mcp_grant(bytea),
     -- Workspaces, invitations and the log.
     app.audit(uuid, text, text), app.invited_email(text),
     app.admit_invitation(uuid, uuid, text, text, bytea), app.invite_preview(bytea), app.accept_invite(bytea),
@@ -1537,6 +1720,21 @@ GRANT INSERT (token_hash, person_id, expires_at, provider_session, user_agent, l
 CREATE POLICY sessions_own ON sessions TO telmoni_app
     USING (person_id = app.person_id())
     WITH CHECK (person_id = app.person_id());
+
+-- MCP grants: each person's own, to read and end; the clients they connected,
+-- by name. The tokens' hashes stay with the functions that issue and check
+-- them, and codes with theirs.
+ALTER TABLE mcp_clients ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_codes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_grants ENABLE ROW LEVEL SECURITY;
+GRANT SELECT (id, name) ON mcp_clients TO telmoni_app;
+CREATE POLICY mcp_clients_connected ON mcp_clients FOR SELECT TO telmoni_app
+    USING (EXISTS (SELECT 1 FROM mcp_grants g
+                   WHERE g.client_id = mcp_clients.id AND g.person_id = app.person_id()));
+GRANT SELECT (id, client_id, workspace_id, person_id, created_at, expires_at, last_active_at), DELETE
+    ON mcp_grants TO telmoni_app;
+CREATE POLICY mcp_grants_own ON mcp_grants TO telmoni_app
+    USING (person_id = app.person_id());
 
 -- Deletion codes: each person's own.
 ALTER TABLE deletion_codes ENABLE ROW LEVEL SECURITY;

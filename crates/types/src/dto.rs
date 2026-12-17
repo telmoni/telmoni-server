@@ -6,7 +6,7 @@
 //! else their address, else "Someone" (`app.person_label`, the one place that
 //! rule is written).
 
-use crate::{AuditAction, InviteId, MachineId, PersonId, Role, TokenHash, WorkspaceId};
+use crate::{AuditAction, InviteId, MachineId, McpGrantId, PersonId, Role, TokenHash, WorkspaceId};
 
 /// The signed-in person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +179,19 @@ pub struct MachineSession {
     pub location: Option<String>,
     pub signed_in_at: String,
     pub last_seen_at: String,
+}
+
+/// A client a person let into one of their workspaces over MCP, as Privacy
+/// lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedClient {
+    pub grant: McpGrantId,
+    /// The name the client registered with, its own words.
+    pub client: String,
+    pub workspace: WorkspaceId,
+    pub workspace_name: String,
+    pub connected_at: String,
+    pub last_used_at: String,
 }
 
 /// A workspace a person owns, as deleting their account names it.
