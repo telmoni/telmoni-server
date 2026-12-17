@@ -8,9 +8,9 @@ use telmoni_types::{
     AuditAction, Error, EvaluationId, InviteId, MemoryId, PersonId, RequestId, Role, RoleChangeId,
     TokenHash, WorkspaceId,
     dto::{
-        AuditEvent, IncomingInvite, InvitePreview, InviteState, InviteSummary, Matches, Me, Member,
-        OwnedWorkspace, RoleChange, SessionHolder, SessionSummary, WorkspaceDetail,
-        WorkspaceSummary,
+        AuditEvent, IncomingInvite, InvitePreview, InviteState, InviteSummary, Machine,
+        MachineSession, Matches, Me, Member, OwnedWorkspace, RoleChange, SessionHolder,
+        SessionSummary, WorkspaceDetail, WorkspaceSummary,
     },
     evaluation::{AgentTally, Evaluation, KindTally, Recorded, Run, Tests},
     memory::{
@@ -20,7 +20,7 @@ use telmoni_types::{
 };
 use uuid::Uuid;
 
-use crate::service::SignedIn;
+use crate::{seam::SyncingMachine, service::SignedIn};
 
 /// Whether the database holds exactly this build's tables, asked as the app:
 /// the core's and then `build`'s own, each migration applied, by its
@@ -664,11 +664,13 @@ pub async fn answer_device_request(
     browser: TokenHash,
     code: &str,
     approve: bool,
+    machine: Option<&str>,
 ) -> Result<bool, Error> {
-    sqlx::query_scalar("SELECT app.answer_device_request($1, $2, $3)")
+    sqlx::query_scalar("SELECT app.answer_device_request($1, $2, $3, $4)")
         .bind(browser.as_bytes())
         .bind(code)
         .bind(approve)
+        .bind(machine)
         .fetch_one(db)
         .await
         .map_err(raised)
@@ -1236,6 +1238,8 @@ struct SessionRow {
     user_agent: Option<String>,
     location: Option<String>,
     kind: String,
+    machine_id: Option<Uuid>,
+    machine_name: Option<String>,
     signed_in_at: String,
     idle_seconds: i64,
 }
@@ -1248,7 +1252,7 @@ pub async fn sessions_of(
     current: TokenHash,
 ) -> Result<Vec<SessionSummary>, Error> {
     let rows: Vec<SessionRow> = sqlx::query_as(
-        "SELECT token_hash, user_agent, location, kind, app.utc(created_at) AS signed_in_at,
+        "SELECT token_hash, user_agent, location, kind, machine_id, machine_name, app.utc(created_at) AS signed_in_at,
                 floor(extract(epoch FROM now() - last_active_at))::bigint AS idle_seconds
          FROM sessions WHERE person_id = $1 AND expires_at > now()
          ORDER BY created_at DESC",
@@ -1263,7 +1267,13 @@ pub async fn sessions_of(
                 .map(TokenHash::from)
                 .map_err(|_| unreadable("sessions.token_hash"))?;
             let holder = match (r.kind.as_str(), session == current) {
-                ("cli", _) => SessionHolder::Cli,
+                ("cli", _) => SessionHolder::Cli(Machine {
+                    id: r
+                        .machine_id
+                        .ok_or_else(|| unreadable("sessions.machine_id"))?
+                        .into(),
+                    name: r.machine_name,
+                }),
                 ("browser", true) => SessionHolder::ThisBrowser,
                 ("browser", false) => SessionHolder::OtherBrowser,
                 _ => return Err(unreadable("sessions.kind")),
@@ -1278,6 +1288,41 @@ pub async fn sessions_of(
             })
         })
         .collect()
+}
+
+/// The acting person's registrations, newest sign-in first.
+pub async fn machines(db: &mut PgConnection) -> Result<Vec<MachineSession>, Error> {
+    #[derive(FromRow)]
+    struct Row {
+        machine_id: Uuid,
+        machine_name: Option<String>,
+        user_agent: Option<String>,
+        location: Option<String>,
+        signed_in_at: String,
+        last_seen_at: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT machine_id, machine_name, user_agent, location,
+                app.utc(created_at) AS signed_in_at, app.utc(last_active_at) AS last_seen_at
+         FROM sessions WHERE kind = 'cli' AND expires_at > statement_timestamp()
+         ORDER BY created_at DESC, machine_id",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(database_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| MachineSession {
+            machine: Machine {
+                id: row.machine_id.into(),
+                name: row.machine_name,
+            },
+            user_agent: row.user_agent,
+            location: row.location,
+            signed_in_at: row.signed_in_at,
+            last_seen_at: row.last_seen_at,
+        })
+        .collect())
 }
 
 /// End one of the person's sessions, by its hash. Never anyone else's.
@@ -1609,6 +1654,33 @@ pub async fn person_label(db: &mut PgConnection, person: PersonId) -> Result<Str
 }
 
 // ── what machines share: memories and evaluations ──────────────────────────
+
+/// Hold the CLI sign-in against logout, then place its machine among the
+/// caller's live ones, oldest sign-in first. Counted after the hold, so a
+/// sign-out it waited for is not counted.
+pub async fn hold_machine(
+    db: &mut PgConnection,
+    token: TokenHash,
+) -> Result<SyncingMachine, Error> {
+    let machine: Option<Uuid> = sqlx::query_scalar("SELECT app.hold_machine($1)")
+        .bind(token.as_bytes())
+        .fetch_one(&mut *db)
+        .await
+        .map_err(database_error)?;
+    let machine = machine.ok_or(Error::Unauthenticated)?;
+    let (registered, oldest): (i64, Option<Uuid>) = sqlx::query_as(
+        "SELECT count(*), (array_agg(machine_id ORDER BY created_at, machine_id))[1]
+         FROM sessions WHERE kind = 'cli' AND expires_at > statement_timestamp()",
+    )
+    .fetch_one(db)
+    .await
+    .map_err(database_error)?;
+    Ok(SyncingMachine {
+        id: machine.into(),
+        registered: count(registered),
+        oldest: oldest == Some(machine),
+    })
+}
 
 /// Hold the workspace the acting person is in until the transaction ends
 /// (`app.hold_workspace_member`), before any row of it, the order its

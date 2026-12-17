@@ -19,7 +19,10 @@ use topcoat::{
 };
 
 use crate::{
-    components::{BUTTON, CARD, INPUT, SECONDARY_BUTTON, ago, cli_name, page_header, section_card},
+    components::{
+        BUTTON, CARD, INPUT, SECONDARY_BUTTON, ago, cli_name, name_maxlength, page_header,
+        section_card,
+    },
     guard::{auth, back, form_error, private_headers, require_me, this_session, unframed},
     links,
     notice::{Notice, form_notice, notice, typed},
@@ -103,6 +106,17 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         class="flex flex-wrap gap-gutter"
                     >
                         <input type="hidden" name="code" value=(&request.code)>
+                        <label class="flex w-full flex-col gap-1 text-sm">
+                            "Machine name (optional)"
+                            <input
+                                type="text"
+                                name="machine"
+                                maxlength=(name_maxlength())
+                                autocomplete="off"
+                                placeholder="Work laptop"
+                                class=(class!(INPUT, "sm:max-w-xs"))
+                            >
+                        </label>
                         <button
                             type="submit"
                             name="intent"
@@ -166,9 +180,16 @@ async fn framed_out(cx: &Cx, body: Body, next: Next<'_>) -> Result<Response> {
 #[derive(Deserialize)]
 #[serde(tag = "intent", rename_all = "snake_case")]
 enum Step {
-    Look { code: String },
-    Approve { code: String },
-    Deny { code: String },
+    Look {
+        code: String,
+    },
+    Approve {
+        code: String,
+        machine: Option<String>,
+    },
+    Deny {
+        code: String,
+    },
 }
 
 /// Looks a code up and shows its sign-in, or answers it as the person signed
@@ -183,16 +204,16 @@ async fn step(cx: &Cx, Form(step): Form<Step>) -> Result<SeeOther> {
             .await
             .map(Notice::DeviceWaiting)
             .map_err(|e| form_error(cx, e, &[("code", &code)]))?,
-        Step::Approve { code } => {
+        Step::Approve { code, machine } => {
             auth(cx)
-                .answer_device_request(me.id, browser, &code, true)
+                .answer_device_request(me.id, browser, &code, true, machine.as_deref())
                 .await
                 .map_err(|e| form_error(cx, e, &[]))?;
             Notice::DeviceApproved(me.email.clone().unwrap_or_else(|| me.label.clone()))
         }
         Step::Deny { code } => {
             auth(cx)
-                .answer_device_request(me.id, browser, &code, false)
+                .answer_device_request(me.id, browser, &code, false, None)
                 .await
                 .map_err(|e| form_error(cx, e, &[]))?;
             Notice::DeviceDenied

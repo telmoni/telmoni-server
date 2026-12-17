@@ -3,12 +3,24 @@
 //! something stricter.
 
 use async_trait::async_trait;
-use telmoni_types::{Error, PersonId, WorkspaceId, dto::Me};
+use telmoni_types::{Error, MachineId, PersonId, WorkspaceId, dto::Me};
 
 /// The caps a plan sets, for the Usage page; `None` is no cap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
     pub workspaces_per_person: Option<usize>,
+}
+
+/// A machine asking to push or pull, among its person's live registrations
+/// across every workspace, itself included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncingMachine {
+    pub id: MachineId,
+    /// How many machines the person has registered.
+    pub registered: usize,
+    /// Whether it signed in before every other: the one kept when a plan
+    /// allows fewer.
+    pub oldest: bool,
 }
 
 /// What a workspace or person is allowed to have. The core has no limits;
@@ -37,6 +49,18 @@ pub trait Entitlements: Send + Sync {
         &self,
         _db: &mut sqlx::PgConnection,
         _workspace: WorkspaceId,
+    ) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+
+    /// Why this machine may not push or pull in this workspace. Asked after
+    /// the membership check, in the scoped transaction that holds its sign-in.
+    async fn sync_restriction(
+        &self,
+        _db: &mut sqlx::PgConnection,
+        _person: PersonId,
+        _workspace: WorkspaceId,
+        _machine: SyncingMachine,
     ) -> Result<Option<String>, Error> {
         Ok(None)
     }

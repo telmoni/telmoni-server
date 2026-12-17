@@ -365,7 +365,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     <code>"telmoni login"</code>
                     " uses it. The CLI shows the address of "
                     <code>(links::device(cx))</code>
-                    " on this site and a code, such as BCDF-GHJK. Open the address in a browser and type the code in; capitals, spaces and hyphens make no difference. At a terminal, pressing Enter at the prompt opens that address for you. Choose Continue to review the code, request time and client information. Approve only the code on your own terminal. Choose Sign in the CLI to sign that terminal in as you, or Cancel to refuse."
+                    " on this site and a code, such as BCDF-GHJK. Open the address in a browser and type the code in; capitals, spaces and hyphens make no difference. At a terminal, pressing Enter at the prompt opens that address for you. Choose Continue to review the code, request time and client information. Approve only the code on your own terminal. Optionally give the machine a name, such as Work laptop, to tell it apart later; only you see it. Choose Sign in the CLI to sign that terminal in as you, or Cancel to refuse."
                 </p>
                 <p>
                     "A code expires after ten minutes and can be redeemed once. Approving it leaves at most "
@@ -374,7 +374,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 </p>
                 <h2>"Its session"</h2>
                 <p>
-                    "The CLI's session lasts 90 days. "
+                    "The CLI's session lasts 90 days, and registers its machine for as long: each sign-in is a machine of its own, listed under Machines in every workspace you belong to. "
                     <code>"telmoni status"</code>
                     " shows who it is signed in as, and the workspace chosen. Privacy, in Settings, lists it as the Telmoni CLI beside your browsers ("
                     <a href=(links::doc(cx, "account"))>"Your account"</a>
@@ -454,6 +454,15 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                     "Each label in a memory or evaluation can contain up to "
                     (telmoni_types::name::LABEL_LEN)
                     " characters. A read-only workspace still shows both pages, with what waits for review and what was decided. It takes no review, and no change from the page or a machine."
+                </p>
+                <h2>"Machines"</h2>
+                <p>
+                    "Machines, under Agents, lists the machines you signed the CLI in on ("
+                    <a href=(links::doc(cx, "cli"))>"CLI"</a>
+                    "), to you alone: no other member, owner or admin sees them. Each sign-in is one machine, with the name you gave it when you approved it, or Machine, and the start of its ID, so two machines running the same CLI stay apart. It shows the CLI it reported, when it signed in and from roughly where, and when it was last seen, which is recorded at most once a minute as it syncs. The list is the same in every workspace. View in Privacy opens its sign-in in Settings, where Sign out removes the machine; one whose 90 days are up goes on its own. Either way, its CLI can no longer push or pull, and has to sign in again, as a new machine."
+                </p>
+                <p>
+                    "This site may limit which of your machines can sync. A machine it refuses is told why on each push and pull, and your other machines sync on."
                 </p>
                 <h2>"Usage"</h2>
                 <p>
@@ -614,7 +623,7 @@ pub(super) fn content(cx: &Cx, slug: &str) -> Result<impl View> {
                 <p>
                     "Every browser you are signed in on, with the one you are using marked, and the Telmoni CLI wherever you signed it in ("
                     <a href=(links::doc(cx, "cli"))>"CLI"</a>
-                    "), in a table: each one's device, location, when it signed in and how long ago it was active. Activity is recorded at most once a minute and displayed in minutes, hours or days. The location is a rough place name that the proxy in front of this site reports for the network a session signed in through, kept as it was then; a dash (—) means no location was available. Sign out, in a session's … menu, ends it; on the one you are using, it signs this browser out. Sign out of all devices ends every Telmoni session, this browser's too, and signs you out. Ending a session also refuses any CLI sign-in you approved that has not happened yet. Local sessions end immediately. Providers that support remote revocation are contacted afterwards; if that fails, a notice asks you to sign out at the provider too."
+                    "), in a table: each one's device, location, when it signed in and how long ago it was active. A CLI's row names its machine as Machines does, with the start of its ID. Activity is recorded at most once a minute and displayed in minutes, hours or days. The location is a rough place name that the proxy in front of this site reports for the network a session signed in through, kept as it was then; a dash (—) means no location was available. Sign out, in a session's … menu, ends it; on the one you are using, it signs this browser out. Sign out of all devices ends every Telmoni session, this browser's too, and signs you out. Ending a session also refuses any CLI sign-in you approved that has not happened yet. Local sessions end immediately. Providers that support remote revocation are contacted afterwards; if that fails, a notice asks you to sign out at the provider too."
                 </p>
                 <p>
                     "Deleting your account permanently deletes every workspace you own, your default one included, and removes your memberships elsewhere. In Privacy, type "

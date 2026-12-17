@@ -86,6 +86,10 @@ id!(
     RequestId
 );
 id!(
+    /// The machine registered by one CLI sign-in.
+    MachineId
+);
+id!(
     /// A memory, by the id the machine that first wrote it gave it.
     MemoryId
 );

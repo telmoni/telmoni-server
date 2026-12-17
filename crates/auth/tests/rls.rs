@@ -270,10 +270,10 @@ async fn identity_helpers_require_an_unscoped_transaction(pool: PgPool) {
         .await
         .unwrap();
     sqlx::query(
-        "INSERT INTO sessions (person_id, token_hash, provider_session, expires_at, kind)
-                 VALUES ($1, 'live', 'test', now() + interval '1 hour', 'browser'),
-                        ($1, 'expired', NULL, now() - interval '1 hour', 'browser'),
-                        ($1, 'expired-cli', NULL, now() - interval '1 hour', 'cli')",
+        "INSERT INTO sessions (person_id, token_hash, provider_session, expires_at, kind, machine_id)
+                 VALUES ($1, 'live', 'test', now() + interval '1 hour', 'browser', NULL),
+                        ($1, 'expired', NULL, now() - interval '1 hour', 'browser', NULL),
+                        ($1, 'expired-cli', NULL, now() - interval '1 hour', 'cli', gen_random_uuid())",
     )
     .bind(w.ada.0)
     .execute(&pool)
@@ -401,9 +401,9 @@ async fn a_login_attempt_lasts_as_long_as_its_cookie(pool: PgPool) {
 async fn a_session_is_taken_only_as_its_own_kind(pool: PgPool) {
     let w = world(&pool).await;
     sqlx::query(
-        "INSERT INTO sessions (token_hash, person_id, expires_at, kind)
-         VALUES ('browser', $1, now() + interval '1 hour', 'browser'),
-                ('cli', $1, now() + interval '1 hour', 'cli')",
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind, machine_id)
+         VALUES ('browser', $1, now() + interval '1 hour', 'browser', NULL),
+                ('cli', $1, now() + interval '1 hour', 'cli', gen_random_uuid())",
     )
     .bind(w.ada.0)
     .execute(&pool)
@@ -454,7 +454,15 @@ async fn a_session_is_taken_only_as_its_own_kind(pool: PgPool) {
     assert!(
         affected(&mut tx, &insert(", kind", ", 'cli'"))
             .await
-            .is_err(),
+            .is_err()
+    );
+    assert!(
+        affected(
+            &mut tx,
+            &insert(", kind, machine_id", ", 'cli', gen_random_uuid()")
+        )
+        .await
+        .is_err(),
         "the CLI's"
     );
     assert_eq!(
@@ -464,14 +472,114 @@ async fn a_session_is_taken_only_as_its_own_kind(pool: PgPool) {
     );
 }
 
+/// The machines of two people in the same workspace are private, even
+/// when one knows the other's session hash.
+#[sqlx::test(migrations = "./migrations")]
+async fn machines_belong_only_to_their_signed_in_person(pool: PgPool) {
+    let w = world(&pool).await;
+    sqlx::query(
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind, machine_id)
+         VALUES ('ada', $1, now() + interval '1 hour', 'cli', gen_random_uuid()),
+                ('grace', $2, now() + interval '1 hour', 'cli', gen_random_uuid()),
+                ('old', $1, now() - interval '1 hour', 'cli', gen_random_uuid()),
+                ('browser', $1, now() + interval '1 hour', 'browser', NULL)",
+    )
+    .bind(w.ada.0)
+    .bind(w.grace.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for person in [Some(w.ada), Some(w.grace), None] {
+        let mut tx = acting_as(&pool, person).await;
+        let seen: (i64, bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT count(machine_id), app.hold_machine('ada') IS NOT NULL,
+                    app.hold_machine('grace') IS NOT NULL, app.hold_machine('old') IS NOT NULL,
+                    app.hold_machine('browser') IS NOT NULL FROM sessions",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let ada = person == Some(w.ada);
+        let grace = person == Some(w.grace);
+        assert_eq!(
+            seen,
+            (
+                i64::from(ada) * 2 + i64::from(grace),
+                ada,
+                grace,
+                false,
+                false
+            )
+        );
+        assert_eq!(
+            affected(
+                &mut tx,
+                "DELETE FROM sessions WHERE person_id <> app.person_id()"
+            )
+            .await
+            .unwrap(),
+            0
+        );
+    }
+    let a = auth(&pool);
+    assert_eq!(a.machines(w.ada, w.workspace).await.unwrap().len(), 1);
+    assert_eq!(
+        a.machines(w.mallory, w.workspace).await,
+        Err(Error::NotFound)
+    );
+}
+
+/// A sign-out while the machine waits for the feed lock wins over its pending write.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_machine_waiting_to_sync_loses_its_sign_in(pool: PgPool) {
+    let w = world(&pool).await;
+    let a = auth(&pool);
+    let browser = TokenHash::from([1u8; 32]);
+    session(&pool, browser.as_bytes(), w.ada).await;
+    let start = a.start_device_sign_in(None).await.unwrap();
+    a.answer_device_request(w.ada, browser, &start.user_code, true, None)
+        .await
+        .unwrap();
+    let telmoni_auth::service::DevicePoll::SignedIn(token, _) = a
+        .poll_device_sign_in(&start.device_code, None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected an approved sign-in")
+    };
+    let cli = a.cli_session(token.secret()).await.unwrap().unwrap();
+    let mut held = acting_as(&pool, Some(w.ada)).await;
+    sqlx::query("SELECT pg_advisory_xact_lock(app.sync_lock($1))")
+        .bind(w.workspace.0)
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let logout = async {
+        blocked_on_lock(&pool, &mut held).await;
+        a.cli_logout(token.secret()).await.unwrap();
+        held.commit().await.unwrap();
+    };
+    let record = evaluated();
+    let (result, ()) = tokio::join!(a.record_evaluation(&cli, w.workspace, &record), logout);
+    assert!(matches!(result, Err(Error::Unauthenticated)));
+    assert!(
+        a.evaluations(w.ada, w.workspace)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert!(a.machines(w.ada, w.workspace).await.unwrap().is_empty());
+}
+
 /// A session is marked active by its own check, at most once a minute, and never by a background recheck; the app cannot write the mark, nor change a location.
 #[sqlx::test(migrations = "./migrations")]
 async fn a_session_is_marked_active_at_most_once_a_minute(pool: PgPool) {
     let w = world(&pool).await;
     sqlx::query(
-        "INSERT INTO sessions (token_hash, person_id, expires_at, kind, last_active_at)
-         VALUES ('browser', $1, now() + interval '1 hour', 'browser', now() - interval '30 seconds'),
-                ('cli', $1, now() + interval '1 hour', 'cli', now() - interval '30 seconds')",
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind, last_active_at, machine_id)
+         VALUES ('browser', $1, now() + interval '1 hour', 'browser', now() - interval '30 seconds', NULL),
+                ('cli', $1, now() + interval '1 hour', 'cli', now() - interval '30 seconds', gen_random_uuid())",
     )
     .bind(w.ada.0)
     .execute(&pool)
@@ -527,7 +635,8 @@ async fn a_session_is_marked_active_at_most_once_a_minute(pool: PgPool) {
 
     let granted: Vec<String> = sqlx::query_scalar(
         "SELECT a || ' ' || p FROM (VALUES ('last_active_at','INSERT'), ('last_active_at','UPDATE'),
-         ('location','UPDATE')) v(a,p)
+         ('location','UPDATE'), ('kind','INSERT'), ('kind','UPDATE'), ('machine_id','INSERT'),
+         ('machine_id','UPDATE'), ('machine_name','INSERT'), ('machine_name','UPDATE')) v(a,p)
          WHERE has_column_privilege('telmoni_app', 'sessions', a, p) ORDER BY 1",
     )
     .fetch_all(&pool)
@@ -573,7 +682,7 @@ async fn a_cli_sign_in_keeps_each_step_to_its_scope(pool: PgPool) {
     );
     let answered: (bool, bool) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM app.device_request('BCDFGHJK')),
-                app.answer_device_request('\\x01', 'BCDFGHJK', true)",
+                app.answer_device_request('\\x01', 'BCDFGHJK', true, NULL)",
     )
     .fetch_one(&mut *tx)
     .await
@@ -598,7 +707,7 @@ async fn a_cli_sign_in_keeps_each_step_to_its_scope(pool: PgPool) {
     assert_eq!(polled, None, "somebody polls none");
     session(&pool, b"graces", w.grace).await;
     let answered: bool =
-        sqlx::query_scalar("SELECT app.answer_device_request('graces', 'BCDFGHJK', true)")
+        sqlx::query_scalar("SELECT app.answer_device_request('graces', 'BCDFGHJK', true, NULL)")
             .fetch_one(&mut *tx)
             .await
             .unwrap();
@@ -685,7 +794,7 @@ async fn an_approval_racing_a_sign_out_everywhere_is_voided_or_refused(pool: PgP
             .await
             .unwrap()
     };
-    let answer = "SELECT app.answer_device_request($1, $2, true)";
+    let answer = "SELECT app.answer_device_request($1, $2, true, NULL)";
 
     // Approved first, from the browser signing out: the sign-out waits for it, then voids it.
     let mut approving = acting_as(&pool, Some(w.ada)).await;
@@ -795,7 +904,7 @@ async fn device_lock_orders_hold_under_a_repeatable_read_default(pool: PgPool) {
     let approving = {
         let a = a.clone();
         tokio::spawn(async move {
-            a.answer_device_request(w.ada, taken, "CDFGHJKL", true)
+            a.answer_device_request(w.ada, taken, "CDFGHJKL", true, None)
                 .await
         })
     };
@@ -806,7 +915,7 @@ async fn device_lock_orders_hold_under_a_repeatable_read_default(pool: PgPool) {
     // An approval in flight while every session is signed out.
     let mut approval = acting_as(&pool, Some(w.ada)).await;
     let approved: bool =
-        sqlx::query_scalar("SELECT app.answer_device_request($1, 'BCDFGHJK', true)")
+        sqlx::query_scalar("SELECT app.answer_device_request($1, 'BCDFGHJK', true, NULL)")
             .bind(stolen.as_bytes())
             .fetch_one(&mut *approval)
             .await
@@ -975,7 +1084,7 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
         "app.agent_questions_in_last_day()",
         "app.agent_questions_lock()",
         "app.agent_slots_in_use()",
-        "app.answer_device_request(bytea,text,boolean)",
+        "app.answer_device_request(bytea,text,boolean,text)",
         "app.audit(uuid,text,text)",
         "app.billing_lock(uuid)",
         "app.cli_session(bytea)",
@@ -986,6 +1095,7 @@ async fn the_app_runs_only_the_functions_it_is_granted(pool: PgPool) {
         "app.fail_agent_turn(uuid)",
         "app.forget_expired_sessions()",
         "app.has_members(uuid)",
+        "app.hold_machine(bytea)",
         "app.hold_workspace_member(uuid)",
         "app.hours_left(timestamp with time zone)",
         "app.identity_known(text,text)",

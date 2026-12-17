@@ -6,7 +6,7 @@
 //! else their address, else "Someone" (`app.person_label`, the one place that
 //! rule is written).
 
-use crate::{AuditAction, InviteId, PersonId, Role, TokenHash, WorkspaceId};
+use crate::{AuditAction, InviteId, MachineId, PersonId, Role, TokenHash, WorkspaceId};
 
 /// The signed-in person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,13 +155,30 @@ pub struct SessionSummary {
 }
 
 /// What holds a session, as the list of them names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionHolder {
     /// The browser asking.
     ThisBrowser,
     OtherBrowser,
     /// The CLI, signed in on the device page.
-    Cli,
+    Cli(Machine),
+}
+
+/// A registration and the name its owner gave it on the device page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Machine {
+    pub id: MachineId,
+    pub name: Option<String>,
+}
+
+/// The live sign-in shown under Agents, without the session's token hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineSession {
+    pub machine: Machine,
+    pub user_agent: Option<String>,
+    pub location: Option<String>,
+    pub signed_in_at: String,
+    pub last_seen_at: String,
 }
 
 /// A workspace a person owns, as deleting their account names it.

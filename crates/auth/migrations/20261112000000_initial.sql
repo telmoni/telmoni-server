@@ -81,10 +81,15 @@ CREATE TABLE sessions (
     -- characters as it is stored, by whichever way the session began.
     user_agent       text        CHECK (char_length(user_agent) <= 400),
     kind             text        NOT NULL DEFAULT 'browser' CHECK (kind IN ('browser', 'cli')),
+    -- One registration per CLI sign-in. It expires and is revoked with this row.
+    machine_id       uuid        UNIQUE,
+    machine_name     text        CHECK (length(machine_name) BETWEEN 1 AND 80),
     -- Touched at most once a minute as it is used (`app.live_session`).
     last_active_at   timestamptz NOT NULL DEFAULT now(),
     -- A trusted proxy's place name for where it began, cleaned; never an address.
     location         text        CHECK (location IS NULL OR length(location) BETWEEN 1 AND 80),
+    CHECK ((kind = 'cli') = (machine_id IS NOT NULL)),
+    CHECK (machine_name IS NULL OR kind = 'cli'),
     CHECK (kind = 'browser' OR provider_session IS NULL)
 );
 CREATE INDEX sessions_person_idx  ON sessions (person_id);
@@ -138,6 +143,8 @@ CREATE TABLE device_authorizations (
                      CHECK (state IN ('pending', 'approved', 'denied')),
     -- Whom its session signs in.
     approved_by      uuid        REFERENCES persons (id) ON DELETE CASCADE,
+    machine_name     text        CHECK (length(machine_name) BETWEEN 1 AND 80),
+    CHECK (machine_name IS NULL OR state = 'approved'),
     CHECK ((state = 'approved') = (approved_by IS NOT NULL))
 );
 CREATE INDEX device_authorizations_expires_idx ON device_authorizations (expires_at);
@@ -542,6 +549,15 @@ CREATE FUNCTION app.cli_session(token bytea)
     RETURNS TABLE (id uuid, email text, name text, display_name text, seconds_left bigint)
     LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp
     AS $$ SELECT * FROM app.live_session(token, 'cli', true) $$;
+-- A sync holds its own live sign-in through commit. Taking a row lock
+-- directly would require granting the app UPDATE on sessions.
+CREATE FUNCTION app.hold_machine(token bytea) RETURNS uuid
+    LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    SELECT machine_id FROM sessions
+    WHERE person_id = app.person_id() AND token_hash = token AND kind = 'cli'
+      AND expires_at > clock_timestamp()
+    FOR KEY SHARE
+$$;
 CREATE FUNCTION app.end_session(token bytea) RETURNS text
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE whose uuid; ended text;
@@ -620,8 +636,9 @@ BEGIN
         RETURN QUERY SELECT 'access_denied', NULL::uuid, NULL::bigint;
         RETURN;
     END IF;
-    INSERT INTO sessions (token_hash, person_id, expires_at, user_agent, kind, location)
-        VALUES (token, asked.approved_by, now() + interval '90 days', asked.user_agent, 'cli', place)
+    INSERT INTO sessions (token_hash, person_id, expires_at, user_agent, kind, location, machine_id, machine_name)
+        VALUES (token, asked.approved_by, now() + interval '90 days', asked.user_agent, 'cli', place,
+                gen_random_uuid(), asked.machine_name)
         RETURNING floor(extract(epoch FROM sessions.expires_at - now()))::bigint INTO lasts;
     RETURN QUERY SELECT 'signed_in', asked.approved_by, lasts;
 END
@@ -666,7 +683,7 @@ $$;
 -- The session is checked under the person's lock, which signing out of the
 -- others takes too. An approval lapses two minutes on: the CLI is polling, at
 -- most a minute apart.
-CREATE FUNCTION app.answer_device_request(browser bytea, code text, approve boolean) RETURNS boolean
+CREATE FUNCTION app.answer_device_request(browser bytea, code text, approve boolean, machine text) RETURNS boolean
     LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE me uuid := app.person_id();
 BEGIN
@@ -681,6 +698,7 @@ BEGIN
     UPDATE device_authorizations
         SET state = CASE WHEN approve THEN 'approved' ELSE 'denied' END,
             approved_by = CASE WHEN approve THEN me END,
+            machine_name = CASE WHEN approve THEN machine END,
             expires_at = CASE WHEN approve THEN least(expires_at, now() + interval '2 minutes')
                               ELSE expires_at END
         WHERE user_code = code AND state = 'pending' AND expires_at > now();
@@ -699,7 +717,7 @@ CREATE FUNCTION app.deny_device_approvals(whose uuid) RETURNS bigint
 DECLARE denied bigint;
 BEGIN
     PERFORM pg_advisory_xact_lock(app.person_lock(whose));
-    UPDATE device_authorizations SET state = 'denied', approved_by = NULL
+    UPDATE device_authorizations SET state = 'denied', approved_by = NULL, machine_name = NULL
         WHERE approved_by = whose AND state = 'approved';
     GET DIAGNOSTICS denied = ROW_COUNT;
     RETURN denied;
@@ -1480,8 +1498,8 @@ GRANT EXECUTE ON FUNCTION
     app.end_session(bytea), app.forget_expired_sessions(),
     -- The CLI's sign-in and sessions.
     app.start_device_sign_in(bytea, text, text), app.poll_device_sign_in(bytea, bytea, text),
-    app.device_request(text), app.answer_device_request(bytea, text, boolean), app.void_device_approvals(),
-    app.cli_session(bytea), app.end_cli_session(bytea),
+    app.device_request(text), app.answer_device_request(bytea, text, boolean, text), app.void_device_approvals(),
+    app.cli_session(bytea), app.hold_machine(bytea), app.end_cli_session(bytea),
     -- Workspaces, invitations and the log.
     app.audit(uuid, text, text), app.invited_email(text),
     app.admit_invitation(uuid, uuid, text, text, bytea), app.invite_preview(bytea), app.accept_invite(bytea),

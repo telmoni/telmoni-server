@@ -52,8 +52,8 @@ pub mod role;
 pub use audit::AuditAction;
 pub use error::Error;
 pub use ids::{
-    ConversationId, EvaluationId, InviteId, MemoryId, PersonId, RequestId, RoleChangeId, TokenHash,
-    TurnId, WorkspaceId,
+    ConversationId, EvaluationId, InviteId, MachineId, MemoryId, PersonId, RequestId, RoleChangeId,
+    TokenHash, TurnId, WorkspaceId,
 };
 pub use role::{Action, Role, can};
 

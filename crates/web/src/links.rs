@@ -2,7 +2,7 @@
 //! moved module or a renamed parameter is a compile error, not a dead link.
 
 use serde::{Deserialize, Serialize};
-use telmoni_types::{EvaluationId, MemoryId, WorkspaceId};
+use telmoni_types::{EvaluationId, MachineId, MemoryId, WorkspaceId};
 use topcoat::{
     context::{BaseUrl, Cx, context},
     router::{
@@ -26,8 +26,8 @@ use crate::app::{
         workspaces::workspace::{
             self as workspace,
             _sections::{
-                self as sections, audit_log, clients, evaluations, guard, members, memory,
-                settings, usage,
+                self as sections, audit_log, clients, evaluations, guard, machines, members,
+                memory, settings, usage,
             },
         },
     },
@@ -390,6 +390,10 @@ pub fn shown_record(cx: &Cx) -> topcoat::Result<Option<EvaluationId>> {
     Ok(query_params::<Shown>(cx)?.record)
 }
 
+pub fn machines(cx: &Cx, workspace: WorkspaceId) -> String {
+    href!(machines::page, workspace::workspace: workspace).resolve(cx)
+}
+
 pub fn clients(cx: &Cx, workspace: WorkspaceId) -> String {
     href!(clients::page, workspace::workspace: workspace).resolve(cx)
 }
@@ -426,6 +430,10 @@ pub fn settings_preferences(cx: &Cx) -> String {
 
 pub fn settings_privacy(cx: &Cx) -> String {
     href!(settings_privacy::page).resolve(cx)
+}
+
+pub fn machine_session(cx: &Cx, id: MachineId) -> String {
+    href!(settings_privacy::page).fragment(id).resolve(cx)
 }
 
 pub fn docs(cx: &Cx) -> String {

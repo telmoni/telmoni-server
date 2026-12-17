@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use telmoni_types::{RequestId, Role};
+use telmoni_types::{RequestId, Role, dto::Machine};
 use topcoat::{
     Result,
     context::Cx,
@@ -15,7 +15,7 @@ use super::{
     classes::{BADGE, BUTTON, CARD, DANGER, ICON_BUTTON, INPUT, QUIET, SECONDARY_BUTTON},
     icons::COPY,
     menu::MENU_BOX,
-    text::name_maxlength,
+    text::{cli_name, name_maxlength},
 };
 use crate::{
     links::{self},
@@ -283,6 +283,27 @@ pub async fn section_card(
                 (child)
             </div>
         </section>
+    })
+}
+
+/// The same short ID on Machines and Privacy distinguishes identical clients.
+#[component]
+pub async fn machine_label(
+    cx: &Cx,
+    machine: &Machine,
+    user_agent: Option<&str>,
+) -> Result<impl View> {
+    let id = machine.id.to_string();
+    Ok(view! {
+        <span class="flex flex-wrap items-baseline gap-2">
+            <bdi class="wrap-anywhere">
+                (machine.name.as_deref().unwrap_or("Machine"))
+            </bdi>
+            <code class="text-xs text-muted-foreground" title=(&id)>(&id[..8])</code>
+        </span>
+        <span class="text-xs text-muted-foreground">
+            (cli_name(user_agent).unwrap_or_else(|| "Telmoni CLI".to_owned()))
+        </span>
     })
 }
 

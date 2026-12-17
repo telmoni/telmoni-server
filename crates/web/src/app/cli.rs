@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use telmoni_auth::{
-    service::{DevicePoll, SignedIn, Stale},
+    service::{CliSession, DevicePoll, Stale},
     session::show_user_code,
 };
 use telmoni_types::{
@@ -106,7 +106,7 @@ fn failed(cx: &Cx) -> Result<Response> {
 }
 
 /// The bearer's live CLI session; `Unauthenticated` without one.
-async fn signed_in(cx: &Cx) -> std::result::Result<SignedIn, Error> {
+async fn signed_in(cx: &Cx) -> std::result::Result<CliSession, Error> {
     let session = match bearer(cx) {
         Some(secret) => auth(cx).cli_session(secret).await?,
         None => None,
@@ -324,12 +324,12 @@ pub async fn workspaces(cx: &Cx) -> Result<Response> {
 
 /// Authenticate before parsing the workspace ID. A percent escape would
 /// give the same workspace a second address.
-async fn sync_target(cx: &Cx) -> std::result::Result<(PersonId, WorkspaceId), Error> {
-    let person = signed_in(cx).await?.me.id;
+async fn sync_target(cx: &Cx) -> std::result::Result<(CliSession, WorkspaceId), Error> {
+    let session = signed_in(cx).await?;
     if uri(cx).path().contains('%') {
         return Err(Error::NotFound);
     }
-    Ok((person, *workspace(cx).map_err(|_| Error::NotFound)?))
+    Ok((session, *workspace(cx).map_err(|_| Error::NotFound)?))
 }
 
 /// The place a pull reads after: its `since`, or the feed's start.
@@ -371,9 +371,9 @@ struct Memories {
 #[route(GET "./v1/workspaces/{workspace}/memories")]
 pub async fn memories(cx: &Cx) -> Result<Response> {
     let read = async {
-        let (person, workspace) = sync_target(cx).await?;
+        let (session, workspace) = sync_target(cx).await?;
         let feed = auth(cx)
-            .memories_since(person, workspace, since(cx)?)
+            .memories_since(&session, workspace, since(cx)?)
             .await?;
         Ok(Memories {
             memories: feed.items,
@@ -403,10 +403,10 @@ struct MemoryWritten {
 #[route(POST "./v1/workspaces/{workspace}/memories")]
 pub async fn write_memory(cx: &Cx, body: Body) -> Result<Response> {
     let write = async {
-        let (person, workspace) = sync_target(cx).await?;
+        let (session, workspace) = sync_target(cx).await?;
         let change: memory::Change = payload(body).await?;
         let written = auth(cx)
-            .write_memory(person, workspace, &change, Stale::Keep)
+            .write_memory(&session, workspace, &change, Stale::Keep)
             .await?;
         Ok(MemoryWritten {
             version: written.version,
@@ -429,9 +429,9 @@ struct Evaluations {
 #[route(GET "./v1/workspaces/{workspace}/evaluations")]
 pub async fn evaluations(cx: &Cx) -> Result<Response> {
     let read = async {
-        let (person, workspace) = sync_target(cx).await?;
+        let (session, workspace) = sync_target(cx).await?;
         let feed = auth(cx)
-            .evaluations_since(person, workspace, since(cx)?)
+            .evaluations_since(&session, workspace, since(cx)?)
             .await?;
         Ok(Evaluations {
             evaluations: feed.items,
@@ -446,10 +446,10 @@ pub async fn evaluations(cx: &Cx) -> Result<Response> {
 #[route(POST "./v1/workspaces/{workspace}/evaluations")]
 pub async fn record_evaluation(cx: &Cx, body: Body) -> Result<Response> {
     let record = async {
-        let (person, workspace) = sync_target(cx).await?;
+        let (session, workspace) = sync_target(cx).await?;
         let evaluation: Evaluation = payload(body).await?;
         auth(cx)
-            .record_evaluation(person, workspace, &evaluation)
+            .record_evaluation(&session, workspace, &evaluation)
             .await
     };
     synced(cx, record.await)

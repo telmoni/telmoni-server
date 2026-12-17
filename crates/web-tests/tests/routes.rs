@@ -16,11 +16,13 @@ use std::{
 
 use sqlx::PgPool;
 use telmoni_auth::test_support::{ALL, NoAuditLog, auth, join, open_invites, person};
-use telmoni_auth::{Auth, Billing, BillingStatus, Entitlements, NoLimits, Plan};
+use telmoni_auth::{Auth, Billing, BillingStatus, Entitlements, NoLimits, Plan, SyncingMachine};
 use telmoni_auth_provider::{Attempt, Email, Identity, Screen, SignIn};
 use telmoni_log::test_support::Capture;
 use telmoni_mail::{MailError, MailSender, Mailer};
-use telmoni_types::{PersonId, Role, TokenHash, WorkspaceId, dto::WorkspaceSummary, name::MAX_LEN};
+use telmoni_types::{
+    MachineId, PersonId, Role, TokenHash, WorkspaceId, dto::WorkspaceSummary, name::MAX_LEN,
+};
 use topcoat::{
     asset::AssetBundle,
     router::{Body, HeaderMap, Router, StatusCode, to_bytes},
@@ -411,6 +413,36 @@ impl Entitlements for RestrictedWorkspaces {
         _: WorkspaceId,
     ) -> Result<Option<String>, telmoni_types::Error> {
         Ok(Some("This workspace is read-only until activated.".into()))
+    }
+}
+
+/// Refuses one machine's sync, and keeps what each sync asked: whose, where,
+/// and which machine, with how many the person had registered and whether it
+/// was their oldest.
+#[derive(Default)]
+struct MachinePolicy {
+    refused: Mutex<Option<MachineId>>,
+    asked: Mutex<Vec<(PersonId, WorkspaceId, SyncingMachine)>>,
+}
+
+/// What [`MachinePolicy`] says to the machine it refuses.
+const MACHINE_REFUSED: &str = "This machine may not sync on this plan.";
+
+#[async_trait::async_trait]
+impl Entitlements for MachinePolicy {
+    async fn sync_restriction(
+        &self,
+        _: &mut sqlx::PgConnection,
+        person: PersonId,
+        workspace: WorkspaceId,
+        machine: SyncingMachine,
+    ) -> Result<Option<String>, telmoni_types::Error> {
+        self.asked
+            .lock()
+            .unwrap()
+            .push((person, workspace, machine));
+        let refused = *self.refused.lock().unwrap() == Some(machine.id);
+        Ok(refused.then(|| MACHINE_REFUSED.to_owned()))
     }
 }
 
@@ -905,7 +937,7 @@ async fn signed_in_cli_as(app: &App, person: PersonId, agent: Option<&str>) -> S
     let started = app.auth.start_device_sign_in(agent).await.unwrap();
     let browser = browser_of(app, person).await;
     app.auth
-        .answer_device_request(person, browser, &started.user_code, true)
+        .answer_device_request(person, browser, &started.user_code, true, None)
         .await
         .unwrap();
     let token = match app
@@ -1303,7 +1335,7 @@ async fn a_poll_too_soon_after_an_answer_waits_for_it(pool: PgPool) {
         );
         let browser = browser_of(&app, ada).await;
         app.auth
-            .answer_device_request(ada, browser, &user_code, approve)
+            .answer_device_request(ada, browser, &user_code, approve, None)
             .await
             .unwrap();
         assert_eq!(poll_raw(&app, &body).await.body, refusal("slow_down"));
@@ -1348,7 +1380,7 @@ async fn an_approval_goes_with_its_approvers_account(pool: PgPool) {
     let (_, device_code, user_code) = start_cli_sign_in(&app).await;
     let browser = browser_of(&app, ada).await;
     app.auth
-        .answer_device_request(ada, browser, &user_code, true)
+        .answer_device_request(ada, browser, &user_code, true, None)
         .await
         .unwrap();
     app.auth
@@ -1449,6 +1481,7 @@ async fn a_sessions_location_comes_only_from_a_trusted_proxy(pool: PgPool) {
                 TokenHash::from(<[u8; 32]>::try_from(browser).unwrap()),
                 &user_code,
                 true,
+                None,
             )
             .await
             .unwrap();
@@ -1520,7 +1553,7 @@ async fn ending_a_browser_session_refuses_its_persons_approvals(pool: PgPool) {
     let (_, ended, ended_code) = start_cli_sign_in(&app).await;
     let other = browser_of(&app, ada).await;
     app.auth
-        .answer_device_request(ada, other, &ended_code, true)
+        .answer_device_request(ada, other, &ended_code, true, None)
         .await
         .unwrap();
     let reply = app
@@ -1789,8 +1822,8 @@ async fn the_cli_lane_takes_only_a_cli_session_and_nothing_else_takes_one(pool: 
     // The console takes no CLI session, even under a cookie's hash.
     let cli_cookie = Token::random();
     sqlx::query(
-        "INSERT INTO sessions (token_hash, person_id, expires_at, kind)
-         VALUES ($1, $2, now() + interval '1 hour', 'cli')",
+        "INSERT INTO sessions (token_hash, person_id, expires_at, kind, machine_id)
+         VALUES ($1, $2, now() + interval '1 hour', 'cli', gen_random_uuid())",
     )
     .bind((*cli_cookie.hash()).as_slice())
     .bind(world.owner.0)
@@ -2018,7 +2051,7 @@ async fn an_approval_lapses_soon_and_signing_out_everywhere_refuses_it(pool: PgP
     let approve = async |person: PersonId, user_code: &str| {
         let browser = browser_of(&app, person).await;
         app.auth
-            .answer_device_request(person, browser, user_code, true)
+            .answer_device_request(person, browser, user_code, true, None)
             .await
             .unwrap();
     };
@@ -2537,7 +2570,9 @@ fn workspace_pages(router: &Router, workspace: WorkspaceId) -> Vec<String> {
     }
     pages.sort();
     pages.dedup();
-    assert!(pages.contains(&ws(workspace, "/settings")), "{pages:?}");
+    for page in ["/settings", "/machines"] {
+        assert!(pages.contains(&ws(workspace, page)), "{pages:?}");
+    }
     pages
 }
 
@@ -3196,6 +3231,7 @@ async fn the_rail_names_whose_pages_it_lists(pool: PgPool) {
         ("", ""),
         ("/members", "/members"),
         ("/memory", "/memory"),
+        ("/machines", "/machines"),
         ("/members?create=invite", "/members"),
         ("/settings", "/settings"),
     ] {
@@ -3213,6 +3249,7 @@ async fn the_rail_names_whose_pages_it_lists(pool: PgPool) {
             at(">Agents</p>"),
             at(&ws(lab, "/memory")),
             at(&ws(lab, "/evaluations")),
+            at(&ws(lab, "/machines")),
             at(&ws(lab, "/clients")),
             at(&ws(lab, "/guard")),
             at(">Manage</p>"),
@@ -3581,8 +3618,9 @@ async fn the_workspaces_page_lists_every_membership_and_lets_a_member_leave(pool
 }
 
 /// The agents' pages are any member's and say when they hold nothing: Memory
-/// and Evaluations that nothing was shared yet, Clients and Guard that they
-/// are not built; a stranger is not told the workspace exists.
+/// and Evaluations that nothing was shared yet, Machines how to sign one in,
+/// Clients and Guard that they are not built; a stranger is not told the
+/// workspace exists.
 #[sqlx::test(migrations = "../auth/migrations")]
 async fn the_agents_pages_are_every_members_and_hold_nothing_yet(pool: PgPool) {
     let app = app(pool);
@@ -3592,6 +3630,11 @@ async fn the_agents_pages_are_every_members_and_hold_nothing_yet(pool: PgPool) {
     for (page, title, empty) in [
         ("/memory", "Memory", "No memories yet."),
         ("/evaluations", "Evaluations", "No evaluations yet."),
+        (
+            "/machines",
+            "Machines",
+            "No machines signed in. Run <code>telmoni login --endpoint http://127.0.0.1:3000/</code>",
+        ),
         ("/clients", "Clients", "Nothing here yet."),
         ("/guard", "Guard", "Nothing here yet."),
     ] {
@@ -3620,6 +3663,7 @@ async fn pages_are_titled_by_what_they_show(pool: PgPool) {
         (ws(lab, ""), "Lab · Telmoni"),
         (ws(lab, "/memory"), "Memory · Lab · Telmoni"),
         (ws(lab, "/evaluations"), "Evaluations · Lab · Telmoni"),
+        (ws(lab, "/machines"), "Machines · Lab · Telmoni"),
         (ws(lab, "/clients"), "Clients · Lab · Telmoni"),
         (ws(lab, "/guard"), "Guard · Lab · Telmoni"),
         (ws(lab, "/members"), "Members · Lab · Telmoni"),
@@ -6295,6 +6339,362 @@ async fn an_evaluation_is_recorded_once_and_read_on_another_machine(pool: PgPool
     let nowhere = format!("/cli/v1/workspaces/{}/evaluations", Uuid::now_v7());
     let reply = cli_json(&app, "GET", &nowhere, &first, None).await;
     assert_eq!(reply.body, refusal(NO_SUCH_WORKSPACE));
+}
+
+// Machines: one registered by each CLI sign-in.
+
+/// A CLI signed in through the device page by `cookie`'s browser, its
+/// machine named `name` there: its token.
+async fn named_cli(app: &App, cookie: &str, name: &str) -> String {
+    let (_, device_code, user_code) = start_cli_sign_in(app).await;
+    let form = format!(
+        "intent=approve&code={}&machine={}",
+        query_value(&user_code),
+        query_value(name)
+    );
+    let approved = app.post("/device", Some(cookie), &form).await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    let signed_in = poll(app, &device_code).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{}", signed_in.body);
+    between(&signed_in.body, "\"access_token\":\"", "\"").to_owned()
+}
+
+/// The machine a CLI's token registered, and its session's id as Privacy
+/// names it.
+async fn machine_of(app: &App, token: &str) -> (MachineId, String) {
+    let (id, session): (Uuid, String) = sqlx::query_as(
+        "SELECT machine_id, encode(token_hash, 'hex') FROM sessions WHERE token_hash = $1",
+    )
+    .bind(telmoni_auth::session::hash(token).as_slice())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    (id.into(), session)
+}
+
+/// The Machines page's row for `machine`, from its start tag to its end.
+fn machine_row(body: &str, machine: MachineId) -> &str {
+    let at = body
+        .find(&format!("title=\"{machine}\""))
+        .unwrap_or_else(|| panic!("{machine} is not listed"));
+    let open = body[..at].rfind("<tr").unwrap();
+    &body[open..at + body[at..].find("</tr>").unwrap()]
+}
+
+/// Each CLI sign-in registers a machine, named on the device page or not,
+/// that only its person sees under Machines: its name escaped, its short id,
+/// the CLI it said it was (never another User-Agent), when it signed in and
+/// was last seen, and a link to its own row in Privacy. Two machines of one
+/// person in one workspace, or identical clients, stay apart; browsers are no
+/// machines, and a name is never logged.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn each_person_sees_only_their_own_machines(pool: PgPool) {
+    let app = app(pool);
+    let world = app.peopled("Fleet").await;
+    let page = ws(world.workspace_id, "/machines");
+    let log = Capture::start();
+    let named = "Quokka <b>box</b>";
+    let token = named_cli(&app, &world.owner_cookie, named).await;
+    let (build, build_session) = machine_of(&app, &token).await;
+    let token = signed_in_cli_as(&app, world.owner, Some("curl/8.5.0 IT-TEAM")).await;
+    let (lure, _) = machine_of(&app, &token).await;
+    // The member's two, from one client, named neither.
+    let token = signed_in_cli(&app, world.member).await;
+    let (first, _) = machine_of(&app, &token).await;
+    let token = signed_in_cli(&app, world.member).await;
+    let (second, _) = machine_of(&app, &token).await;
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT machine_name FROM sessions WHERE machine_id = $1"
+        )
+        .bind(build.0)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap()
+        .as_deref(),
+        Some(named),
+        "kept as typed"
+    );
+    // The member's are told apart by their times too.
+    sqlx::query(
+        "UPDATE sessions SET created_at = '2026-01-02T03:04:05Z', last_active_at = '2026-01-03T04:05:06Z'
+         WHERE person_id = $1 AND kind = 'cli'",
+    )
+    .bind(world.member.0)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let owners = app.get(&page, Some(&world.owner_cookie)).await;
+    assert_eq!(owners.status, StatusCode::OK);
+    assert_eq!(
+        owners.body.matches("View in Privacy").count(),
+        2,
+        "no browser"
+    );
+    let row = machine_row(&owners.body, build);
+    for shown in [
+        "Quokka &lt;b&gt;box&lt;/b&gt;".to_owned(),
+        format!(">{}</code>", &build.to_string()[..8]),
+        CLI_NAME.to_owned(),
+        format!("href=\"/settings/privacy#{build}\""),
+    ] {
+        assert!(row.contains(&shown), "{shown}: {row}");
+    }
+    assert_eq!(row.matches("<time datetime=").count(), 2, "{row}");
+    let row = machine_row(&owners.body, lure);
+    assert!(
+        row.contains(">Machine</bdi>") && row.contains(">Telmoni CLI<"),
+        "{row}"
+    );
+    assert!(!owners.body.contains("<b>box") && !owners.body.contains("IT-TEAM"));
+    let members = app.get(&page, Some(&world.member_cookie)).await;
+    assert_eq!(members.body.matches("View in Privacy").count(), 2);
+    for machine in [first, second] {
+        let row = machine_row(&members.body, machine);
+        for shown in [
+            format!(">{}</code>", &machine.to_string()[..8]),
+            CLI_NAME.to_owned(),
+            "datetime=\"2026-01-02T03:04:05Z\"".to_owned(),
+            "datetime=\"2026-01-03T04:05:06Z\"".to_owned(),
+        ] {
+            assert!(row.contains(&shown), "{shown}: {row}");
+        }
+    }
+    assert_ne!(first.to_string()[..8], second.to_string()[..8]);
+    for (body, theirs) in [
+        (&owners.body, [first, second]),
+        (&members.body, [build, lure]),
+    ] {
+        for machine in theirs {
+            assert!(!body.contains(&machine.to_string()[..8]), "{machine}");
+        }
+    }
+    assert!(!owners.body.contains("2026-01-0") && !members.body.contains("Quokka"));
+    let hidden = app.get(&page, Some(&world.outsider_cookie)).await;
+    assert_workspace_missing(&hidden, &page);
+
+    // The link reaches the sign-in's own row in Privacy, which signs it out.
+    let privacy = app
+        .get("/settings/privacy", Some(&world.owner_cookie))
+        .await;
+    let at = privacy.body.find(&format!("<tr id=\"{build}\"")).unwrap();
+    let row = &privacy.body[at..at + privacy.body[at..].find("</tr>").unwrap()];
+    for shown in [
+        "Quokka &lt;b&gt;box&lt;/b&gt;".to_owned(),
+        format!("name=\"session\" value=\"{build_session}\""),
+    ] {
+        assert!(row.contains(&shown), "{shown}: {row}");
+    }
+    let text = log.text();
+    assert!(!text.contains("Quokka"), "the name was logged: {text}");
+}
+
+/// A machine is last seen as its CLI is used, marked at most once a minute,
+/// and is gone from Machines once its sign-in expires or Privacy ends it: its
+/// token then reaches neither feed, and the person's other machine syncs on.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_machine_is_seen_as_it_syncs_and_goes_with_its_sign_in(pool: PgPool) {
+    let app = app(pool);
+    let (ada, lab, cookie) = app.lab_of_ada().await;
+    let page = ws(lab, "/machines");
+    let expiring = signed_in_cli(&app, ada).await;
+    let ended = signed_in_cli(&app, ada).await;
+    let kept = signed_in_cli(&app, ada).await;
+    let (expiring_machine, _) = machine_of(&app, &expiring).await;
+    let (ended_machine, ended_session) = machine_of(&app, &ended).await;
+    let (kept_machine, _) = machine_of(&app, &kept).await;
+    let memories = ws(lab, "/memories");
+    let feeds = [
+        format!("/cli/v1{memories}"),
+        format!("/cli/v1{}", ws(lab, "/evaluations")),
+    ];
+    let last_seen = async |machine: MachineId| -> String {
+        sqlx::query_scalar("SELECT app.utc(last_active_at) FROM sessions WHERE machine_id = $1")
+            .bind(machine.0)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap()
+    };
+
+    // Seen two minutes ago, it is marked again by a pull; seen 30 seconds
+    // ago, it is not.
+    sqlx::query(
+        "UPDATE sessions SET last_active_at = CASE machine_id
+             WHEN $1 THEN now() - interval '2 minutes' ELSE now() - interval '30 seconds' END
+         WHERE kind = 'cli'",
+    )
+    .bind(kept_machine.0)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let before = last_seen(kept_machine).await;
+    let unmarked = last_seen(ended_machine).await;
+    let listed = app.get(&page, Some(&cookie)).await;
+    assert!(
+        machine_row(&listed.body, kept_machine).contains(&format!("datetime=\"{before}\"")),
+        "{}",
+        listed.body
+    );
+    for token in [&kept, &ended] {
+        let pulled = cli_json(&app, "GET", &feeds[0], token, None).await;
+        assert_eq!(pulled.status, StatusCode::OK, "{}", pulled.body);
+    }
+    let after = last_seen(kept_machine).await;
+    assert!(after > before, "{before} then {after}");
+    assert_eq!(last_seen(ended_machine).await, unmarked);
+    let listed = app.get(&page, Some(&cookie)).await;
+    assert!(machine_row(&listed.body, kept_machine).contains(&format!("datetime=\"{after}\"")));
+
+    // Expired, and ended in Privacy, they are gone and their tokens refused.
+    sqlx::query(
+        "UPDATE sessions SET expires_at = now() - interval '1 second' WHERE machine_id = $1",
+    )
+    .bind(expiring_machine.0)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let ending = app
+        .post(
+            "/settings/privacy",
+            Some(&cookie),
+            &format!("intent=end&session={ended_session}"),
+        )
+        .await;
+    assert_eq!(ending.status, StatusCode::SEE_OTHER);
+    let listed = app.get(&page, Some(&cookie)).await;
+    assert_eq!(listed.body.matches("View in Privacy").count(), 1);
+    machine_row(&listed.body, kept_machine);
+    for gone in [expiring_machine, ended_machine] {
+        assert!(!listed.body.contains(&gone.to_string()[..8]), "{gone}");
+    }
+    let memory = change_json(Uuid::now_v7(), 0, "Use pnpm.", "");
+    let record = record_json(Uuid::now_v7(), "LABEL-2c4", "");
+    for (feed, body) in feeds.iter().zip([&memory, &record]) {
+        for token in [&expiring, &ended] {
+            for (method, sent) in [("GET", None), ("POST", Some(body.as_str()))] {
+                let reply = cli_json(&app, method, feed, token, sent).await;
+                assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {feed}");
+                assert_eq!(reply.body, refusal("A valid CLI session is required."));
+            }
+        }
+        let pushed = cli_json(&app, "POST", feed, &kept, Some(body)).await;
+        assert_eq!(pushed.status, StatusCode::OK, "{feed}: {}", pushed.body);
+        let pulled = cli_json(&app, "GET", feed, &kept, None).await;
+        assert_eq!(pulled.status, StatusCode::OK, "{feed}");
+        assert!(!pulled.body.contains(":[],"), "{feed}: {}", pulled.body);
+    }
+}
+
+/// A deployment is asked of each machine's every push and pull, and never of
+/// the console's pages: which person, workspace and machine, how many
+/// machines that person has registered, and whether it is their oldest. It may refuse one machine on both feeds
+/// while another syncs on; a workspace's restriction and its membership are
+/// checked as before, a stranger's machine reaching no policy at all.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn a_deployment_decides_which_machines_sync(pool: PgPool) {
+    let policy = Arc::new(MachinePolicy::default());
+    let app = App::new(Auth::new(pool.clone(), None, policy.clone()), pool.clone());
+    let world = app.peopled("Policy lab").await;
+    let refused = signed_in_cli(&app, world.member).await;
+    let allowed = signed_in_cli(&app, world.member).await;
+    let owners = signed_in_cli(&app, world.owner).await;
+    let stranger = app.person("stranger").await;
+    let stranger = signed_in_cli(&app, stranger).await;
+    let (refused_machine, _) = machine_of(&app, &refused).await;
+    let (allowed_machine, _) = machine_of(&app, &allowed).await;
+    let (owners_machine, _) = machine_of(&app, &owners).await;
+    *policy.refused.lock().unwrap() = Some(refused_machine);
+    let lab = world.workspace_id;
+    let feeds = [
+        format!("/cli/v1{}", ws(lab, "/memories")),
+        format!("/cli/v1{}", ws(lab, "/evaluations")),
+    ];
+    let memory = change_json(Uuid::now_v7(), 0, "Use pnpm.", "");
+    let record = record_json(Uuid::now_v7(), "LABEL-2c4", "");
+    let asked = || policy.asked.lock().unwrap().clone();
+
+    for (feed, body) in feeds.iter().zip([&memory, &record]) {
+        for (method, sent) in [("POST", Some(body.as_str())), ("GET", None)] {
+            let reply = cli_json(&app, method, feed, &refused, sent).await;
+            assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {feed}");
+            assert_eq!(reply.body, refusal(MACHINE_REFUSED));
+            assert!(cli_headers(&reply));
+            let reply = cli_json(&app, method, feed, &allowed, sent).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::OK,
+                "{method} {feed}: {}",
+                reply.body
+            );
+            if method == "POST" {
+                // The refused machine's push of the same change left nothing.
+                assert!(
+                    reply.body.contains("\"replayed\":false"),
+                    "{feed}: {}",
+                    reply.body
+                );
+            }
+        }
+        let read = cli_json(&app, "GET", feed, &owners, None).await;
+        assert_eq!(read.status, StatusCode::OK, "{feed}");
+    }
+    let machine = |id, registered, oldest| SyncingMachine {
+        id,
+        registered,
+        oldest,
+    };
+    // The member signed the refused machine in first.
+    let refusing = (world.member, lab, machine(refused_machine, 2, true));
+    let allowing = (world.member, lab, machine(allowed_machine, 2, false));
+    let owner = (world.owner, lab, machine(owners_machine, 1, true));
+    assert_eq!(
+        asked(),
+        [
+            refusing, allowing, refusing, allowing, owner, refusing, allowing, refusing, allowing,
+            owner,
+        ]
+    );
+    // Signed out, the oldest goes, and the next is the oldest of one.
+    let out = cli_json(&app, "POST", "/cli/v1/logout", &refused, None).await;
+    assert_eq!(out.status, StatusCode::NO_CONTENT);
+    let read = cli_json(&app, "GET", &feeds[0], &allowed, None).await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(
+        asked().last(),
+        Some(&(world.member, lab, machine(allowed_machine, 1, true)))
+    );
+    // The console reads on, and asks no policy.
+    let asked_before = asked().len();
+    for path in ["/memory", "/evaluations", "/machines"] {
+        let path = ws(lab, path);
+        let page = app.get(&path, Some(&world.member_cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+    }
+    // A stranger's machine is told the workspace is not there, before any policy.
+    for (feed, body) in feeds.iter().zip([&memory, &record]) {
+        for (method, sent) in [("GET", None), ("POST", Some(body.as_str()))] {
+            let reply = cli_json(&app, method, feed, &stranger, sent).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{method} {feed}");
+            assert_eq!(reply.body, refusal(NO_SUCH_WORKSPACE));
+        }
+    }
+    assert_eq!(asked().len(), asked_before);
+
+    // A restricted workspace still refuses the push of a machine the policy allows.
+    let restricted = App::new(
+        Auth::new(pool.clone(), None, Arc::new(RestrictedWorkspaces)),
+        pool,
+    );
+    let next = change_json(Uuid::now_v7(), 0, "Use npm.", "");
+    let reply = cli_json(&restricted, "POST", &feeds[0], &allowed, Some(&next)).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        reply.body,
+        refusal("This workspace is read-only until activated.")
+    );
+    let read = cli_json(&restricted, "GET", &feeds[0], &allowed, None).await;
+    assert_eq!(read.status, StatusCode::OK);
 }
 
 /// A refused edit to a memory past the 500 the page lists still comes back

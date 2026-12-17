@@ -1,5 +1,5 @@
 //! The workspace's pages, the rail's rows: its dashboard (here, at
-//! `/workspaces/{workspace}`); its agents' memory, evaluations, clients and
+//! `/workspaces/{workspace}`); its agents' memory, evaluations, machines, clients and
 //! guard; its members, audit log, usage and settings; and where the
 //! assistant's window posts its forms.
 
@@ -7,6 +7,7 @@ pub mod audit_log;
 pub mod clients;
 pub mod evaluations;
 pub mod guard;
+pub mod machines;
 pub mod members;
 pub mod memory;
 pub mod settings;

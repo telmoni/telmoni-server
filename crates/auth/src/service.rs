@@ -19,8 +19,9 @@ use telmoni_types::{
     Action, AuditAction, Error, EvaluationId, InviteId, MemoryId, PersonId, RequestId, Role,
     RoleChangeId, TokenHash, WorkspaceId, can,
     dto::{
-        AuditLog, Created, Feed, IncomingInvite, InvitePreview, InviteSummary, Matches, Me, Member,
-        OwnedWorkspace, RoleChange, SessionSummary, Usage, WorkspaceDetail, WorkspaceSummary,
+        AuditLog, Created, Feed, IncomingInvite, InvitePreview, InviteSummary, MachineSession,
+        Matches, Me, Member, OwnedWorkspace, RoleChange, SessionSummary, Usage, WorkspaceDetail,
+        WorkspaceSummary,
     },
     evaluation::{Evaluation, KindTally, Recorded, Uploaded},
     memory, name,
@@ -524,6 +525,36 @@ pub struct NewInvite {
 pub struct SignedIn {
     pub me: Me,
     pub seconds_left: i64,
+}
+
+/// The CLI keeps its sign-in with it through the sync transaction.
+pub struct CliSession {
+    pub me: Me,
+    pub seconds_left: i64,
+    token: TokenHash,
+}
+
+/// Console operations act directly as the person. A CLI request must also
+/// hold the machine registered by its bearer.
+#[derive(Clone, Copy)]
+pub struct SyncActor {
+    person: PersonId,
+    cli: Option<TokenHash>,
+}
+
+impl From<PersonId> for SyncActor {
+    fn from(person: PersonId) -> Self {
+        Self { person, cli: None }
+    }
+}
+
+impl From<&CliSession> for SyncActor {
+    fn from(session: &CliSession) -> Self {
+        Self {
+            person: session.me.id,
+            cli: Some(session.token),
+        }
+    }
 }
 
 /// What signing out everywhere did: how many sessions ended, the provider's
@@ -1131,12 +1162,15 @@ impl Auth {
         browser: TokenHash,
         typed: &str,
         approve: bool,
+        machine: Option<&str>,
     ) -> Result<(), Error> {
         let code = session::user_code(typed).ok_or_else(no_sign_in_waiting)?;
+        let machine = machine.and_then(|name| session::printable(name, name::MAX_LEN));
         let mut tx = self.scoped(Some(person)).await?;
-        let answered = store::answer_device_request(&mut tx, browser, &code, approve)
-            .await
-            .inspect_err(|e| too_many_codes(e, person))?;
+        let answered =
+            store::answer_device_request(&mut tx, browser, &code, approve, machine.as_deref())
+                .await
+                .inspect_err(|e| too_many_codes(e, person))?;
         // Committed either way: a miss counts.
         if !commit(tx, answered).await? {
             return Err(no_sign_in_waiting());
@@ -1157,13 +1191,21 @@ impl Auth {
 
     /// Who a live CLI session belongs to, and its seconds left, by its
     /// token; `None` for anything else, a browser's session included.
-    pub async fn cli_session(&self, token: &str) -> Result<Option<SignedIn>, Error> {
+    pub async fn cli_session(&self, token: &str) -> Result<Option<CliSession>, Error> {
         let Some(hash) = cli_token_hash(token) else {
             return Ok(None);
         };
         let mut tx = self.scoped(None).await?;
         let session = store::cli_session_for(&mut tx, hash).await?;
-        commit(tx, session).await
+        commit(
+            tx,
+            session.map(|session| CliSession {
+                me: session.me,
+                seconds_left: session.seconds_left,
+                token: hash,
+            }),
+        )
+        .await
     }
 
     /// Sign a CLI out: end its session, by its token. Nothing says whether
@@ -1770,6 +1812,17 @@ impl Auth {
         commit(tx, sessions).await
     }
 
+    /// A member's own machines, the same across their workspaces.
+    pub async fn machines(
+        &self,
+        person: PersonId,
+        workspace: WorkspaceId,
+    ) -> Result<Vec<MachineSession>, Error> {
+        let mut tx = self.sync_read(person, workspace).await?;
+        let machines = store::machines(&mut tx).await?;
+        commit(tx, machines).await
+    }
+
     /// End another of their sessions, by the id the list shows, and deny the
     /// CLI sign-ins they approved; this browser's own is ended by signing out.
     #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
@@ -2126,14 +2179,38 @@ impl Auth {
 
     // ── what machines share: memories and evaluations ──────────────────────
 
+    /// Recheck after reading the request body and waiting for any feed lock.
+    async fn require_sync(
+        &self,
+        db: &mut PgConnection,
+        actor: SyncActor,
+        workspace: WorkspaceId,
+    ) -> Result<(), Error> {
+        let Some(token) = actor.cli else {
+            return Ok(());
+        };
+        let machine = store::hold_machine(db, token).await?;
+        match self
+            .inner
+            .entitlements
+            .sync_restriction(db, actor.person, workspace, machine)
+            .await?
+        {
+            Some(reason) => Err(Error::Forbidden(reason)),
+            None => Ok(()),
+        }
+    }
+
     /// A missing workspace must give a 404 even for an empty feed or a bad cursor.
     async fn sync_read(
         &self,
-        person: PersonId,
+        actor: impl Into<SyncActor>,
         workspace: WorkspaceId,
     ) -> Result<Tx<'static>, Error> {
-        let mut tx = self.scoped(Some(person)).await?;
-        store::workspace(&mut tx, person, workspace).await?;
+        let actor = actor.into();
+        let mut tx = self.scoped(Some(actor.person)).await?;
+        store::workspace(&mut tx, actor.person, workspace).await?;
+        self.require_sync(&mut tx, actor, workspace).await?;
         Ok(tx)
     }
 
@@ -2142,13 +2219,15 @@ impl Auth {
     /// holds it, then the feed.
     async fn sync_write(
         &self,
-        person: PersonId,
+        actor: impl Into<SyncActor>,
         workspace: WorkspaceId,
     ) -> Result<Tx<'static>, Error> {
-        let mut tx = self.scoped(Some(person)).await?;
+        let actor = actor.into();
+        let mut tx = self.scoped(Some(actor.person)).await?;
         store::hold_workspace(&mut tx, workspace).await?;
         self.require_workspace_writable(&mut tx, workspace).await?;
         store::lock_sync(&mut tx, workspace).await?;
+        self.require_sync(&mut tx, actor, workspace).await?;
         Ok(tx)
     }
 
@@ -2156,16 +2235,17 @@ impl Auth {
     /// a lost reply, it answers what it came to the first time. A change from
     /// an older version is kept or refused as `stale` says. A restricted
     /// workspace refuses it, sent again or not; reading goes on.
-    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, memory_id = %change.id))]
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %actor.into().person, memory_id = %change.id))]
     pub async fn write_memory(
         &self,
-        person: PersonId,
+        actor: impl Into<SyncActor> + Copy,
         workspace: WorkspaceId,
         change: &memory::Change,
         stale: Stale,
     ) -> Result<memory::Written, Error> {
         change.check()?;
-        let mut tx = self.sync_write(person, workspace).await?;
+        let person = actor.into().person;
+        let mut tx = self.sync_write(actor, workspace).await?;
         let (version, action) = match store::lock_memory(&mut tx, workspace, change.id).await? {
             Some(head) => {
                 if let Some(made) =
@@ -2518,14 +2598,14 @@ impl Auth {
 
     /// The person's memories there changed after the feed's place `since`,
     /// oldest change first: a page of them, and where to read on from.
-    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %actor.into().person))]
     pub async fn memories_since(
         &self,
-        person: PersonId,
+        actor: impl Into<SyncActor> + Copy,
         workspace: WorkspaceId,
         since: i64,
     ) -> Result<Feed<memory::View>, Error> {
-        let mut tx = self.sync_read(person, workspace).await?;
+        let mut tx = self.sync_read(actor, workspace).await?;
         let generation = store::memory_generation(&mut tx, workspace).await?;
         let page =
             store::memories_since(&mut tx, workspace, from(since)?, ask(MEMORY_PAGE)).await?;
@@ -2568,15 +2648,16 @@ impl Auth {
     /// Record an evaluation there, once: sent again, from this machine or
     /// another, it answers the record it made. A restricted workspace refuses
     /// it, sent again or not; reading goes on.
-    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person, evaluation_id = %evaluation.id))]
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %actor.into().person, evaluation_id = %evaluation.id))]
     pub async fn record_evaluation(
         &self,
-        person: PersonId,
+        actor: impl Into<SyncActor> + Copy,
         workspace: WorkspaceId,
         evaluation: &Evaluation,
     ) -> Result<Uploaded, Error> {
         evaluation.check()?;
-        let mut tx = self.sync_write(person, workspace).await?;
+        let person = actor.into().person;
+        let mut tx = self.sync_write(actor, workspace).await?;
         if let Some(recorded) = store::evaluation(&mut tx, workspace, evaluation.id).await? {
             if recorded.evaluation != *evaluation {
                 return Err(Error::Conflict(
@@ -2617,14 +2698,14 @@ impl Auth {
 
     /// The records sent there after the feed's place `since`, oldest first:
     /// a page of them, and where to read on from.
-    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %person))]
+    #[tracing::instrument(level = "debug", skip_all, fields(person_id = %actor.into().person))]
     pub async fn evaluations_since(
         &self,
-        person: PersonId,
+        actor: impl Into<SyncActor> + Copy,
         workspace: WorkspaceId,
         since: i64,
     ) -> Result<Feed<Recorded>, Error> {
-        let mut tx = self.sync_read(person, workspace).await?;
+        let mut tx = self.sync_read(actor, workspace).await?;
         let page = store::evaluations_since(&mut tx, workspace, from(since)?, ask(EVALUATION_PAGE))
             .await?;
         commit(tx, feed(page, since, EVALUATION_PAGE)).await

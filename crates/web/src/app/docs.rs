@@ -156,7 +156,7 @@ pub const PAGES: &[DocPage] = &[
     DocPage {
         slug: "cli",
         title: "CLI",
-        summary: "Chatting in the terminal or in an ACP editor, installing agents, terminal commands, signing the telmoni command in with a code approved in the browser, its session, and its workspaces.",
+        summary: "Chatting in the terminal or in an ACP editor, installing agents, terminal commands, signing the telmoni command in with a code approved in the browser, its session and the machine it registers, and its workspaces.",
     },
     DocPage {
         slug: "workspaces",

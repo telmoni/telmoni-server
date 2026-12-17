@@ -22,8 +22,8 @@ use topcoat::{
 
 use crate::{
     components::{
-        BADGE, DANGER, ELLIPSIS, INPUT, SECONDARY_BUTTON, ago, browser_name, cli_name, confirm,
-        page_header, section_card, table_card, utc_time,
+        BADGE, DANGER, ELLIPSIS, INPUT, SECONDARY_BUTTON, ago, browser_name, confirm,
+        machine_label, page_header, section_card, table_card, utc_time,
     },
     guard::{auth, form_error, mailer, page_error, require_me, signed_out, this_session},
     links,
@@ -85,17 +85,22 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     for s in &sessions {
                         let id = s.id.to_string();
                         let here = s.holder == SessionHolder::ThisBrowser;
-                        <tr>
+                        let machine = match &s.holder {
+                            SessionHolder::Cli(machine) => Some(machine),
+                            _ => None,
+                        };
+                        <tr
+                            id=(machine.map(|m| m.id.to_string()))
+                            class="scroll-mt-20 target:bg-accent/50"
+                        >
                             <td class=(cell)>
-                                match s.holder {
-                                    SessionHolder::Cli => {
-                                        (cli_name(s.user_agent.as_deref()).unwrap_or_else(
-                                            || "Telmoni CLI".to_owned(),
-                                        ))
-                                    }
-                                    _ => {
-                                        (browser_name(s.user_agent.as_deref()))
-                                    }
+                                if let Some(machine) = machine {
+                                    machine_label(
+                                        machine: machine,
+                                        user_agent: s.user_agent.as_deref()
+                                    )
+                                } else {
+                                    (browser_name(s.user_agent.as_deref()))
                                 }
                                 if here {
                                     <span class=(class!(BADGE, "ml-2"))>"Current"</span>
@@ -122,7 +127,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                                     confirm(
                                         label: "Sign out",
                                         glyph: Some(ELLIPSIS),
-                                        question: if s.holder == SessionHolder::Cli {
+                                        question: if machine.is_some() {
                                             "Sign the CLI out? It will need to sign in again."
                                         } else {
                                             "Sign this browser out? It will need to sign in again."

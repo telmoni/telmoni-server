@@ -6,7 +6,7 @@ pub mod service;
 pub mod session;
 mod store;
 
-pub use seam::{Billing, BillingStatus, Entitlements, Limits, NoLimits, Plan};
+pub use seam::{Billing, BillingStatus, Entitlements, Limits, NoLimits, Plan, SyncingMachine};
 pub use service::{Auth, audit, scoped_on};
 pub use store::{database_error, gone, hold_workspace, login_is_bound, schema_is_current};
 
