@@ -247,7 +247,7 @@
   });
 
   // ── assistant ───────────────────────────────────────────────────────────
-  // The window over the page (`components.rs`) is the runtime's to open and
+  // The window over the page (`components/assistant_window.rs`) is the runtime's to open and
   // fill. Here: Enter to send, the focus as it opens, a conversation kept at
   // its end as it grows, and moving and sizing it. Where it floats outlives
   // the page (localStorage) and is drawn by a constructed stylesheet: the

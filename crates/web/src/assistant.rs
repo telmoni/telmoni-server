@@ -1,5 +1,5 @@
 //! The assistant's window: its body, and the forms and procedures it asks
-//! through. The console shell holds the frame and its state (`components.rs`).
+//! through. Its frame and state are `components/assistant_window.rs`.
 //! Without JavaScript its forms post to the workspace's own page
 //! (`app/_console/workspaces/workspace/_sections.rs`): the window has no
 //! address. Questions start with a POST or a procedure; live views only
