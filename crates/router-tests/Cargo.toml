@@ -1,0 +1,31 @@
+[package]
+name = "telmoni-router-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Bundle the test executable separately to keep the asset bundler out of
+# the application crates that expand Topcoat's macros.
+[dependencies]
+async-trait.workspace = true
+http.workspace = true
+sqlx.workspace = true
+telmoni-agent.workspace = true
+telmoni-auth = { workspace = true, features = ["test-support"] }
+telmoni-mail.workspace = true
+telmoni-types.workspace = true
+telmoni-server.workspace = true
+tokio.workspace = true
+topcoat.workspace = true
+topcoat-asset = { workspace = true, features = ["bundler"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+telmoni-auth-provider.workspace = true
+telmoni-log = { workspace = true, features = ["test-support"] }
+uuid.workspace = true
+
+[lints]
+workspace = true
