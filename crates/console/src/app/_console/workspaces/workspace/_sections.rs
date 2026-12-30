@@ -1,0 +1,84 @@
+//! The workspace's pages, the rail's rows: its dashboard (here, at
+//! `/workspaces/{workspace}`); their devices; its members,
+//! API keys, audit log and settings; and where the assistant's window posts
+//! its forms.
+
+pub mod api_keys;
+pub mod audit_log;
+pub mod devices;
+pub mod members;
+pub mod settings;
+
+use topcoat::{
+    Result,
+    context::{Cx, try_context},
+    metadata::Metadata,
+    router::{Slot, content::Form, error::SeeOther, layout, page, route},
+    view::{View, class, view},
+};
+
+use super::workspace;
+use crate::{
+    components::{CARD, Section, page_header, role_badge, utc_time},
+    guard::{auth, page_error, require_me},
+    load,
+};
+
+/// "{section} · {workspace} · Telmoni", from the workspace in the path
+/// and the page's own [`Section`]. Never fails: titles render in `<head>`,
+/// outside the error boundary, so a lookup the visitor may not make leaves
+/// the default title and lets the page raise its 404.
+async fn title(cx: &Cx) -> Result<Metadata> {
+    let Ok(workspace) = load::workspace(cx).await else {
+        return Ok(Metadata::new());
+    };
+    Ok(Metadata::new().title(match try_context::<Section>(cx) {
+        None => format!("{} · Telmoni", workspace.name),
+        Some(Section(section)) => format!("{section} · {} · Telmoni", workspace.name),
+    }))
+}
+
+/// Titles every page of the workspace's own.
+#[layout(with(Metadata::from_fn(title)))]
+async fn titled(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
+    Ok(view! { (slot) })
+}
+
+/// The assistant window's forms without JavaScript (`crate::assistant`).
+#[route(POST)]
+pub async fn assistant(cx: &Cx, Form(change): Form<crate::assistant::Change>) -> Result<SeeOther> {
+    crate::assistant::change(cx, change).await
+}
+
+/// `/workspaces/{workspace}`: what the workspace is, whose it is and when it
+/// was made.
+#[page]
+pub async fn page(cx: &Cx) -> Result<impl View> {
+    let me = require_me(cx).await?;
+    let (workspace, detail) = auth(cx)
+        .workspace_detail(me.id, *workspace(cx)?)
+        .await
+        .map_err(page_error)?;
+    let default = workspace.is_own_default();
+    Ok(view! {
+        page_header(title: &workspace.name)
+        <dl
+            class=(class!(
+                CARD,
+                "grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-6 gap-y-4 p-inset text-sm wrap-anywhere",
+                "[&>dt]:text-meta [&>dt]:font-medium [&>dt]:text-muted-foreground",
+            ))
+        >
+            <dt>"Owner"</dt>
+            <dd><bdi>(&detail.owner)</bdi></dd>
+            <dt>"Your role"</dt>
+            <dd>role_badge(role: workspace.role)</dd>
+            <dt>"Created"</dt>
+            <dd>utc_time(at: &detail.created_at, date_only: true)</dd>
+            if default {
+                <dt>"Default"</dt>
+                <dd>"Made with your account, and deleted only with it."</dd>
+            }
+        </dl>
+    })
+}
