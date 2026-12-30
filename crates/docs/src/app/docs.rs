@@ -1,4 +1,4 @@
-//! The terminal and server guides.
+//! The guides: the terminal app's first, then the optional server's.
 //! Navigation, the sitemap and the text editions all use `PAGES`.
 
 pub mod article;
@@ -18,8 +18,9 @@ use topcoat::{
 use crate::{
     components::{
         ARROW_RIGHT_LEFT, BOOK, BOT, BUILDING, CHECK, CHEVRON_DOWN, CLAUDE, COPY, DOCS_IDLE,
-        DOCS_MENU, DOCS_ROW, EXTERNAL_LINK, FILE_CODE, FILE_DIFF, FILE_TEXT, GEMINI, HISTORY, LINK,
-        LOG_IN, MONITOR, OPENAI, PLUG, SERVER, TERMINAL, USER, USERS, docs_shell,
+        DOCS_MENU, DOCS_ROW, EXTERNAL_LINK, EYE, FILE_CODE, FILE_DIFF, FILE_TEXT, FOLDER_CLOCK,
+        GEMINI, HARD_DRIVE, HISTORY, LINK, LOG_IN, MONITOR, OPENAI, PACKAGE_PLUS, PLUG, SERVER,
+        SHIELD_CHECK, SQUARE_TERMINAL, STICKY_NOTE, TERMINAL, USER, USERS, docs_shell,
     },
     links,
 };
@@ -75,20 +76,25 @@ pub async fn export(cx: &Cx) -> Result<String> {
     corpus::page_text(cx, page, format).await
 }
 
-/// The same sections appear in the sidebar and on the overview.
+/// The same sections appear in the sidebar and on the overview. The
+/// terminal app's come first: the server is optional, so its guides are last.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
-    Terminal,
-    Workspace,
+    Start,
+    Thread,
+    Reference,
     Server,
 }
 
 impl Group {
+    const ALL: [Self; 4] = [Self::Start, Self::Thread, Self::Reference, Self::Server];
+
     fn heading(self) -> &'static str {
         match self {
-            Self::Terminal => "Terminal",
-            Self::Workspace => "Workspaces",
-            Self::Server => "Connecting and hosting",
+            Self::Start => "Get started",
+            Self::Thread => "In a thread",
+            Self::Reference => "Reference",
+            Self::Server => "Telmoni Server",
         }
     }
 }
@@ -118,9 +124,9 @@ const OVERVIEW: DocPage = DocPage {
     slug: "",
     render: overview,
     icon: BOOK,
-    group: Group::Terminal,
+    group: Group::Start,
     title: "Overview",
-    summary: "Start a local thread, hand work between coding agents and learn when to use a server.",
+    summary: "Run your coding agents in one terminal thread: start one, hand work over, review and undo. The server is optional.",
 };
 
 pub const PAGES: &[DocPage] = &[
@@ -129,39 +135,97 @@ pub const PAGES: &[DocPage] = &[
         slug: "quickstart",
         render: article::quickstart,
         icon: TERMINAL,
-        group: Group::Terminal,
+        group: Group::Start,
         title: "Your first thread",
-        summary: "Build Telmoni, add an ACP agent and start a chat in your terminal.",
+        summary: "Build Telmoni, add an ACP agent and start a thread in your terminal.",
+    },
+    DocPage {
+        slug: "add-agents",
+        render: article::add_agents,
+        icon: PACKAGE_PLUS,
+        group: Group::Start,
+        title: "Add agents",
+        summary: "Install agents from the ACP Registry, add ones you already have and check their sign-in, models and modes.",
+    },
+    // In a thread: as one task meets them, from its first message to its
+    // review and to reopening the thread.
+    DocPage {
+        slug: "permissions",
+        render: article::permissions,
+        icon: SHIELD_CHECK,
+        group: Group::Thread,
+        title: "Messages and permissions",
+        summary: "What a turn shows, answering permission questions, destructive commands, stopping a turn and work left running.",
     },
     DocPage {
         slug: "hand-offs",
         render: article::hand_offs,
         icon: ARROW_RIGHT_LEFT,
-        group: Group::Terminal,
+        group: Group::Thread,
         title: "Agent hand-offs",
-        summary: "Preview context, switch agents and check whether a message arrived.",
+        summary: "Name who works next, preview what that agent receives and check whether a message arrived.",
+    },
+    DocPage {
+        slug: "notes",
+        render: article::notes,
+        icon: STICKY_NOTE,
+        group: Group::Thread,
+        title: "Notes and context",
+        summary: "Keep decisions for the next agent, pin a message and keep one from an agent.",
     },
     DocPage {
         slug: "changes",
         render: article::changes,
         icon: FILE_DIFF,
-        group: Group::Terminal,
+        group: Group::Thread,
         title: "Changes and undo",
-        summary: "Inspect a diff, undo or redo a turn and reopen a saved thread.",
+        summary: "Inspect a diff, undo or redo a turn and see what snapshots cover.",
+    },
+    DocPage {
+        slug: "reviewers",
+        render: article::reviewers,
+        icon: EYE,
+        group: Group::Thread,
+        title: "Reviewers",
+        summary: "Hold an agent to the mode its provider enforces as read-only while it reviews.",
+    },
+    DocPage {
+        slug: "threads",
+        render: article::threads,
+        icon: FOLDER_CLOCK,
+        group: Group::Thread,
+        title: "Saved threads",
+        summary: "Reopen a saved thread, search every thread and delete one.",
+    },
+    DocPage {
+        slug: "reference",
+        render: article::reference,
+        icon: SQUARE_TERMINAL,
+        group: Group::Reference,
+        title: "Commands and scripts",
+        summary: "Every telmoni command and thread command, exit codes, piped input and environment variables.",
+    },
+    DocPage {
+        slug: "local-data",
+        render: article::local_data,
+        icon: HARD_DRIVE,
+        group: Group::Reference,
+        title: "Local data and privacy",
+        summary: "Where threads, snapshots and settings are kept, what an agent receives and what leaves your computer.",
     },
     DocPage {
         slug: "server",
         render: article::server,
         icon: MONITOR,
-        group: Group::Workspace,
-        title: "CLI and server",
-        summary: "Connect to a server, select a workspace and see what stays local.",
+        group: Group::Server,
+        title: "Connect to a server",
+        summary: "Connect to the optional server, select a workspace and see what stays local.",
     },
     DocPage {
         slug: "sign-in",
         render: article::sign_in,
         icon: LOG_IN,
-        group: Group::Workspace,
+        group: Group::Server,
         title: "Signing in",
         summary: "Sign-in through your identity provider, sign-up, and signing out.",
     },
@@ -169,7 +233,7 @@ pub const PAGES: &[DocPage] = &[
         slug: "workspaces",
         render: article::workspaces,
         icon: BUILDING,
-        group: Group::Workspace,
+        group: Group::Server,
         title: "Workspaces",
         summary: "Your default workspace, creating another, its name, the one a sign-in opens in, API keys, devices, limits, and deleting one.",
     },
@@ -177,7 +241,7 @@ pub const PAGES: &[DocPage] = &[
         slug: "members",
         render: article::members,
         icon: USERS,
-        group: Group::Workspace,
+        group: Group::Server,
         title: "Members and roles",
         summary: "Owner, admin and member; invitations by link or email; changing roles and leaving.",
     },
@@ -185,7 +249,7 @@ pub const PAGES: &[DocPage] = &[
         slug: "audit-log",
         render: article::audit_log,
         icon: HISTORY,
-        group: Group::Workspace,
+        group: Group::Server,
         title: "Audit log",
         summary: "What is recorded, who can read it, and exporting it.",
     },
@@ -193,7 +257,7 @@ pub const PAGES: &[DocPage] = &[
         slug: "account",
         render: article::account,
         icon: USER,
-        group: Group::Workspace,
+        group: Group::Server,
         title: "Your account",
         summary: "Your name, sessions, preferences, keyboard shortcuts, and deleting your account.",
     },
@@ -201,7 +265,7 @@ pub const PAGES: &[DocPage] = &[
         slug: "assistant",
         render: article::assistant,
         icon: BOT,
-        group: Group::Workspace,
+        group: Group::Server,
         title: "Assistant",
         summary: "Answers from the guides, their sources, private conversations and background responses.",
     },
@@ -421,13 +485,17 @@ pub async fn index(cx: &Cx) -> Result<impl View> {
 fn overview(cx: &Cx) -> BoxView<'_> {
     view! {
         <p>
-            "Telmoni gives your coding agents one thread in the terminal. Ask one to plan a change, another to implement it and a third to review the diff. You choose who works next. You can start with one agent and no Telmoni account."
+            "Telmoni gives your coding agents one thread in the terminal. Ask one to plan a change, another to implement it and a third to review the diff. You choose who works next. Telmoni runs on your computer: you can start with one agent, and you need no Telmoni account or server."
         </p>
-        <h2>"Start on your computer"</h2>
+        <h2>"Start in your terminal"</h2>
         <ol>
             <li>
                 <a href=(links::doc(cx, "quickstart"))>"Start your first thread"</a>
                 " with an agent you already use or install one from the ACP Registry."
+            </li>
+            <li>
+                <a href=(links::doc(cx, "add-agents"))>"Add more agents"</a>
+                " from the registry or from your computer, so there is someone to hand work to."
             </li>
             <li>
                 <a href=(links::doc(cx, "hand-offs"))>"Preview a hand-off"</a>
@@ -435,38 +503,48 @@ fn overview(cx: &Cx) -> BoxView<'_> {
             </li>
             <li>
                 <a href=(links::doc(cx, "changes"))>"Check what changed"</a>
-                ", undo a turn or come back to the thread later."
+                " and undo a turn you did not want."
             </li>
         </ol>
-        <h2>"Use a workspace on a server"</h2>
+        <h2>"Work in a thread"</h2>
+        <ul>
+            <li>
+                <a href=(links::doc(cx, "permissions"))>
+                    "Answer permission questions"
+                </a>
+                ", stop a turn and deal with work an agent leaves running."
+            </li>
+            <li>
+                <a href=(links::doc(cx, "notes"))>"Keep notes"</a>
+                " so a decision reaches the next agent, pin a message or keep one from an agent."
+            </li>
+            <li>
+                <a href=(links::doc(cx, "reviewers"))>"Ask for a review"</a>
+                " in the mode the agent's provider enforces as read-only."
+            </li>
+            <li>
+                <a href=(links::doc(cx, "threads"))>"Reopen, search or delete"</a>
+                " a saved thread."
+            </li>
+            <li>
+                <a href=(links::doc(cx, "reference"))>"Look up a command"</a>
+                ", an exit code or how to pipe messages in from a script."
+            </li>
+            <li>
+                <a href=(links::doc(cx, "local-data"))>
+                    "See what stays on your computer"
+                </a>
+                " and what an agent receives."
+            </li>
+        </ul>
+        <h2>"The server is optional"</h2>
         <p>
-            "The optional "
+            "Everything above works without one. The optional "
             <a href=(links::doc(cx, "server"))>"Telmoni server"</a>
-            " manages workspaces, people and access. Signing in leaves your terminal threads on your computer. Thread sync and sharing are planned."
-        </p>
-        <ol>
-            <li>
-                <a href=(links::doc(cx, "sign-in"))>"Sign in"</a>
-                ". Your workspace's dashboard opens. To run a local instance with demo accounts, see "
-                <a href=(links::doc(cx, "self-hosting"))>"Self-hosting"</a>
-                "."
-            </li>
-            <li>
-                "Invite someone under Manage → Members and choose their "
-                <a href=(links::doc(cx, "members"))>"role"</a>
-                "."
-            </li>
-            <li>
-                "Issue a key under Manage → API keys and send the first request it shows. See the "
-                <a href=(links::doc(cx, "connect"))>"API"</a>
-                "."
-            </li>
-            <li>
-                "If your server includes audit access, owners and admins can see the invitation and key issuance under Manage → Audit log."
-            </li>
-        </ol>
-        <p>
-            "You can read downloaded guides offline. With the website enabled, a local server also serves its bundled guides without internet access. Reading and updating workspace data requires a connection to the server. Sign-in and the assistant need their configured providers."
+            " manages workspaces, people and access in a browser console. Signing in leaves your terminal threads on your computer. Thread sync and sharing are planned."
+            " To run a server yourself, see "
+            <a href=(links::doc(cx, "self-hosting"))>"Self-hosting"</a>
+            "."
         </p>
         <h2>"Using these guides"</h2>
         <p>
@@ -476,7 +554,7 @@ fn overview(cx: &Cx) -> BoxView<'_> {
         </p>
         <h2>"Every page"</h2>
         #[key(group.heading())]
-        for group in [Group::Terminal, Group::Workspace, Group::Server] {
+        for group in Group::ALL {
             <h3>(group.heading())</h3>
             <ul>
                 #[key(page.slug)]

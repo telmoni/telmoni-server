@@ -65,13 +65,15 @@ pub(super) fn quickstart(cx: &Cx) -> BoxView<'_> {
             <code>"telmoni agent registry\ntelmoni agent install codex-acp"</code>
         </pre>
         <p>
-            "Review the source, version and launch settings. Type "
+            "Review the version, source, license and launch settings. Type "
             <code>"yes"</code>
             " to download that agent. Run "
             <code>"telmoni agent list"</code>
-            " to start the agents you added and see their models, modes and sign-in guidance. If prompted, sign in through the agent's own program."
+            " to start the agents you added and see their models, modes and sign-in guidance. If prompted, sign in through the agent's own program. "
+            <a href=(links::doc(cx, "add-agents"))>"Add agents"</a>
+            " covers custom commands and protocol versions."
         </p>
-        <h2>"Start a chat"</h2>
+        <h2>"Start a thread"</h2>
         <p>
             "In your terminal, change to the folder you want the agent to work in. Use a Git working tree if you want to inspect and undo file changes."
         </p>
@@ -85,20 +87,209 @@ pub(super) fn quickstart(cx: &Cx) -> BoxView<'_> {
             <code>"How do I run the tests here? Explain without running them."</code>
         </pre>
         <p>
-            "When an agent asks permission, read the proposed command or change and enter the number of your choice. Press Ctrl-C to stop a turn. Type "
+            "When an agent "
+            <a href=(links::doc(cx, "permissions"))>"asks permission"</a>
+            ", read the proposed command or change and follow the prompt. Some actions require you to type yes in full. On Unix, Ctrl-C stops a turn. Type "
             <code>"/help"</code>
             " for commands or "
             <code>"/quit"</code>
-            " to end the chat."
+            " to end the thread."
         </p>
         <p>
             "Next, "
             <a href=(links::doc(cx, "hand-offs"))>"hand work to another agent"</a>
             " or learn how to "
-            <a href=(links::doc(cx, "changes"))>
-                "inspect changes and reopen the thread"
-            </a>
+            <a href=(links::doc(cx, "changes"))>"inspect changes and undo a turn"</a>
             "."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn add_agents(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "Telmoni runs no model itself. It starts coding agents that speak the Agent Client Protocol (ACP), and each agent uses its own sign-in and usage limits. Add an agent once and every thread can use it."
+        </p>
+        <h2>"Install from the ACP Registry"</h2>
+        <pre>
+            <code>"telmoni agent registry\ntelmoni agent install claude-acp"</code>
+        </pre>
+        <p>
+            "The first command lists the registry's agents for your computer and how each one installs: as a binary, with npm or with uv. The second installs one by its ID and adds it to your list. Telmoni reads the current registry for each new install, so a new entry works without updating Telmoni."
+        </p>
+        <p>
+            "Before it downloads the agent, Telmoni shows the version, source, license and launch settings. Type "
+            <code>"yes"</code>
+            " to go ahead. A blank answer cancels. Telmoni checks a binary's SHA-256 before unpacking it. For a package, it installs the listed version with npm, with install scripts disabled, or with uv, from wheels only."
+        </p>
+        <p>
+            "The listing also names the agents Telmoni does not install on your computer and why, such as no build for your platform or no checksum to check one by. Install one of those yourself, then add it as described next."
+        </p>
+        <h2>"Use an agent you already have"</h2>
+        <pre><code>"telmoni agent scan\ntelmoni agent add codex-acp"</code></pre>
+        <p>
+            "The scan works offline and starts no agents. It checks Telmoni's own installs, the programs on your PATH and ACP editors that keep agents in their application data folder. Add an agent by the ID the scan printed."
+        </p>
+        <p>
+            "A matching name alone cannot confirm that a program speaks ACP. "
+            <code>"telmoni agent list"</code>
+            " starts the agents you added and asks them."
+        </p>
+        <h2>"Add any other ACP agent"</h2>
+        <p>
+            "Choose an ID of 1 to 250 lowercase ASCII letters, digits or hyphens, starting with a letter or digit. Give the program's absolute path and, after "
+            <code>"--"</code>
+            ", the arguments that start it speaking ACP."
+        </p>
+        <pre>
+            <code>
+                "telmoni agent add my-agent --command /usr/local/bin/my-agent -- acp"
+            </code>
+        </pre>
+        <p>
+            "Where one ID could start several programs, a custom command comes first, then Telmoni's registry install, then your PATH, then an ACP editor."
+        </p>
+        <h2>"Check sign-in, models and modes"</h2>
+        <pre><code>"telmoni agent list"</code></pre>
+        <p>
+            "The list starts each agent you added and shows its version, whether it is signed in, its models and modes, and what it supports over ACP. The check opens no session and sends no prompt. Some agents offer models and modes only once a thread starts. The list says so, and "
+            <code>"/model"</code>
+            " and "
+            <code>"/mode"</code>
+            " show the choices in the thread."
+        </p>
+        <p>
+            "Sign in with each agent's own program. For an agent that is signed out, the list shows the ways to sign in that the agent describes. Telmoni never runs that text."
+        </p>
+        <p>
+            <code>"telmoni agent list --json"</code>
+            " prints the same for programs to read. It leaves out an agent's error messages, because they can identify your account."
+        </p>
+        <h2>"Choose a protocol version"</h2>
+        <p>
+            "Telmoni offers ACP v1 by default. To offer the ACP v2 preview as well, set "
+            <code>"TELMONI_ACP_V2=1"</code>
+            ". This applies to agents set to auto and allows v1 on the same connection. Agents on v1 and v2 can share a thread. To hold one agent to one version, whatever the others use:"
+        </p>
+        <pre>
+            <code>
+                "telmoni agent protocol codex-acp v2\ntelmoni agent protocol codex-acp auto"
+            </code>
+        </pre>
+        <p>
+            "With "
+            <code>"v1"</code>
+            " or "
+            <code>"v2"</code>
+            ", Telmoni offers that agent nothing else. This overrides the environment setting. If the agent cannot agree on that version, Telmoni explains why it cannot open a session. "
+            <code>"auto"</code>
+            " lets the two agree on a version again."
+        </p>
+        <h2>"Remove an agent"</h2>
+        <p>
+            <code>"telmoni agent remove ID"</code>
+            " takes the agent off your list and leaves its files in place. You can add it again offline."
+        </p>
+        <p>
+            "Next, "
+            <a href=(links::doc(cx, "quickstart"))>"start a thread"</a>
+            " or set a review mode for an agent you want as a "
+            <a href=(links::doc(cx, "reviewers"))>"reviewer"</a>
+            "."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn permissions(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "Type a message and press Enter. It goes to the agent that is working, in the folder where you started the thread. Each agent's provider handles sandboxing and what the agent may run. Telmoni shows what the agent reports and puts its permission questions to you."
+        </p>
+        <h2>"What a turn shows"</h2>
+        <p>
+            "You see the agent's replies, the commands it reports with the first 40 lines of output, and reported file changes. Files an agent only reads are not shown, and neither are its thinking and plans."
+        </p>
+        <p>
+            "A message you type during a turn waits until the turn ends. To avoid sending truncated text, Telmoni rejects typed lines of 4,095 bytes or more on Linux and 1,023 or more on macOS, before the newline. Put long text in a file and ask the agent to read it."
+        </p>
+        <p>
+            "Telmoni's own questions and notes are bold, and so is the line that names a command or tool. An agent's words never are, so they cannot pass for Telmoni's. With "
+            <code>"NO_COLOR"</code>
+            " set to a nonempty value, nothing is bold."
+        </p>
+        <h2>"Answer a permission question"</h2>
+        <p>
+            "When an agent asks permission, you see everything it told Telmoni it would do: the whole command, or each file and the change to it, whether that replaces a file you have, and the tool it would use. Type the number of your answer for an ordinary request. When there is a single option to allow or refuse once, you can choose it with "
+            <code>"yes"</code>
+            " or "
+            <code>"no"</code>
+            "."
+        </p>
+        <p>
+            "If the agent changes what it is asking for before you answer, you are asked again. If it stops waiting, your answer is sent to no one. While a question waits, whatever else arrives is held back and shown after your answer."
+        </p>
+        <h2>"Commands that can destroy work"</h2>
+        <p>
+            "Some commands can destroy work: "
+            <code>"rm"</code>
+            ", "
+            <code>"git reset --hard"</code>
+            ", a database's "
+            <code>"DROP"</code>
+            ", "
+            <code>"terraform destroy"</code>
+            " and others like them, also inside another command. The question for one of those says so, and names the agent and the folder. Only "
+            <code>"yes"</code>
+            " typed in full allows it. If there are several ways to approve, add the number shown for your choice, as in "
+            <code>"yes 2"</code>
+            ". Telmoni hides lasting approval when the agent offers a one-time option. Check the warning carefully. If lasting approval is the only option, yes allows future uses too. Deleting a file with an agent's own tool counts too."
+        </p>
+        <p>
+            "An agent decides for itself what it asks about. A destructive command that ran without a question is marked below the command. Telmoni knows the common ones, not all of them."
+        </p>
+        <h2>"Stop a turn"</h2>
+        <p>
+            "Type "
+            <code>"/stop"</code>
+            " to stop the turn. On Unix, Ctrl-C stops the turn and a second Ctrl-C ends the thread. "
+            <code>"/quit"</code>
+            " ends it too, and asks first while a turn is going. On Unix, Telmoni also stops the agents and their process groups when the thread ends, even if the thread was killed. Programs that detached themselves from their agent are found only on Linux."
+        </p>
+        <h2>"Work left running"</h2>
+        <p>
+            "An agent can leave a command running when its turn ends. Telmoni lists what an agent reports, and on Linux looks for such commands itself. A command that finishes later is shown then, marked as done in the background. A permission an agent asks for between turns is refused."
+        </p>
+        <p>
+            "Work left running can still change files. So a message to another agent, a review and "
+            <code>"/undo"</code>
+            " wait for it. Between turns, "
+            <code>"/stop"</code>
+            " stops that work and restarts the agent. "
+            <code>"/keep"</code>
+            " lets work continue alongside later messages. A reviewer still has to finish its own earlier work."
+        </p>
+        <h2>"One agent at a time in a folder"</h2>
+        <p>
+            "Telmoni queues turns from different threads that would write in the same folder or in folders above or below it. Your message waits, and you see which thread it waits for. On Unix, Ctrl-C stops waiting. Whoever asked first goes first. "
+            <a href=(links::doc(cx, "reviewers"))>"Reviewers"</a>
+            " in a confirmed review mode can share the folder. Telmoni warns if it cannot lock the folder. It cannot prevent work that an agent starts between turns while another thread holds the folder, or edits outside Telmoni."
+        </p>
+        <h2>"Models, modes and usage"</h2>
+        <p>
+            <code>"/model"</code>
+            " lists every agent's models, and "
+            <code>"/model 3"</code>
+            " picks the working agent's third numbered model. "
+            <code>"/mode"</code>
+            " lists the working agent's modes, and "
+            <code>"/mode 2"</code>
+            " picks the second. "
+            <code>"/usage"</code>
+            " shows reported token use since the thread started or reopened, remaining context and any reported usage limits and reset times. The "
+            <a href=(links::doc(cx, "reference"))>"command reference"</a>
+            " lists the rest."
         </p>
     }
     .boxed()
@@ -107,12 +298,12 @@ pub(super) fn quickstart(cx: &Cx) -> BoxView<'_> {
 pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
     view! {
         <p>
-            "A thread keeps the conversation together as you switch agents. Each message goes to the current agent until you name another. You can come back to an earlier agent without pasting in the intervening replies."
+            "A thread keeps the conversation together as you switch agents. Each message goes to the agent that is working until you name another. You can come back to an earlier agent without pasting in what the others said."
         </p>
         <h2>"Plan a CSV export"</h2>
         <p>
             "For this example, "
-            <a href=(links::doc(cx, "quickstart"))>"add and sign in to the agents"</a>
+            <a href=(links::doc(cx, "add-agents"))>"add and sign in to the agents"</a>
             " with IDs "
             <code>"claude-acp"</code>
             ", "
@@ -130,52 +321,253 @@ pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
                 "Plan a CSV export. Keep the usual output unchanged.\nUse account_id, name and email in that order."
             </code>
         </pre>
-        <h2>"See what Codex will receive"</h2>
+        <h2>"Name who works next"</h2>
         <p>
-            "In the chat, use the agent ID without its "
+            "Begin a message with "
+            <code>"@"</code>
+            " and an agent to hand it the thread. The first line below previews what Codex would receive. The second hands over the task."
+        </p>
+        <pre><code>"/brief codex\n@codex Implement the agreed plan."</code></pre>
+        <p>
+            "Later messages stay with Codex until you name another agent. Name an agent by its ID without the "
             <code>"-acp"</code>
-            " suffix. The first line previews the context. The second asks to hand over the task."
+            " suffix, by a known alias such as "
+            <code>"@agy"</code>
+            " where "
+            <code>"agy"</code>
+            " starts Antigravity, or by one of its models, as in "
+            <code>"@codex/MODEL"</code>
+            ". "
+            <code>"/codex Implement the agreed plan."</code>
+            " does the same as the second line above. One message goes to one agent."
         </p>
-        <pre><code>"/brief codex\n/codex Implement the agreed plan."</code></pre>
         <p>
-            "The first time an agent joins, Telmoni shows the context and waits for your answer. Check the task, quoted replies, file changes and any undo operations. Type "
+            "An "
+            <code>"@"</code>
+            " can name a file too, so Telmoni says which agent or file each one names before it sends anything. If your message begins with one that names neither, Telmoni asks before sending it interactively and rejects it in piped input."
+        </p>
+        <h2>"Check what the next agent receives"</h2>
+        <p>
+            "When an ordinary message moves the thread to an agent that needs context, Telmoni shows what that agent would be sent to catch up, and nothing is sent until you type "
             <code>"yes"</code>
-            " to send it or "
+            ". Type "
             <code>"no"</code>
-            " to decline. Returning agents get what they missed with your next message. Use "
-            <code>"/brief"</code>
-            " with their name to check first."
+            " to decline, or "
+            <code>"edit"</code>
+            " to change the catch-up. Save the file Telmoni names and answer yes to preview the changes, then confirm to send them. Editing does not change the thread copy the agent can read. Use "
+            <a href=(links::doc(cx, "notes"))>"/exclude"</a>
+            " to omit a message from both. Returning agents get what they missed in a catch-up that can include the following."
+        </p>
+        <ul>
+            <li>
+                "What the thread "
+                <a href=(links::doc(cx, "notes"))>"keeps as notes"</a>
+                " and, for a new agent, the original task when available."
+            </li>
+            <li>
+                "What was said since that agent's last turn. A long gap can leave messages out. A shortened answer keeps its beginning and end, up to 16 lines selected by English keywords and parts of any lists or blocks they introduce."
+            </li>
+            <li>
+                "What changed in the files, including edits you made by hand, and which turns you undid."
+            </li>
+            <li>
+                "Where to read a copy of the thread filtered for that agent, if available."
+            </li>
+        </ul>
+        <p>
+            "Other agents' answers are quoted, so none can pass for your words. Where an agent says how much context it has left, you see that beside the question. An ordinary follow-up in the same trusted session needs no confirmation of the catch-up. Here, what it missed, such as a file you edited, goes with your message."
         </p>
         <p>
-            "Agents can send code and messages to their providers. The hand-off can include the path to the local chat record. Even when Telmoni excludes a file from snapshots, an agent's quoted reply may contain its name or contents. Check for sensitive information before sending."
+            "Agents can send code and messages to their providers. The list of file changes omits files Telmoni "
+            <a href=(links::doc(cx, "changes"))>"keeps out of snapshots"</a>
+            ", though messages and notes can still name them. Check for sensitive information before sending."
         </p>
         <h2>"Review and return"</h2>
         <p>
-            "After Codex finishes, inspect the changes and ask Antigravity for a review. A request to review does not enforce read-only access. Check any requests for permission."
+            "After Codex finishes, inspect the changes and ask Antigravity for a review."
         </p>
         <pre>
-            <code>"/changes\n/antigravity Review the diff against the plan."</code>
+            <code>"/changes\n@antigravity Review the diff against the plan."</code>
         </pre>
-        <p>"When the review arrives, send the work back to Codex."</p>
+        <p>
+            "The equivalent slash command is "
+            <code>"/antigravity Review the diff against the plan."</code>
+            " If offered a review mode, you can accept it or continue with normal permissions. To require the mode its provider enforces as read-only, make the agent a "
+            <a href=(links::doc(cx, "reviewers"))>"reviewer"</a>
+            ". When the review arrives, send the work back to Codex. It receives the findings without you quoting them."
+        </p>
         <pre>
-            <code>"/codex Address the review findings and add a regression test."</code>
+            <code>"@codex Address the review findings and add a regression test."</code>
         </pre>
+        <p>"Then come back to the agent that made the plan."</p>
+        <pre><code>"@claude Which findings still need work?"</code></pre>
+        <p>
+            "Claude Code has not worked since the plan. Telmoni shows what it would be sent to catch up: what Codex and Antigravity said since, what changed in the files and what the thread keeps as notes. Type "
+            <code>"yes"</code>
+            ", and Claude Code answers from that. You paste nothing in."
+        </p>
+        <h2>"An agent's own commands"</h2>
+        <p>
+            "A slash command that belongs to the working agent goes to that agent. To send one to another agent, or one that shares its name with a Telmoni command, address the agent first: "
+            <code>"/claude /help topic"</code>
+            " sends "
+            <code>"/help topic"</code>
+            " to Claude Code. An agent's own command goes alone. What that agent missed goes with your next message, and you see it first."
+        </p>
+        <h2>"When an agent reaches its limit"</h2>
+        <p>
+            "If Telmoni recognizes that a usage limit blocked an ordinary message in an interactive thread and another agent is available, it offers to hand the message over. Nothing moves until you pick one."
+        </p>
         <h2>"Check a hand-off"</h2>
         <p>
             "Use "
             <code>"/handoff"</code>
-            " to check the last delivery. If it was interrupted, "
+            " to see the last hand-off and whether it was received. If a hand-off was interrupted and delivery is uncertain, "
             <code>"/retry"</code>
-            " shows it again and asks before resending. Check the files first if the agent might already have started."
+            " shows the message again and sends it once you say yes. Check the files first if the agent might already have started."
         </p>
         <p>
-            "Use "
-            <code>"/model"</code>
-            " to see available models, "
+            "An agent can lose its session, for example when a program it runs on crashes. Telmoni then opens another session with it, on the model and mode it starts with, and says so. Send your message again: you see what the agent would be sent to catch up first."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn notes(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "A long thread settles things along the way. A note keeps what was decided for whoever works next, a pin tells every agent a message in full, and an exclusion keeps a message from an agent. All three name messages by number."
+        </p>
+        <h2>"Find a message by its number"</h2>
+        <p>
+            "Every message in a thread has a number. "
+            <code>"/thread"</code>
+            " lists the last 20 messages, "
+            <code>"/thread all"</code>
+            " lists every one and "
+            <code>"/thread 4"</code>
+            " shows message 4 whole."
+        </p>
+        <h2>"Keep a decision"</h2>
+        <pre>
+            <code>"/note decision: The columns are account_id, name and email"</code>
+        </pre>
+        <p>
+            "This keeps a decision for whoever works next. "
+            <code>"objective"</code>
+            ", "
+            <code>"constraint"</code>
+            ", "
+            <code>"rejected"</code>
+            ", "
+            <code>"question"</code>
+            " and "
+            <code>"todo"</code>
+            " work the same way. Put the reason in the same line, and it is kept too. "
+            <code>"/note"</code>
+            " alone lists what the thread keeps."
+        </p>
+        <p>
+            "Each note has a number. "
+            <code>"/note 3: TEXT"</code>
+            " corrects the third, and "
+            <code>"/note 3 done"</code>
+            " or "
+            <code>"/note 3 drop"</code>
+            " marks it. Telmoni can link the note to the latest exchange unless it was excluded. You can also name a source message at the end, as in "
+            <code>"(#2)"</code>
+            ". Agents are told what stands, which message it came from and what a correction replaced, so an old decision does not come back."
+        </p>
+        <h2>"What agents propose"</h2>
+        <p>
+            "When an agent begins a line with "
+            <code>"Decision:"</code>
+            ", "
+            <code>"Rejected:"</code>
+            ", "
+            <code>"Open question:"</code>
+            ", "
+            <code>"To do:"</code>
+            " or "
+            <code>"Done:"</code>
+            ", Telmoni keeps that as the agent's word, up to 12 proposals of up to 500 characters each from one message, and tells the other agents it is only proposed. "
+            <code>"/note 3 keep"</code>
+            " makes it yours, and so does saying the same yourself. An agent cannot change or drop what you keep. If one says that your to-do is done, the others are told so, and the to-do stands until you mark it yourself."
+        </p>
+        <h2>"Pin a message"</h2>
+        <p>
+            <code>"/pin 4"</code>
+            " tells every agent message 4 in full, up to 16,000 characters, where a hand-off would otherwise shorten it. "
+            <code>"/pin TEXT"</code>
+            " pins an instruction of your own. "
+            <code>"/unpin 4"</code>
+            " takes a pin off."
+        </p>
+        <h2>"Keep a message from an agent"</h2>
+        <pre><code>"/exclude 4 @codex"</code></pre>
+        <p>
+            "This omits message 4 and its notes from that agent's catch-up and copy of the thread, including after a retry or reopen. Without a name, it applies to every agent. Check the message itself before approving a retry. Telmoni resends it as shown. "
+            <code>"/include 4 @codex"</code>
+            " lets the agent have it again."
+        </p>
+        <p>
+            "Telmoni warns you if an agent already has the message in its session, since that cannot be taken back. That agent gets a new session the next time it starts. If the thread's record is damaged where an exclusion may have been, Telmoni says so and keeps everything before that from every agent until you include it."
+        </p>
+        <p>
+            "An exclusion is not a lock. Agents run as you, and one that goes looking can read any file you can. See "
+            <a href=(links::doc(cx, "local-data"))>"Local data and privacy"</a>
+            "."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn reviewers(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "A reviewer is an agent that Telmoni holds to one mode while it reviews: the mode its provider enforces as read-only. The provider handles sandboxing and decides what each mode allows. Telmoni selects the mode, checks that it is active and sends nothing without it."
+        </p>
+        <h2>"Set an agent's review mode"</h2>
+        <p>
+            "In a thread, "
             <code>"/mode"</code>
-            " for the current agent's modes and "
-            <code>"/usage"</code>
-            " for usage the agents reported since you opened the chat."
+            " shows the working agent's mode IDs. A name such as Plan tells you nothing about write access, so check the provider's documentation for a mode that blocks writes by the agent, its commands and their child processes. If it has one, set that exact ID before you open the thread."
+        </p>
+        <pre><code>"telmoni agent review-mode antigravity-acp MODE"</code></pre>
+        <h2>"Ask for a review"</h2>
+        <pre>
+            <code>"/reviewer @antigravity Review the change against the plan."</code>
+        </pre>
+        <p>
+            "Telmoni sends nothing if the agent does not offer or confirm the configured mode. While an agent reviews, Telmoni declines its permission requests and asks it to stop if it leaves the mode. The requirement follows the reviewer across messages and reopened threads."
+        </p>
+        <p>
+            "A review waits for work an agent left running, since that could still change files. With "
+            <a href=(links::doc(cx, "changes"))>"snapshots"</a>
+            " available, Telmoni warns about file changes during a review. Snapshots cannot tell who made them. Outside a Git working tree, Telmoni says as the review begins that changes go unnoticed."
+        </p>
+        <h2>"End the requirement"</h2>
+        <p>
+            <code>"/reviewer"</code>
+            " alone shows who reviews. "
+            <code>"/reviewer off @antigravity"</code>
+            " ends the requirement and leaves the provider's mode as it is. Use "
+            <code>"/mode"</code>
+            " to change that. To remove the setting for future threads, run "
+            <code>"telmoni agent review-mode antigravity-acp --clear"</code>
+            "."
+        </p>
+        <h2>"Ordinary review requests"</h2>
+        <p>
+            "A message such as "
+            <code>"@antigravity Review the diff"</code>
+            " does not by itself require review mode. In an interactive thread, Telmoni offers the configured mode when you ask another agent this way. Use "
+            <code>"/reviewer"</code>
+            " whenever you require the provider's mode, including in scripts."
+        </p>
+        <h2>"What Telmoni cannot check"</h2>
+        <p>
+            "ACP lets Telmoni select a mode and see which one is active. It cannot verify that the provider enforces it. Blocking writes is the provider's part."
         </p>
     }
     .boxed()
@@ -184,24 +576,24 @@ pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
 pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
     view! {
         <p>
-            "A turn starts when you send an agent a message. Telmoni takes local file snapshots before and after the turn so you can inspect the difference."
+            "A turn starts when you send an agent a message. Telmoni takes local file snapshots before and after the turn so you can inspect the difference and put files back."
         </p>
         <h2>"Read the diff"</h2>
         <p>
             "Type "
             <code>"/changes"</code>
-            " in the chat to list files that changed during the last turn. Use a path from the list to see one diff."
+            " in the thread to list files that changed during the last turn. Use a path from the list to see one diff."
         </p>
         <pre><code>"/changes src/main.rs"</code></pre>
         <h2>"Undo a turn"</h2>
         <ul>
             <li>
                 <code>"/undo"</code>
-                " offers to restore files the agent reported changing. Review the list before confirming."
+                " offers to restore files the agent reported changing. Review the list before confirming. Run it again to go back one more turn."
             </li>
             <li>
                 <code>"/undo all"</code>
-                " also includes changes the agent did not report. A command, another chat or your own editor may have made them."
+                " also includes changes the agent did not report. A command, another thread or your own editor may have made them."
             </li>
             <li>
                 <code>"/redo"</code>
@@ -209,7 +601,12 @@ pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
             </li>
         </ul>
         <p>
-            "Telmoni leaves later edits alone and reports conflicts. It keeps your Git index, branches and commits intact. Undo only restores files. It cannot reverse a command's effects on a database or a remote service."
+            "Telmoni leaves later edits alone and reports conflicts. A file you changed since the turn stays as it is, and so does anything in a Git repository inside the folder. Your Git index, branches and commits stay intact. Undo only restores files. It cannot reverse a command's effects on a database or a remote service."
+        </p>
+        <p>
+            "An undo waits for "
+            <a href=(links::doc(cx, "permissions"))>"work an agent left running"</a>
+            ". If one is cut short, reopen the thread: Telmoni tidies up and says which files went back. Agents that join later are told what changed, including edits you made by hand, and which turns you undid."
         </p>
         <h2>"What gets saved"</h2>
         <p>
@@ -221,26 +618,621 @@ pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
             <code>"credentials.json"</code>
             " and "
             <code>".credentials.json"</code>
-            " stay out of snapshots. Telmoni cannot restore those files."
+            " stay out of snapshots. Telmoni cannot show or restore those files."
         </p>
-        <h2>"Come back later"</h2>
+        <p>
+            "Snapshots are kept with the thread on your computer, and Telmoni fetches nothing from your remote. To reopen a thread later or delete its snapshots, see "
+            <a href=(links::doc(cx, "threads"))>"Saved threads"</a>
+            "."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn threads(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "Telmoni saves each thread on your computer as it goes. Reopen one from the folder where it started, search every thread for something that was said, or delete one."
+        </p>
+        <h2>"Reopen a thread"</h2>
         <p>
             "Type "
             <code>"/quit"</code>
-            " to leave the chat. Run "
+            " to leave a thread. Run "
             <code>"telmoni resume"</code>
-            " from the same folder to list saved threads. Replace ID with the one you want."
+            " from the same folder to list its saved threads, newest first. Replace ID with the one you want."
         </p>
         <pre><code>"telmoni resume ID"</code></pre>
         <p>
-            "Your recent messages appear and undo is still available. The agent starts a fresh session. Check the context preview before sending your next message."
+            "Your recent messages appear and undo is still available. An agent that can reopen its own session goes on in it and is sent only what it missed. Another starts a fresh session with the model and mode it starts with, so your next message shows what it would be sent to catch up. Add "
+            <code>"--agent"</code>
+            " with an agent's ID to choose who works. Without it, the last agent that worked in the thread does."
         </p>
         <p>
-            "Telmoni stores chat records and snapshots under "
+            "A turn that was running when you ended the thread or closed its terminal is kept as far as it went. If a listed thread uses a newer record format, you need a compatible version to reopen or forget it. Use a version that supports any exclusions and reviewer requirements you set in the thread."
+        </p>
+        <h2>"Search every thread"</h2>
+        <pre><code>"telmoni search column order"</code></pre>
+        <p>
+            "This lists the messages that hold all of those words, in every folder, by thread, the newest thread first. It shows up to five messages from each thread and says how many more there are. Reopen a thread from its folder, then type "
+            <code>"/thread"</code>
+            " with a message's number to read it whole."
+        </p>
+        <h2>"Delete a thread"</h2>
+        <pre><code>"telmoni forget ID"</code></pre>
+        <p>
+            "This deletes the thread's local record and snapshots. Each agent manages its own session history separately. Telmoni keeps a thread that may hold the only copy of what was in one of your files, for example after an undo that did not put every file back. It then explains why, and how to delete the thread all the same."
+        </p>
+        <h2>"Where threads are kept"</h2>
+        <p>
+            "Telmoni stores thread records and snapshots under "
             <code>"~/.config/telmoni/chats/"</code>
-            " by default on Linux. Run "
+            " by default on Unix. Check the storage location and permissions for your system. "
+            <a href=(links::doc(cx, "local-data"))>"Local data and privacy"</a>
+            " lists everything Telmoni keeps."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "This page lists every command of the "
+            <code>"telmoni"</code>
+            " program and every command you can type in a thread. For the list your version has, run "
+            <code>"telmoni --help"</code>
+            " or type "
+            <code>"/help"</code>
+            " in a thread."
+        </p>
+        <h2>"Threads"</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>"Command"</th>
+                    <th>"What it does"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>"telmoni chat"</code></td>
+                    <td>
+                        "Start a thread in this folder with the first agent you added. "
+                        <code>"--agent ID"</code>
+                        " starts with another."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni resume"</code></td>
+                    <td>"List the threads saved in this folder, newest first."</td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni resume ID"</code></td>
+                    <td>
+                        "Reopen one. "
+                        <code>"--agent ID"</code>
+                        " chooses who works."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni search WORDS"</code></td>
+                    <td>
+                        "List up to five messages containing all those words per thread."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni forget ID"</code></td>
+                    <td>"Delete a thread's record and its snapshots of your files."</td>
+                </tr>
+            </tbody>
+        </table>
+        <h2>"Agents"</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>"Command"</th>
+                    <th>"What it does"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>"telmoni agent registry"</code></td>
+                    <td>
+                        "List the ACP Registry's agents and refresh which commands a scan recognizes."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent install ID"</code></td>
+                    <td>
+                        "Install an agent from the registry and add it to your list."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent scan"</code></td>
+                    <td>
+                        "Find agents on your PATH, in ACP editors and among Telmoni's installs, offline."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent add ID"</code></td>
+                    <td>
+                        "Add an agent a scan found. With "
+                        <code>"--command PATH -- ARGS"</code>
+                        ", add any ACP program under a name of your own."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent list"</code></td>
+                    <td>
+                        "Start the agents you added and show their sign-in, models, modes and capabilities. "
+                        <code>"--json"</code>
+                        " prints them for programs."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent protocol ID VERSION"</code></td>
+                    <td>
+                        "Hold an agent to ACP "
+                        <code>"v1"</code>
+                        " or "
+                        <code>"v2"</code>
+                        ", or let it agree on one with "
+                        <code>"auto"</code>
+                        "."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent review-mode ID MODE"</code></td>
+                    <td>
+                        "Set the provider mode a reviewer must be in. "
+                        <code>"--clear"</code>
+                        " in place of the mode removes it."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni agent remove ID"</code></td>
+                    <td>"Take an agent off your list. Its files stay."</td>
+                </tr>
+            </tbody>
+        </table>
+        <h2>"In a thread"</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>"Command"</th>
+                    <th>"What it does"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>
+                        <code>"@NAME MESSAGE"</code>
+                        ", "
+                        <code>"/NAME MESSAGE"</code>
+                    </td>
+                    <td>
+                        "Send a message to that agent or model, which works from then on."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"/brief NAME"</code></td>
+                    <td>"Preview what that agent would receive to catch up."</td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/handoff"</code>
+                        ", "
+                        <code>"/retry"</code>
+                    </td>
+                    <td>
+                        "Show the last hand-off and whether it arrived, or offer one that was interrupted again."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/model"</code>
+                        ", "
+                        <code>"/model NUMBER"</code>
+                    </td>
+                    <td>"List every agent's models, or pick one."</td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/mode"</code>
+                        ", "
+                        <code>"/mode NUMBER"</code>
+                    </td>
+                    <td>"List the working agent's modes, or pick one."</td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/thread"</code>
+                        ", "
+                        <code>"/thread all"</code>
+                        ", "
+                        <code>"/thread NUMBER"</code>
+                    </td>
+                    <td>
+                        "List the last messages by number, list every one, or show one whole."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/note"</code>
+                        ", "
+                        <code>"/note decision: TEXT"</code>
+                    </td>
+                    <td>
+                        "List what the thread keeps for whoever works next, or keep a decision. Also "
+                        <code>"objective"</code>
+                        ", "
+                        <code>"constraint"</code>
+                        ", "
+                        <code>"rejected"</code>
+                        ", "
+                        <code>"question"</code>
+                        " and "
+                        <code>"todo"</code>
+                        "."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/note NUMBER: TEXT"</code>
+                        ", "
+                        <code>"/note NUMBER done"</code>
+                    </td>
+                    <td>
+                        "Correct a note, or mark it "
+                        <code>"done"</code>
+                        ", "
+                        <code>"drop"</code>
+                        " or "
+                        <code>"keep"</code>
+                        "."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/pin NUMBER"</code>
+                        ", "
+                        <code>"/pin TEXT"</code>
+                        ", "
+                        <code>"/unpin NUMBER"</code>
+                    </td>
+                    <td>
+                        "Tell every agent that message in full, pin an instruction, or take a pin off."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/exclude NUMBER @NAME"</code>
+                        ", "
+                        <code>"/include NUMBER @NAME"</code>
+                    </td>
+                    <td>
+                        "Keep a message from that agent, or let it have the message again. Without a name, every agent."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/reviewer @NAME MESSAGE"</code>
+                        ", "
+                        <code>"/reviewer off @NAME"</code>
+                    </td>
+                    <td>
+                        "Ask for a review in the agent's configured review mode, or end that requirement."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/changes"</code>
+                        ", "
+                        <code>"/changes FILE"</code>
+                    </td>
+                    <td>"Show what the last turn changed, or how one file changed."</td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/undo"</code>
+                        ", "
+                        <code>"/undo all"</code>
+                        ", "
+                        <code>"/redo"</code>
+                    </td>
+                    <td>
+                        "Put back the files the last turn's agent said it changed, or every file that changed, or take the last undo back. Each asks first."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/stop"</code>
+                        ", "
+                        <code>"/keep"</code>
+                    </td>
+                    <td>
+                        "Stop the turn. Between turns, end what goes on in the background, or let it go on beside your next message."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"/usage"</code></td>
+                    <td>
+                        "Show what each agent said it used, and how much context it has left."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"/help"</code></td>
+                    <td>"Show the thread's commands and the terminal's keys."</td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"/quit"</code>
+                        ", "
+                        <code>"/exit"</code>
+                    </td>
+                    <td>"End the thread. Asks first while a turn is going."</td>
+                </tr>
+                <tr>
+                    <td><kbd>"Ctrl-C"</kbd></td>
+                    <td>"On Unix, stop the turn. Press it again to end the thread."</td>
+                </tr>
+                <tr>
+                    <td><kbd>"Ctrl-D"</kbd></td>
+                    <td>
+                        "Close input on an empty line. A turn that is going can finish."
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+        <p>
+            "If you add text to a command that takes none, Telmoni shows how to use it and sends nothing. The guides on "
+            <a href=(links::doc(cx, "hand-offs"))>"hand-offs"</a>
+            ", "
+            <a href=(links::doc(cx, "notes"))>"notes"</a>
+            ", "
+            <a href=(links::doc(cx, "reviewers"))>"reviewers"</a>
+            " and "
+            <a href=(links::doc(cx, "changes"))>"changes"</a>
+            " show these commands at work."
+        </p>
+        <h2>"In scripts"</h2>
+        <p>
+            "Results go to standard output. Prompts and errors go to standard error. The exit code is 0 on success, 2 for a mistyped command line rejected by the argument parser, 4 when you are signed out of a server or the session has ended, and 1 for anything else."
+        </p>
+        <p>
+            <code>"telmoni chat"</code>
+            " also takes its messages from a pipe, one per line. The line after a question is its answer, so a message that hands work to another agent is followed by "
+            <code>"yes"</code>
+            ". If nothing had to be asked, that "
+            <code>"yes"</code>
+            " is not sent to the agent. A permission is answered only by a line that comes after the agent asks for it."
+        </p>
+        <pre>
+            <code>
+                "printf '%s\\n' '@codex Run the tests and list the failures.' yes | telmoni chat"
+            </code>
+        </pre>
+        <p>
+            "If a line cannot reach the agent or model it names, Telmoni says so and drops follow-up messages to the current agent until you address an agent again. Local thread commands still work. When the input ends, the turn in hand finishes, and anything an agent still asks permission for is refused. "
+            <code>"telmoni agent list --json"</code>
+            " is for programs to read."
+        </p>
+        <h2>"Environment variables"</h2>
+        <table>
+            <thead>
+                <tr>
+                    <th>"Variable"</th>
+                    <th>"What it does"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>"TELMONI_CONFIG_DIR"</code></td>
+                    <td>
+                        "An absolute path where Telmoni keeps its settings, agents and threads, in place of "
+                        <code>"~/.config/telmoni"</code>
+                        "."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"TELMONI_ACP_V2"</code></td>
+                    <td>
+                        "A nonempty value other than "
+                        <code>"0"</code>
+                        " offers the ACP v2 preview to agents set to auto."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"NO_COLOR"</code></td>
+                    <td>"A nonempty value turns off bold text in a thread."</td>
+                </tr>
+                <tr>
+                    <td><code>"TELMONI_HOST"</code></td>
+                    <td>
+                        "A server address. An explicit "
+                        <code>"--host"</code>
+                        " overrides it. A positional address takes precedence over both. Without an override, login uses the hosted service and other server commands use your current sign-in."
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+        <h2>"Server commands"</h2>
+        <p>
+            "These use an optional Telmoni server and act as the person who signed in. "
+            <a href=(links::doc(cx, "server"))>"Connect to a server"</a>
+            " shows them in use."
+        </p>
+        <table>
+            <thead>
+                <tr>
+                    <th>"Command"</th>
+                    <th>"What it does"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>"telmoni login HOST"</code></td>
+                    <td>
+                        "Give your server address or omit HOST to use the default. Sign in through the browser or follow the displayed code instructions. "
+                        <code>"--device"</code>
+                        " shows a code to enter in a browser on another computer."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"telmoni whoami"</code>
+                        ", "
+                        <code>"telmoni logout"</code>
+                    </td>
+                    <td>
+                        "Show who is signed in and to which server, or end the session. Logout also accepts a server address."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni workspace list"</code></td>
+                    <td>"List your workspaces, the selected one starred."</td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni workspace new NAME"</code></td>
+                    <td>"Create a workspace and select it."</td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni workspace select ID"</code></td>
+                    <td>
+                        "Choose the workspace other commands act on, by its ID or its name. "
+                        <code>"telmoni workspace show"</code>
+                        " shows the choice."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"telmoni workspace delete ID"</code></td>
+                    <td>
+                        "Delete an additional workspace you own by ID or name. Select another workspace first. Type the name to confirm unless you passed "
+                        <code>"--force"</code>
+                        "."
+                    </td>
+                </tr>
+                <tr>
+                    <td>
+                        <code>"telmoni api-key list"</code>
+                        ", "
+                        <code>"telmoni api-key create"</code>
+                        ", "
+                        <code>"telmoni api-key revoke ID"</code>
+                    </td>
+                    <td>
+                        "List, issue or revoke the selected workspace's API keys. A new key's secret is printed once."
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    }
+    .boxed()
+}
+
+pub(super) fn local_data(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "Telmoni keeps your threads, file snapshots and settings on your computer. It runs no model and needs no account. This page says where everything is kept, what an agent receives and what leaves your computer."
+        </p>
+        <h2>"Where Telmoni keeps things"</h2>
+        <p>
+            "Everything is in "
+            <code>"~/.config/telmoni"</code>
+            ", or in "
+            <code>"$XDG_CONFIG_HOME/telmoni"</code>
+            " when XDG_CONFIG_HOME is absolute, or in "
+            <code>"%APPDATA%\\telmoni"</code>
+            " on Windows. Set "
+            <code>"TELMONI_CONFIG_DIR"</code>
+            " to an absolute path to keep it elsewhere."
+        </p>
+        <table>
+            <thead>
+                <tr>
+                    <th>"File"</th>
+                    <th>"What it holds"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td><code>"config.json"</code></td>
+                    <td>
+                        "The agents you added, and the ACP version and review mode you set for any of them."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"agents/"</code></td>
+                    <td>
+                        "Registry installs, their launch settings and the offline PATH cache for each platform."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"chats/"</code></td>
+                    <td>"Each thread's messages and snapshots."</td>
+                </tr>
+                <tr>
+                    <td><code>"shared/"</code></td>
+                    <td>
+                        "For each agent, the threads as that agent may read them. "
+                        <code>"telmoni forget ID"</code>
+                        " deletes a thread's copies here too."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"folders/"</code></td>
+                    <td>
+                        "Which thread works in which folder now, and which ones wait."
+                    </td>
+                </tr>
+                <tr>
+                    <td><code>"credentials.json"</code></td>
+                    <td>"Your sessions on servers."</td>
+                </tr>
+            </tbody>
+        </table>
+        <p>
+            "On Unix, Telmoni creates thread records and the credentials file with owner-only permissions. On Windows, check who has access to the folder."
+        </p>
+        <h2>"What an agent receives"</h2>
+        <p>
+            "An agent receives the messages you send it and the "
+            <a href=(links::doc(cx, "hand-offs"))>"catch-up you approve"</a>
+            " when the thread moves to it: the notes the thread keeps, what was said since its last turn, what changed in the files and where it can read the thread. Telmoni can prepare the readable copy before you approve sending a message. Agents may send messages and code to their providers."
+        </p>
+        <p>
+            "An agent runs as you, in the folder where you started the thread, so it can read any file you can. Telmoni's own part is narrower. It leaves "
+            <code>".env*"</code>
+            ", "
+            <code>"credentials.json"</code>
+            ", "
+            <code>".credentials.json"</code>
+            " and the files Git ignores out of snapshots. Quoted messages and notes can still name those files. To keep a message out of what Telmoni tells an agent, "
+            <a href=(links::doc(cx, "notes"))>"exclude it"</a>
+            "."
+        </p>
+        <h2>"What leaves your computer"</h2>
+        <p>
+            "Telmoni contacts the ACP Registry when you run "
+            <code>"telmoni agent registry"</code>
+            " or "
+            <code>"telmoni agent install ID"</code>
+            ", and downloads the agent you confirm from the source the registry names, with npm or uv for a package. A thread contacts no Telmoni service. What your agents send to their providers is for each provider to describe."
+        </p>
+        <p>
+            "The "
+            <a href=(links::doc(cx, "server"))>"server commands"</a>
+            " talk to the Telmoni server you sign in to. Signing in does not upload your threads or file snapshots. Beyond these, Telmoni makes no network requests of its own."
+        </p>
+        <h2>"Delete what Telmoni keeps"</h2>
+        <p>
             <code>"telmoni forget ID"</code>
-            " to delete a thread's local record and snapshots. If they might hold the only copy of your work, Telmoni explains why it kept them. Each agent manages its own session history separately."
+            " deletes one "
+            <a href=(links::doc(cx, "threads"))>"thread's record and snapshots"</a>
+            ". If an agent keeps separate session history, remove it with the agent's own program. "
+            <code>"telmoni logout"</code>
+            " ends a server session and forgets it on this computer."
         </p>
     }
     .boxed()
@@ -249,7 +1241,7 @@ pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
 pub(super) fn server(cx: &Cx) -> BoxView<'_> {
     view! {
         <p>
-            "You can chat with coding agents without a server. Connect the CLI to a Telmoni server to manage workspaces and API keys. A workspace groups people and their access. You can work in any number of local repositories without registering them."
+            "You can work with coding agents in a thread without a server. The optional Telmoni server adds workspaces: a workspace groups people and their access, with its API keys and audit log. Connect Telmoni to one to manage workspaces and API keys from your terminal. You can work in any number of local repositories without registering them."
         </p>
         <h2>"Connect from the terminal"</h2>
         <p>
@@ -261,7 +1253,7 @@ pub(super) fn server(cx: &Cx) -> BoxView<'_> {
         <p>
             "Check the account and client in your browser, then choose Sign in this device. For a remote terminal, use "
             <code>"telmoni login --device telmoni.example.com"</code>
-            " and enter the displayed code in a browser. This signs the CLI in to the server. Each coding agent still handles its own sign-in."
+            " and enter the displayed code in a browser. This signs Telmoni in to the server. Each coding agent still handles its own sign-in."
         </p>
         <h2>"Choose a workspace"</h2>
         <p>
@@ -273,27 +1265,55 @@ pub(super) fn server(cx: &Cx) -> BoxView<'_> {
             </code>
         </pre>
         <p>
-            "Use the console to "
-            <a href=(links::doc(cx, "members"))>"invite members"</a>
-            " and review the "
-            <a href=(links::doc(cx, "audit-log"))>"audit log"</a>
-            ". Owners and admins can manage "
+            "Owners and admins can manage "
             <a href=(links::doc(cx, "connect"))>"API keys"</a>
-            " for applications. Run "
+            " for applications from the terminal too. Run "
             <code>"telmoni logout"</code>
-            " to end the CLI session."
+            " to end the session on this computer. The "
+            <a href=(links::doc(cx, "reference"))>"command reference"</a>
+            " lists every server command."
+        </p>
+        <h2>"Your first workspace in the console"</h2>
+        <p>
+            "These steps use a writable workspace where you are an owner or admin. If you have no workspace yet, sign-in opens Settings → Notifications."
+        </p>
+        <ol>
+            <li>
+                <a href=(links::doc(cx, "sign-in"))>"Sign in"</a>
+                ". Your workspace's dashboard opens. To run a local instance with demo accounts, see "
+                <a href=(links::doc(cx, "self-hosting"))>"Self-hosting"</a>
+                "."
+            </li>
+            <li>
+                "Invite someone under Manage → Members and choose their "
+                <a href=(links::doc(cx, "members"))>"role"</a>
+                "."
+            </li>
+            <li>
+                "Issue a key under Manage → API keys and send the first request it shows. See the "
+                <a href=(links::doc(cx, "connect"))>"API"</a>
+                "."
+            </li>
+            <li>
+                "If your server includes audit access, owners and admins can see the invitation and key issuance under Manage → "
+                <a href=(links::doc(cx, "audit-log"))>"Audit log"</a>
+                "."
+            </li>
+        </ol>
+        <p>
+            "You can read downloaded guides offline. With the website enabled, a local server also serves its bundled guides without internet access. Reading and updating workspace data requires a connection to the server. Sign-in and the assistant need their configured providers."
         </p>
         <h2>"What stays on your computer"</h2>
         <p>
             "Signing in does not upload your threads or file snapshots. The console's "
             <a href=(links::doc(cx, "assistant"))>"Assistant"</a>
-            " answers questions about the guides. It cannot see your local chats or work on your files."
+            " answers questions about the guides. It cannot see your local threads or work on your files."
         </p>
         <h2>"Planned for the server"</h2>
         <p>
             "Opt-in thread sync, browser history, sharing with selected workspace members and remote approvals are planned. These features are not available yet. For now, reopen a thread with "
-            <code>"telmoni resume"</code>
-            " on the computer where you started it."
+            <code>"telmoni resume ID"</code>
+            " from the folder where you started it."
         </p>
     }
     .boxed()

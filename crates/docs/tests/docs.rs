@@ -16,17 +16,24 @@ const SITE: &str = "https://site.test";
 const GUIDES: &[&str] = &[
     "/docs",
     "/docs/quickstart",
+    "/docs/add-agents",
+    "/docs/permissions",
     "/docs/hand-offs",
+    "/docs/notes",
     "/docs/changes",
+    "/docs/reviewers",
+    "/docs/threads",
+    "/docs/reference",
+    "/docs/local-data",
     "/docs/server",
-    "/docs/mcp",
-    "/docs/connect",
     "/docs/sign-in",
     "/docs/workspaces",
     "/docs/members",
     "/docs/audit-log",
     "/docs/account",
     "/docs/assistant",
+    "/docs/connect",
+    "/docs/mcp",
     "/docs/self-hosting",
 ];
 /// The start of the theme switch, a group of its own inside its row.
@@ -610,14 +617,58 @@ async fn the_terminal_guides_distinguish_local_threads_from_the_server() {
             ],
         ),
         (
+            "add-agents",
+            [
+                "telmoni agent install claude-acp",
+                "telmoni agent scan",
+                "--command /usr/local/bin/my-agent -- acp",
+                "telmoni agent list --json",
+                "telmoni agent protocol codex-acp v2",
+                "telmoni agent remove ID",
+            ],
+        ),
+        (
+            "permissions",
+            [
+                "first 40 lines",
+                "Type the number of your answer",
+                "git reset --hard",
+                "typed in full",
+                "/stop",
+                "/keep",
+            ],
+        ),
+        (
             "hand-offs",
             [
                 "telmoni chat --agent claude-acp",
                 "/brief codex",
-                "/codex Implement",
-                "Returning agents get what they missed",
-                "/antigravity Review",
+                "@codex Implement",
+                "nothing is sent until you type yes",
+                "@antigravity Review",
                 "/retry",
+            ],
+        ),
+        (
+            "notes",
+            [
+                "/thread 4",
+                "/note decision:",
+                "/note 3 done",
+                "/pin 4",
+                "/exclude 4 @codex",
+                "not a lock",
+            ],
+        ),
+        (
+            "reviewers",
+            [
+                "telmoni agent review-mode antigravity-acp MODE",
+                "/reviewer @antigravity Review",
+                "sends nothing",
+                "declines its permission requests",
+                "/reviewer off @antigravity",
+                "--clear",
             ],
         ),
         (
@@ -626,9 +677,42 @@ async fn the_terminal_guides_distinguish_local_threads_from_the_server() {
                 "/changes src/main.rs",
                 "/undo all",
                 "/redo",
+                "/usr/bin/git",
+                "256 MiB",
                 ".env*",
+            ],
+        ),
+        (
+            "threads",
+            [
                 "telmoni resume ID",
+                "--agent",
+                "telmoni search column order",
+                "up to five",
                 "telmoni forget ID",
+                "~/.config/telmoni/chats/",
+            ],
+        ),
+        (
+            "reference",
+            [
+                "telmoni search WORDS",
+                "telmoni agent protocol ID VERSION",
+                "/thread all",
+                "Ctrl-D",
+                "2 for a mistyped command",
+                "TELMONI_CONFIG_DIR",
+            ],
+        ),
+        (
+            "local-data",
+            [
+                "~/.config/telmoni",
+                "config.json",
+                "credentials.json",
+                "can read any file you can",
+                "ACP Registry",
+                "does not upload your threads",
             ],
         ),
         (
@@ -658,8 +742,8 @@ async fn the_terminal_guides_distinguish_local_threads_from_the_server() {
 #[tokio::test]
 async fn the_guides_walk_from_a_workspace_to_its_audit_log() {
     let site = site();
-    let overview = get(&site, "/docs/export/index.txt").await.body;
-    let mut rest = overview.as_str();
+    let server = get(&site, "/docs/export/server.txt").await.body;
+    let mut rest = server.as_str();
     for step in [
         "Sign in",
         "dashboard",
@@ -1108,8 +1192,8 @@ async fn docs_navigation_uses_console_gutters_and_one_list_at_every_width() {
     assert!(between(nav, "<ul", ">").contains("gap-(--rail-gutter)"));
     assert_eq!(nav.matches("<a ").count(), GUIDES.len());
     // The stylesheet hides these by class once the rail is closed to its icons.
-    assert_eq!(nav.matches("<p ").count(), 3);
-    assert_eq!(nav.matches(r#"<p class="docs-group "#).count(), 3);
+    assert_eq!(nav.matches("<p ").count(), 4);
+    assert_eq!(nav.matches(r#"<p class="docs-group "#).count(), 4);
     assert!(start_tag(nav, r#"aria-label="Members and roles""#).contains(r#"aria-current="page""#));
     for path in GUIDES {
         let tag = start_tag(nav, &format!(r#"href="{path}""#));
