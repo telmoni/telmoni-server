@@ -1,0 +1,9 @@
+[toolchain]
+# Pins the build to the compiler declared in Cargo.toml's `rust-version`.
+# Without this, a machine whose default `stable` is older than 1.100.0 would fail
+# the rust-version gate (and edition 2024 needs >=1.85). rustup auto-installs
+# this exact toolchain on the first cargo invocation in the repo. Kept in step
+# with Cargo.toml.
+channel    = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile    = "minimal"
