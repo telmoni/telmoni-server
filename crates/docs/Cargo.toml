@@ -1,0 +1,21 @@
+[package]
+name = "telmoni-docs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+time.workspace = true
+tokio.workspace = true
+topcoat.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+topcoat = { version = "0.12.1", default-features = false, features = ["tailwind", "icon-iconify"] }
+
+[lints]
+workspace = true

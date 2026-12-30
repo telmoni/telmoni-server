@@ -1,0 +1,33 @@
+/* The home page's shell: its header, the page and its footer. The console's
+   stylesheet imports it too, for a deployment's pages under that header. */
+
+/* As tall as the top row of the console and the guides (top-row.css). */
+html:has(.site-shell) {
+  --public-header: var(--top-row);
+  /* Focus stops clear of the header and its fade. */
+  scroll-padding-block-start: calc(var(--public-header) + var(--header-fade));
+}
+
+/* The open phone menu takes the screen below the header: the page behind it
+   neither scrolls, shows nor takes focus. */
+@media (width < 64rem) {
+  html:has(.site-menu[open]) {
+    overflow: hidden;
+    /* Focus in the menu must not scroll the page to clear the header. */
+    scroll-padding-block-start: 0;
+  }
+  .theme-paper:has(> header .site-menu[open]) > :not(header) {
+    visibility: hidden;
+  }
+}
+
+/* A classic scrollbar takes a strip out of the public header and footer.
+   Keep the native thumb in forced colors. */
+@media (forced-colors: none) {
+  html:has(.site-shell) {
+    scrollbar-width: none;
+  }
+  html:has(.site-shell)::-webkit-scrollbar {
+    display: none;
+  }
+}

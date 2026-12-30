@@ -1,0 +1,725 @@
+@import "tailwindcss" source(none);
+@import "./site-shell.css";
+@import "./top-row.css";
+@source "../src/**/*.rs";
+
+/* The site's tokens, on paper: the colours, the sharp-corner theme and the
+   base styles, then the docs' prose and the home page. */
+
+/* `dark:` utilities, in the dark theme chosen or the system's (no theme
+   class, and the browser prefers dark), as the tokens below are. */
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not(.light), :root:not(.light) *) {
+      @slot;
+    }
+  }
+}
+
+:root,
+.theme-paper {
+  --foreground: light-dark(oklch(0.245 0.005 260), oklch(0.93 0.003 250));
+  --primary: light-dark(oklch(0.2 0 0), oklch(0.92 0 0));
+  /* A step below the cards in light, so a button stands out on the page and on a card. */
+  --button-secondary: light-dark(oklch(0.935 0.006 260), var(--secondary));
+  --button-fill: var(--button-secondary);
+  --button-border: transparent;
+  --action: light-dark(oklch(0.51 0.2 260), oklch(0.56 0.19 260));
+}
+
+/* The theme is the root's colour scheme: `.light` or `.dark` when chosen
+   (docs.js), the browser's own otherwise. Each colour is written once, light
+   then dark (`light-dark()`), and resolves where it is used by that
+   element's scheme. */
+:root {
+  color-scheme: light dark;
+
+  --control-size: 2rem;
+  --rail-gutter: var(--spacing-page);
+  /* The public frame, and the message pages' footer column. */
+  --public-shell: 1600px;
+  --public-rail: 13rem;
+  --public-header: 3.75rem;
+  --edge: 1.5rem;
+
+  --background: light-dark(oklch(0.9762 0.0011 286), oklch(0.1448 0.0033 285));
+  --card: light-dark(oklch(1 0 0), oklch(0.2352 0.0045 285));
+  --surface-shadow: 0 0 20px light-dark(rgb(0 0 0 / 0.04), rgb(0 0 0 / 0.24));
+  --popup-shadow: 0 4px 16px light-dark(rgb(0 0 0 / 0.06), rgb(0 0 0 / 0.4));
+
+  --secondary: light-dark(oklch(0.955 0.002 286), oklch(0.262 0.004 285));
+  --muted-foreground: light-dark(oklch(0.44 0.01 260), oklch(0.7 0.012 260));
+  --accent: light-dark(oklch(0.94 0.002 286), oklch(0.29 0.004 285));
+
+  --border: light-dark(oklch(0.912 0.002 286), oklch(0.278 0.004 285));
+  --input: light-dark(oklch(0.9 0.004 250), oklch(0.278 0.004 285));
+
+  /* The logo's unit square, #F2A93B, one amber in every theme. */
+  --brand-unit: oklch(0.787 0.147 73);
+}
+
+:root.light {
+  color-scheme: light;
+}
+
+:root.dark {
+  color-scheme: dark;
+}
+
+/* Public surfaces use the same paper and charcoal as the console. */
+.theme-paper {
+  --background: light-dark(oklch(0.991 0 0), oklch(0.215 0.007 260));
+  --card: light-dark(oklch(1 0 0), oklch(0.23 0.009 260));
+  --secondary: light-dark(oklch(0.96 0.005 260), oklch(0.315 0.009 260));
+  --muted-foreground: light-dark(oklch(0.44 0.01 260), oklch(0.7 0.012 260));
+  --accent: light-dark(oklch(0.95 0.008 260), oklch(0.335 0.011 260));
+  --border: light-dark(oklch(0.915 0.006 260), oklch(0.345 0.009 260));
+  --input: light-dark(oklch(0.9 0.008 260), oklch(0.345 0.009 260));
+
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+@theme {
+  --radius-sm: 0.5rem;
+  --radius-compact: 0.25rem;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-sidebar: light-dark(var(--card), oklch(0.265 0.008 260));
+  --color-sidebar-accent: light-dark(oklch(0.962 0.0017 68), oklch(0.325 0.011 260));
+  --color-sidebar-border: light-dark(oklch(0.92 0.0026 49), oklch(0.315 0.009 260));
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-button-secondary: var(--button-secondary);
+  --color-button-border: var(--button-border);
+  --shadow-surface: var(--surface-shadow);
+  --shadow-popup: var(--popup-shadow);
+  --color-primary: var(--primary);
+  --color-action: var(--action);
+  --color-secondary: var(--secondary);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-nav-hover: light-dark(oklch(0.974 0.0017 68), oklch(0.31 0 0));
+  --color-nav-selected: light-dark(oklch(0.957 0.002 17), oklch(0.36 0 0));
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-brand-unit: var(--brand-unit);
+  --color-sample-accent: var(--sample-accent);
+
+  /* The shell keeps its gutter as the content inside it grows. */
+  --spacing-gutter: 0.75rem;
+  --spacing-page: var(--spacing-gutter);
+  /* Where the docs meet the screen, and their content's inset: 24px, 12px on
+     phones. */
+  --spacing-edge: var(--edge);
+  --spacing-control: var(--control-size);
+  /* Every icon's size (`size-icon`): 16px, beside 14px text. */
+  --spacing-icon: 1rem;
+  /* The docs rail, as wide as the console's. */
+  --spacing-sidebar: 18rem;
+
+  /* Inter and Geist Mono, bundled with the site (`components/fonts.rs`);
+     system faces as the fallback. */
+  --font-sans:
+    "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+    sans-serif;
+  --font-mono:
+    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@utility button-fill {
+  color: var(--foreground);
+  background-color: var(--button-fill);
+
+  @media (hover: hover) {
+    &:not(:disabled):hover {
+      background-color: color-mix(in oklab, var(--button-fill) 90%, currentColor);
+    }
+  }
+}
+
+/* On a card a button is the surface's own colour inside a hairline, so it
+   shows in either theme. Hovered, it takes a tenth of its text colour:
+   darker in the light theme, lighter in the dark. */
+.card {
+  box-shadow: var(--surface-shadow);
+  --button-fill: transparent;
+  --button-secondary: transparent;
+  --button-border: var(--input);
+}
+
+.theme-sharp {
+  --radius-sm: 0px;
+  --radius-compact: 0px;
+}
+.theme-sharp ::-webkit-scrollbar-thumb,
+.theme-sharp ::-webkit-scrollbar {
+  border-radius: 0;
+}
+/* The browser's `auto` focus outline rounds its own corners; a solid one
+   follows the corners. */
+.theme-sharp *:focus-visible {
+  outline-style: solid;
+  outline-width: 2px;
+}
+
+/* A theme or corners switch lands in one frame (docs.js): a control's own
+   colour transition would trail the rest of the page. */
+:root[data-switching],
+:root[data-switching] *,
+:root[data-switching] *::before,
+:root[data-switching] *::after {
+  transition: none !important;
+}
+
+/* Keep the docs links aligned with the console's compact rail. */
+@media (height < 35rem) {
+  :root {
+    --rail-gutter: calc(var(--spacing-page) / 2);
+  }
+}
+
+/* On phones, where the rail is a drawer, the page takes its 12px gutter. */
+@media (width < 48rem) {
+  :root {
+    --edge: var(--spacing-gutter);
+  }
+}
+
+/* Match the console mark and its smaller, icon-only desktop rail. */
+.docs-mark > :not(:first-child) {
+  display: none;
+}
+/* Hovering the rail's label also hovers the button. Track the mark itself. */
+button:enabled .docs-mark:hover,
+button:focus-visible .docs-mark {
+  > :first-child { display: none; }
+  > :nth-child(2) { display: block; }
+}
+#docs-sidebar :focus-visible,
+#docs-main .docs-menu :focus-visible,
+#docs-main .doc-split :focus-visible {
+  outline-offset: -2px;
+}
+@media (min-width: 48rem) {
+  #docs-sidebar:where(:has(#docs-toggle:enabled)) + label {
+    cursor: w-resize;
+  }
+  :root[data-docs-collapsed] {
+    #docs-sidebar {
+      width: calc(2 * var(--spacing-gutter) + var(--control-size));
+    }
+    #docs-sidebar + label {
+      cursor: e-resize;
+    }
+    #docs-toggle .docs-mark:hover,
+    #docs-toggle:focus-visible .docs-mark {
+      > :nth-child(2) { display: none; }
+      > :last-child { display: block; }
+    }
+    .docs-wordmark,
+    .docs-group,
+    .docs-row:not(.docs-menu *) > :is(span, .docs-chevron) {
+      display: none;
+    }
+    .docs-row:not(.docs-menu *) {
+      justify-content: center;
+      padding-inline: 0;
+    }
+  }
+}
+
+.docs-menu {
+  inset: auto auto auto var(--spacing-gutter);
+  max-width: calc(100vw - 2 * var(--spacing-gutter));
+}
+/* Both menus line up with the Site menu button and scroll inside their shadows. */
+#docs-links,
+#appearance-menu {
+  --menu-bottom: calc(var(--spacing-gutter) + var(--rail-end) + 0.25rem);
+  --menu-room: calc(100svh - var(--menu-bottom) - var(--spacing-gutter));
+  bottom: var(--menu-bottom);
+  max-height: min(32rem, var(--menu-room));
+  overflow: hidden;
+  --text-sm--line-height: 1.5;
+}
+.menu-scroll {
+  max-height: inherit;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--spacing-gutter);
+}
+.menu-scroll .docs-row {
+  @apply whitespace-nowrap focus-visible:bg-nav-hover;
+}
+.menu-scroll,
+.menu-scroll [data-preference] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rail-gutter);
+}
+#appearance-menu {
+  left: calc(var(--spacing-gutter) + var(--spacing-sidebar));
+  width: min(var(--spacing-sidebar) / 2, 50vw - var(--spacing-gutter));
+
+  button {
+    gap: 0.375rem;
+    padding-inline-end: 0.25rem;
+    @media (width < 19.5rem) {
+      padding-inline: 0;
+    }
+  }
+}
+/* The rail inset, Site menu and half-width submenu take 12 + 288 + 144px. */
+@media (width < 27.75rem) {
+  #docs-links {
+    --links-height: calc(5 * var(--control-size) + 4 * var(--rail-gutter) + 2 * var(--spacing-gutter));
+    --links-room: min(var(--links-height), var(--menu-room) / 2);
+    &:has(#appearance-menu:popover-open) {
+      max-height: var(--links-room);
+    }
+  }
+  #appearance-menu {
+    left: var(--spacing-gutter);
+    bottom: calc(var(--menu-bottom) + var(--links-room));
+    max-height: calc(var(--menu-room) - var(--links-room));
+  }
+}
+#docs-copy {
+  --menu-top: calc(var(--spacing-head) + var(--control-size) + var(--rail-gutter));
+  inset: var(--menu-top) var(--spacing-edge) auto auto;
+  max-width: calc(100vw - 2 * var(--spacing-edge));
+  max-height: calc(100svh - var(--menu-top) - var(--spacing-gutter));
+}
+.doc-split a {
+  width: var(--copy-width);
+}
+#docs-copy [data-chat-hint] {
+  white-space: normal;
+}
+.doc-split a:not([data-copied]) .copy-check,
+.doc-split a[data-copied] > :first-child {
+  display: none;
+}
+
+.page-scroll > footer > div {
+  padding-inline-end: var(--content-end);
+}
+/* Keep guide text clear of the floating Copy page button and its arrow. */
+#docs-main {
+  --copy-width: 7.5rem;
+  --copy-space: calc(var(--copy-width) + var(--corner-space));
+  padding-inline-end: calc(var(--content-end) + var(--copy-space));
+}
+@container (width < 56rem) {
+  #docs-main {
+    --copy-width: var(--control-size);
+  }
+  .doc-split a span {
+    display: none;
+  }
+}
+/* On phones the text passes under the top row instead, and fills the page. */
+@media (width < 48rem) {
+  #docs-main {
+    padding-inline-end: var(--content-end);
+  }
+}
+/* With room for it, the title sits in that row, on phones between its buttons. */
+@media (width >= 28rem) {
+  .page-scroll:has(> #docs-main > h1) {
+    @apply title-fades;
+  }
+  #docs-main h1 {
+    @apply sticky-title;
+    @media (width < 48rem) {
+      padding-inline: var(--corner-space) var(--copy-space);
+    }
+  }
+}
+/* On phones, give long guide titles their own line below the controls. */
+@media (width < 28rem) {
+  #docs-main h1 {
+    margin-block: var(--below-row) calc(var(--spacing-head) - var(--page-gap));
+  }
+}
+
+/* The docs' prose: headings, lists, tables and code, in the site's type. */
+.docs {
+  overflow-wrap: anywhere;
+}
+.docs > :is(p, ul, ol) {
+  max-width: 78ch;
+}
+.docs h2 {
+  margin-top: 1rem;
+  font-size: 1rem;
+  font-weight: 500;
+}
+.docs ul,
+.docs ol {
+  display: grid;
+  gap: 0.25rem;
+  padding-left: 1.25rem;
+}
+.docs ul {
+  list-style: disc;
+}
+.docs ol {
+  list-style: decimal;
+}
+.docs a {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.docs code,
+.docs kbd {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+.docs kbd {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-compact);
+  padding: 0 0.25rem;
+}
+.docs pre {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.5rem 0.75rem;
+}
+.docs table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.docs th,
+.docs td {
+  border-top: 1px solid var(--border);
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  text-align: left;
+  vertical-align: top;
+}
+.docs th {
+  color: var(--muted-foreground);
+  font-weight: 400;
+}
+
+/* Keep short roles intact and stack long commands above their descriptions. */
+.docs table:has(thead) :is(td, th):first-child {
+  width: 1%;
+  white-space: nowrap;
+}
+.docs table:not(:has(thead)) td:first-child {
+  width: 32%;
+}
+@container (width < 36rem) {
+  .docs table:not(:has(thead)) {
+    tr { display: grid; }
+    td:first-child {
+      width: auto;
+      padding: 0.5rem 0 0;
+    }
+    td + td {
+      border: 0;
+      padding: 0.25rem 0 0.5rem;
+    }
+  }
+}
+
+.docs-shell :is(a, button, summary):focus-visible,
+.site-shell:has(main.splash) :is(a, button, summary):focus-visible,
+.sample-steps label:has(:focus-visible) {
+  outline: 2px solid var(--foreground);
+  outline-offset: 3px;
+}
+.docs-shell footer button:focus-visible,
+.site-shell:has(main.splash) footer button:focus-visible,
+.sample-steps label:has(:focus-visible) {
+  outline-offset: -3px;
+}
+.splash :is(a, summary, input) {
+  scroll-margin-block-start: calc(var(--public-header) + 1rem);
+}
+
+.splash summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: var(--control-size);
+  padding-block: 0.25rem;
+  cursor: pointer;
+  list-style: none;
+  font-size: 1rem;
+  font-weight: 500;
+}
+.splash summary::-webkit-details-marker {
+  display: none;
+}
+.splash summary::after {
+  content: "";
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  color: var(--muted-foreground);
+  rotate: 45deg;
+  margin: -0.25rem 0.5rem 0 0;
+}
+.splash details[open] > summary::after {
+  margin-top: 0.25rem;
+  rotate: 225deg;
+}
+.splash section[aria-labelledby="questions"] details > p {
+  max-width: 60ch;
+  padding-bottom: 1.25rem;
+  line-height: 1.65;
+  color: var(--muted-foreground);
+}
+@media (hover: hover) {
+  .splash summary:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+  .sample-steps label:hover {
+    color: var(--foreground);
+  }
+}
+
+@media (width < 64rem) {
+  .splash summary,
+  .splash summary h3 {
+    text-wrap: balance;
+  }
+  .sample-step p {
+    text-wrap: pretty;
+  }
+}
+
+@media (width < 40rem) {
+  .splash summary {
+    gap: 0.75rem;
+    font-size: 0.9375rem;
+  }
+}
+
+@media (forced-colors: none) {
+  .sample-stage {
+    --dot-step: 14px;
+  }
+  .sample-stage::before,
+  .sample-stage::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+  }
+  .sample-stage::before {
+    --glow: color-mix(in oklab, var(--brand-unit) 12%, transparent);
+    --dot: color-mix(in oklab, var(--muted-foreground) 28%, transparent);
+    /* Center the 2px square in each grid cell. */
+    --offset: calc(50% + var(--dot-step) / 2 - 1px);
+    background:
+      conic-gradient(at 2px 2px, transparent 75%, var(--dot) 0) var(--offset) var(--offset) / var(--dot-step) var(--dot-step),
+      radial-gradient(ellipse 21% 42% at 21% 62%, var(--glow), transparent),
+      radial-gradient(ellipse 21% 42% at 79% 38%, var(--glow), transparent);
+    mask-image: linear-gradient(transparent, black 20% 80%, transparent);
+  }
+  /* Snap the mirrored amber dots to the grid as the example's margins grow. */
+  .sample-stage::after {
+    --amber-dot: linear-gradient(var(--brand-unit) 0 0) no-repeat;
+    --far: round(48%, var(--dot-step));
+    --outer: round(45%, var(--dot-step));
+    --inner: round(40%, var(--dot-step));
+    --near: round(max(35%, 26rem), var(--dot-step));
+    --tip: round(36%, var(--dot-step));
+    --high: round(28%, var(--dot-step));
+    --low: round(16%, var(--dot-step));
+    background:
+      var(--amber-dot) calc(50% - var(--inner)) calc(50% - var(--tip)),
+      var(--amber-dot) calc(50% - var(--outer)) calc(50% - var(--high)),
+      var(--amber-dot) calc(50% - var(--near)) calc(50% - var(--low)),
+      var(--amber-dot) calc(50% - var(--far)) calc(50% - 2 * var(--dot-step)),
+      var(--amber-dot) calc(50% - var(--inner)) calc(50% + var(--dot-step)),
+      var(--amber-dot) calc(50% - var(--outer)) calc(50% + var(--low)),
+      var(--amber-dot) calc(50% - var(--near)) calc(50% + var(--high)),
+      var(--amber-dot) calc(50% + var(--inner)) calc(50% + var(--tip)),
+      var(--amber-dot) calc(50% + var(--outer)) calc(50% + var(--high)),
+      var(--amber-dot) calc(50% + var(--near)) calc(50% + var(--low)),
+      var(--amber-dot) calc(50% + var(--far)) calc(50% + 2 * var(--dot-step)),
+      var(--amber-dot) calc(50% + var(--inner)) calc(50% - var(--dot-step)),
+      var(--amber-dot) calc(50% + var(--outer)) calc(50% - var(--low)),
+      var(--amber-dot) calc(50% + var(--near)) calc(50% - var(--high));
+    background-size: 6px 6px;
+  }
+}
+
+/* Leave room for the dots above the example when it fills the width. */
+@media (width < 64rem) and (forced-colors: none) {
+  .sample-stage {
+    --dot-band: clamp(2.625rem, 10vw, 5rem);
+    padding-top: var(--dot-band);
+  }
+  .sample-stage::after {
+    --row: calc(50% - round(50% - var(--dot-band) / 2, var(--dot-step)));
+    --middle: round(20%, var(--dot-step));
+    background:
+      var(--amber-dot) calc(50% - var(--inner)) var(--row),
+      var(--amber-dot) calc(50% - var(--middle)) var(--row),
+      var(--amber-dot) 50% var(--row),
+      var(--amber-dot) calc(50% + var(--middle)) var(--row),
+      var(--amber-dot) calc(50% + var(--inner)) var(--row);
+    background-size: 6px 6px;
+  }
+}
+
+/* The logo's amber needs more contrast for text on a light surface. */
+.sample-example {
+  --sample-accent: light-dark(oklch(0.5 0.11 62), var(--brand-unit));
+}
+.sample-steps label {
+  color: var(--muted-foreground);
+}
+.sample-steps label:has(:checked) {
+  color: var(--foreground);
+  box-shadow: inset 0 -2px var(--sample-accent);
+}
+
+/* Sharing one grid cell keeps the example steady when the reader changes steps. */
+.sample-step {
+  grid-area: 1 / 1;
+  display: grid;
+  align-content: start;
+  gap: 0.625rem;
+  visibility: hidden;
+  overflow-wrap: anywhere;
+}
+@media (width >= 40rem) {
+  .sample-step {
+    gap: 0.875rem;
+  }
+}
+
+/* On short phones, make room for the example without shrinking the controls. */
+@media (width < 40rem) and (height < 44rem) {
+  .splash-intro {
+    padding-block: 1rem;
+    gap: 0.75rem;
+  }
+  .sample-stage {
+    --dot-band: 1.625rem;
+  }
+  .sample-body {
+    padding-block: 0.75rem;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+  }
+  .sample-step {
+    gap: 0.5rem;
+  }
+}
+
+.sample-example:has(#show-plan:checked) #plan-example,
+.sample-example:has(#show-build:checked) #build-example,
+.sample-example:has(#show-review:checked) #review-example {
+  visibility: visible;
+}
+.sample-brief {
+  border-inline-start: 2px solid var(--sample-accent);
+  padding-inline-start: 0.75rem;
+}
+@media (forced-colors: active) {
+  .card,
+  .shadow-surface,
+  .shadow-popup {
+    outline: 1px solid CanvasText;
+  }
+  .splash a {
+    text-decoration: underline;
+  }
+  .sample-steps label:has(:checked),
+  .docs-shell footer button[aria-pressed="true"],
+  .site-shell:has(main.splash) button[aria-pressed="true"] {
+    border-bottom: 3px solid;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .docs-shell :is(a, button, summary),
+  .site-shell:has(main.splash) :is(a, button, summary) {
+    transition: none;
+  }
+}
+
+/* Keep scrolling available without spending the sidebar gutter on a thumb. */
+#docs-sidebar,
+.scroll-fade {
+  scrollbar-width: none;
+  scrollbar-gutter: auto;
+}
+
+#docs-sidebar::-webkit-scrollbar,
+.scroll-fade::-webkit-scrollbar {
+  display: none;
+}
+
+/* The rail and menus fade edges with more beyond them (docs.js).
+   Keyboard focus stops clear of the fade. */
+.scroll-fade {
+  --fade: 1.5rem;
+  --fade-top: 0px;
+  --fade-bottom: 0px;
+  scroll-padding-block: var(--fade);
+  mask-image: linear-gradient(to bottom, transparent, black var(--fade-top), black calc(100% - var(--fade-bottom)), transparent);
+}
+
+/* A rail fades about two rows, so a cut between rows still shows there is
+   more. A short rail keeps half its height clear. */
+nav.scroll-fade { --fade: min(4rem, 25%); }
+
+.scroll-fade[data-scroll-before] { --fade-top: var(--fade); }
+.scroll-fade[data-scroll-after] { --fade-bottom: var(--fade); }
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    scrollbar-gutter: stable;
+    overscroll-behavior: none;
+    scroll-padding-block-start: var(--public-header);
+  }
+  html:has(.docs-shell, .site-shell) {
+    scrollbar-gutter: auto;
+  }
+  body {
+    @apply bg-background text-foreground text-sm flex flex-col;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  button:enabled {
+    cursor: pointer;
+  }
+  kbd {
+    font-family: var(--font-sans);
+  }
+  :focus-visible {
+    outline-color: var(--action);
+  }
+  h1, h2, h3, h4, h5, h6, a, p {
+    @apply m-0 p-0;
+  }
+  h1, h2, h3 {
+    @apply font-normal;
+  }
+  a {
+    @apply text-inherit no-underline;
+  }
+}

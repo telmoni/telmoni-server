@@ -1,0 +1,82 @@
+/* The top row of a guide or a console page: a button floats in each corner and
+   the title sits between them. The row stays in place and the page passes under
+   it. The console's stylesheet imports this too. */
+
+@theme inline {
+  /* Above and below the controls in every header, the site's included. */
+  --spacing-head: 1.5rem;
+}
+:root {
+  /* A corner button and the gutter beside it. */
+  --corner-space: calc(var(--control-size) + var(--spacing-gutter));
+  --top-row: calc(var(--control-size) + 2 * var(--spacing-head));
+  /* What a page with no title in the row leaves above itself. */
+  --below-row: calc(var(--top-row) - var(--spacing-head));
+  /* The button that ends the rail: as tall as the row with its gutters. */
+  --rail-end: calc(var(--top-row) - 2 * var(--spacing-gutter));
+  /* How far what scrolls fades out below any header. */
+  --header-fade: 2.5rem;
+}
+
+/* The one fade below every header: the site's, a page's title row and a side
+   panel's head. It grows as the page starts to scroll, or always shows where
+   the browser can't tie it to scrolling. The image also covers both gutters,
+   without making the page any wider or taking clicks. */
+@property --row-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@utility row-fade {
+  --row-fade: var(--header-fade);
+  @media (forced-colors: none) {
+    border-image: linear-gradient(var(--background) calc(100% - var(--row-fade)), transparent) 0 fill / 0 / 0 var(--spacing-edge) var(--row-fade);
+  }
+  @supports (animation-timeline: scroll()) {
+    --row-fade: 0px;
+    animation: row-fade linear both;
+    animation-timeline: scroll();
+    animation-range: 0 var(--header-fade);
+  }
+}
+@keyframes row-fade {
+  to {
+    --row-fade: var(--header-fade);
+  }
+}
+
+/* The area a page scrolls in. */
+.page-scroll {
+  /* The page's end gutter, less the scrollbar already beside it. */
+  --content-end: max(0px, calc(var(--spacing-edge) - (100cqi - 100%)));
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  /* Focus stops clear of the row, even when it takes two lines. */
+  scroll-padding-block-start: calc(var(--top-row) + var(--corner-space));
+
+  /* The page's colour, below a side panel (z-30) and the corner buttons (z-40). */
+  &::before {
+    content: "";
+    @apply row-fade sticky top-0 z-20 -mb-(--top-row) block h-(--top-row) shrink-0 bg-background;
+  }
+}
+
+/* A page's parts, one below another. */
+@utility page-column {
+  --page-gap: 1rem;
+  gap: var(--page-gap);
+  @container (width >= 44rem) {
+    --page-gap: 1.25rem;
+  }
+}
+/* A title kept in the row, on as many lines as it needs. */
+@utility sticky-title {
+  @apply row-fade sticky top-0 z-20 -mt-head bg-background py-head;
+  margin-block-end: calc(-1 * var(--page-gap));
+}
+/* The title fades the page itself: two fades would be stronger than one. */
+@utility title-fades {
+  &::before {
+    border-image-source: none;
+  }
+}
