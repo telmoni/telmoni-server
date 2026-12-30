@@ -25,6 +25,7 @@ const GUIDES: &[&str] = &[
     "/docs/threads",
     "/docs/reference",
     "/docs/local-data",
+    "/docs/cloud",
     "/docs/server",
     "/docs/sign-in",
     "/docs/workspaces",
@@ -1192,8 +1193,8 @@ async fn docs_navigation_uses_console_gutters_and_one_list_at_every_width() {
     assert!(between(nav, "<ul", ">").contains("gap-(--rail-gutter)"));
     assert_eq!(nav.matches("<a ").count(), GUIDES.len());
     // The stylesheet hides these by class once the rail is closed to its icons.
-    assert_eq!(nav.matches("<p ").count(), 4);
-    assert_eq!(nav.matches(r#"<p class="docs-group "#).count(), 4);
+    assert_eq!(nav.matches("<p ").count(), 5);
+    assert_eq!(nav.matches(r#"<p class="docs-group "#).count(), 5);
     assert!(start_tag(nav, r#"aria-label="Members and roles""#).contains(r#"aria-current="page""#));
     for path in GUIDES {
         let tag = start_tag(nav, &format!(r#"href="{path}""#));

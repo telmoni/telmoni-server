@@ -1,4 +1,4 @@
-//! `/docs/{article}`: one page of the docs, by its slug in `PAGES`.
+//! `/docs/{article}`: one page of the docs, by its slug among `pages`.
 
 use topcoat::{
     Result,
@@ -8,7 +8,7 @@ use topcoat::{
     view::{BoxView, View, ViewExt, view},
 };
 
-use super::{DocPage, PAGES};
+use super::{DocPage, pages};
 use crate::links;
 
 module_param!(pub article);
@@ -16,7 +16,7 @@ module_param!(pub article);
 /// The overview has its own route and no article slug.
 fn article_page(cx: &Cx) -> Option<&'static DocPage> {
     let slug = article(cx);
-    PAGES.iter().find(|p| !p.slug.is_empty() && p.slug == slug)
+    pages(cx).find(|p| !p.slug.is_empty() && p.slug == slug)
 }
 
 fn title() -> Metadata {
@@ -1238,6 +1238,167 @@ pub(super) fn local_data(cx: &Cx) -> BoxView<'_> {
     .boxed()
 }
 
+pub(super) fn cloud(cx: &Cx) -> BoxView<'_> {
+    let sign_up = links::signup(cx).unwrap_or_else(|| links::login(cx));
+    view! {
+        <p>
+            "Telmoni Cloud is the Telmoni server, run for you. It has the same console, workspaces, roles and API as a server you run yourself, with no server, database, sign-in provider or mail to set up. Working in a thread still needs no account. Use Telmoni Cloud for what "
+            <a href=(links::doc(cx, "server"))>"the server adds"</a>
+            ": workspaces, people and their access."
+        </p>
+        <p>
+            "These steps assume the hosted console is available and accepting sign-ups. You need a verified email address."
+        </p>
+        <h2>"Create your account"</h2>
+        <ol>
+            <li>
+                "Choose "
+                <a href=(sign_up)>"Sign up"</a>
+                " and follow the screen that opens. Your first sign-in creates your account. If you already have one, "
+                <a href=(links::login(cx))>"sign in"</a>
+                "."
+            </li>
+            <li>
+                "When workspace sign-ups are open, the console creates a default workspace named from your email address. You own it and can rename it under its Settings."
+            </li>
+            <li>
+                "Invite people under Manage → Members and choose each person's "
+                <a href=(links::doc(cx, "members"))>"role"</a>
+                ". Give an email address and Telmoni Cloud mails the invitation."
+            </li>
+        </ol>
+        <p>
+            <a href=(links::doc(cx, "sign-in"))>"Signing in"</a>
+            " covers the first sign-in and signing out. "
+            <a href=(links::doc(cx, "workspaces"))>"Workspaces"</a>
+            " covers creating more of them."
+        </p>
+        <h2>"Connect your terminal"</h2>
+        <p>
+            "With no address and "
+            <code>"TELMONI_HOST"</code>
+            " unset, "
+            <code>"telmoni login"</code>
+            " signs in to Telmoni Cloud."
+        </p>
+        <pre><code>"telmoni login\ntelmoni whoami\ntelmoni workspace list"</code></pre>
+        <p>
+            "Open the address shown if the browser does not open, and enter a code if prompted. Sign in, check the account and client, then choose Sign in this device. For a remote terminal, use "
+            <code>"telmoni login --device"</code>
+            " and enter the displayed code in a browser. "
+            <code>"telmoni whoami"</code>
+            " then shows your account and the server, "
+            <code>(crate::DEFAULT_CONSOLE_URL)</code>
+            ". If your console has another address, specify it with --host for each command."
+        </p>
+        <p>
+            "From here, Telmoni Cloud works like any server. "
+            <a href=(links::doc(cx, "server"))>"Connect to a server"</a>
+            " covers choosing a workspace and managing API keys. If you are also signed in to a server of your own, commands after login default to the current sign-in. To name another, use "
+            <code>"--host"</code>
+            " or "
+            <code>"TELMONI_HOST"</code>
+            " ("
+            <a href=(links::doc(cx, "reference"))>"Commands and scripts"</a>
+            ")."
+        </p>
+        <h2>"Telmoni Cloud or your own server"</h2>
+        <p>"Both are the same server. The difference is who runs it."</p>
+        <table>
+            <thead>
+                <tr>
+                    <th>"What"</th>
+                    <th>"Telmoni Cloud"</th>
+                    <th>"A server you run"</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>"The server"</td>
+                    <td>"Run for you, with its database."</td>
+                    <td>"You install it with Postgres and keep both running."</td>
+                </tr>
+                <tr>
+                    <td>"Updates"</td>
+                    <td>"Applied for you."</td>
+                    <td>"You migrate the database, then start the new version."</td>
+                </tr>
+                <tr>
+                    <td>"Sign-in"</td>
+                    <td>"Telmoni Cloud's sign-in screen."</td>
+                    <td>"Your own OIDC provider."</td>
+                </tr>
+                <tr>
+                    <td>"Mail"</td>
+                    <td>
+                        "Invitations and account deletion codes are mailed for you."
+                    </td>
+                    <td>
+                        "Sent through your SMTP server. Without one, invitations are links to pass on."
+                    </td>
+                </tr>
+                <tr>
+                    <td>"Limits"</td>
+                    <td>
+                        "Depend on the workspace owner’s account and service limits."
+                    </td>
+                    <td>"None on workspaces, the audit log or MCP tool calls."</td>
+                </tr>
+                <tr>
+                    <td>"Workspace data"</td>
+                    <td>"In Telmoni Cloud's database."</td>
+                    <td>"In your database."</td>
+                </tr>
+            </tbody>
+        </table>
+        <p>
+            "Whoever runs a server can read what its workspaces hold, which "
+            <a href=(links::doc(cx, "workspaces"))>"Workspaces"</a>
+            " lists. To keep that with you, see "
+            <a href=(links::doc(cx, "self-hosting"))>"Self-hosting"</a>
+            "."
+        </p>
+        <h2>"Plans and limits"</h2>
+        <p>
+            "A plan belongs to an account and applies to the workspaces that account owns. Settings → Billing, in the console, shows the plan your account is on and lets you change it."
+        </p>
+        <p>"Limits can affect the following actions."</p>
+        <ul>
+            <li>
+                "The service can cap the number of workspaces you own. The cap includes your default "
+                <a href=(links::doc(cx, "workspaces"))>"workspace"</a>
+                "."
+            </li>
+            <li>
+                "A restricted workspace blocks invitations, new API keys and assistant questions. Owners and admins can still remove people and revoke invitations and keys. Other members can leave, and the owner can delete an additional workspace."
+            </li>
+            <li>
+                "The "
+                <a href=(links::doc(cx, "audit-log"))>"Audit log"</a>
+                " page explains any restriction on reading the log. Events are recorded either way."
+            </li>
+            <li>
+                "An "
+                <a href=(links::doc(cx, "mcp"))>"MCP client"</a>
+                " gets 429 Too Many Requests with a Retry-After header when the workspace owner’s daily allowance runs out. All members and all workspaces that account owns share the allowance. It resets at midnight UTC."
+            </li>
+        </ul>
+        <h2>"What stays on your computer"</h2>
+        <p>
+            "Signing in does not upload your threads or file snapshots. Telmoni keeps them on your computer, as "
+            <a href=(links::doc(cx, "local-data"))>"Local data and privacy"</a>
+            " describes. Agents may still send messages and code to their own providers. Opt-in thread sync is planned and is not available yet."
+        </p>
+        <h2>"Closing your account"</h2>
+        <p>
+            "Delete your account under Settings → Privacy. That deletes every workspace you own and removes you from the others. Telmoni Cloud mails a code to confirm, so the account needs a verified email address. If the page says to cancel a subscription first, do that under Manage billing on the Billing page, then delete the account. "
+            <a href=(links::doc(cx, "account"))>"Your account"</a>
+            " has each step."
+        </p>
+    }
+    .boxed()
+}
+
 pub(super) fn server(cx: &Cx) -> BoxView<'_> {
     view! {
         <p>
@@ -1248,6 +1409,13 @@ pub(super) fn server(cx: &Cx) -> BoxView<'_> {
             "Use the address your administrator gives you or "
             <a href=(links::doc(cx, "self-hosting"))>"run your own server"</a>
             ". Replace the example hostname with yours."
+            if links::hosted(cx) {
+                " For "
+                <a href=(links::doc(cx, "cloud"))>"Telmoni Cloud"</a>
+                ", leave the address out. Make sure "
+                <code>"TELMONI_HOST"</code>
+                " is unset."
+            }
         </p>
         <pre><code>"telmoni login telmoni.example.com"</code></pre>
         <p>

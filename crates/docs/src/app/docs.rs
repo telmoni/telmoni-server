@@ -1,5 +1,6 @@
 //! The guides: the terminal app's first, then the optional server's.
-//! Navigation, the sitemap and the text editions all use `PAGES`.
+//! Navigation, the sitemap and the text editions all use `pages`: the part
+//! of `PAGES` this site lists.
 
 pub mod article;
 mod corpus;
@@ -17,7 +18,7 @@ use topcoat::{
 
 use crate::{
     components::{
-        ARROW_RIGHT_LEFT, BOOK, BOT, BUILDING, CHECK, CHEVRON_DOWN, CLAUDE, COPY, DOCS_IDLE,
+        ARROW_RIGHT_LEFT, BOOK, BOT, BUILDING, CHECK, CHEVRON_DOWN, CLAUDE, CLOUD, COPY, DOCS_IDLE,
         DOCS_MENU, DOCS_ROW, EXTERNAL_LINK, EYE, FILE_CODE, FILE_DIFF, FILE_TEXT, FOLDER_CLOCK,
         GEMINI, HARD_DRIVE, HISTORY, LINK, LOG_IN, MONITOR, OPENAI, PACKAGE_PLUS, PLUG, SERVER,
         SHIELD_CHECK, SQUARE_TERMINAL, STICKY_NOTE, TERMINAL, USER, USERS, docs_shell,
@@ -52,12 +53,12 @@ impl Format {
     }
 
     /// The page and format a file name holds, as [`file`](Self::file) wrote it.
-    fn of_file(file: &str) -> Option<(&'static DocPage, Self)> {
+    fn of_file(cx: &Cx, file: &str) -> Option<(&'static DocPage, Self)> {
         let (stem, extension) = file.rsplit_once('.')?;
         let format = Self::ALL
             .into_iter()
             .find(|format| format.extension() == extension)?;
-        let page = PAGES.iter().find(|page| Self::stem(page.slug) == stem)?;
+        let page = pages(cx).find(|page| Self::stem(page.slug) == stem)?;
         Some((page, format))
     }
 }
@@ -70,30 +71,39 @@ path_param!(pub file: String);
 /// absolute.
 #[route(GET "./export/{file}")]
 pub async fn export(cx: &Cx) -> Result<String> {
-    let Some((page, format)) = file(cx).ok().and_then(|file| Format::of_file(file)) else {
+    let Some((page, format)) = file(cx).ok().and_then(|file| Format::of_file(cx, file)) else {
         return Err(not_found().into());
     };
     corpus::page_text(cx, page, format).await
 }
 
 /// The same sections appear in the sidebar and on the overview. The
-/// terminal app's come first: the server is optional, so its guides are last.
+/// terminal app's come first: the server is optional, so its guides are last,
+/// after those for having it run for you.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
     Start,
     Thread,
     Reference,
+    Cloud,
     Server,
 }
 
 impl Group {
-    const ALL: [Self; 4] = [Self::Start, Self::Thread, Self::Reference, Self::Server];
+    const ALL: [Self; 5] = [
+        Self::Start,
+        Self::Thread,
+        Self::Reference,
+        Self::Cloud,
+        Self::Server,
+    ];
 
     fn heading(self) -> &'static str {
         match self {
             Self::Start => "Get started",
             Self::Thread => "In a thread",
             Self::Reference => "Reference",
+            Self::Cloud => "Telmoni Cloud",
             Self::Server => "Telmoni Server",
         }
     }
@@ -129,7 +139,7 @@ const OVERVIEW: DocPage = DocPage {
     summary: "Run your coding agents in one terminal thread: start one, hand work over, review and undo. The server is optional.",
 };
 
-pub const PAGES: &[DocPage] = &[
+const PAGES: &[DocPage] = &[
     OVERVIEW,
     DocPage {
         slug: "quickstart",
@@ -214,6 +224,14 @@ pub const PAGES: &[DocPage] = &[
         summary: "Where threads, snapshots and settings are kept, what an agent receives and what leaves your computer.",
     },
     DocPage {
+        slug: "cloud",
+        render: article::cloud,
+        icon: CLOUD,
+        group: Group::Cloud,
+        title: "Start on Telmoni Cloud",
+        summary: "Use the server without running one: create an account, connect your terminal and invite people.",
+    },
+    DocPage {
         slug: "server",
         render: article::server,
         icon: MONITOR,
@@ -295,8 +313,25 @@ pub const PAGES: &[DocPage] = &[
     },
 ];
 
+/// Only the standalone site lists the hosted service.
+pub(crate) fn pages(cx: &Cx) -> impl Iterator<Item = &'static DocPage> {
+    let hosted = links::hosted(cx);
+    PAGES
+        .iter()
+        .filter(move |page| hosted || page.group != Group::Cloud)
+}
+
 #[component]
 async fn navigation(cx: &Cx) -> Result<impl View> {
+    // A group's heading sits above its first page, as the console rail's do.
+    let mut group = None;
+    let rows: Vec<_> = pages(cx)
+        .map(|page| {
+            let heading = (group != Some(page.group)).then(|| page.group.heading());
+            group = Some(page.group);
+            (heading, page)
+        })
+        .collect();
     Ok(view! {
         <hr class="mx-gutter mt-head shrink-0 border-sidebar-border">
         <nav
@@ -305,12 +340,8 @@ async fn navigation(cx: &Cx) -> Result<impl View> {
         >
             <ul class="flex flex-col gap-(--rail-gutter) text-sm">
                 #[key(page.slug)]
-                for (n, page) in PAGES.iter().enumerate() {
+                for (heading, page) in rows {
                     let current = links::is_doc(cx, page.slug);
-                    // A group's heading sits above its first page, as the console rail's do.
-                    let heading = (n == 0 || PAGES[n - 1].group != page.group).then(
-                        || page.group.heading(),
-                    );
                     <li>
                         if let Some(heading) = heading {
                             <p
@@ -453,7 +484,7 @@ async fn docs(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     Ok(view! {
         docs_shell(
             navigation: view! { navigation() },
-            if let Some(page) = PAGES.iter().find(|page| links::is_doc(cx, page.slug)) {
+            if let Some(page) = pages(cx).find(|page| links::is_doc(cx, page.slug)) {
                 <div
                     data-doc-tools=""
                     role="group"
@@ -542,6 +573,11 @@ fn overview(cx: &Cx) -> BoxView<'_> {
             "Everything above works without one. The optional "
             <a href=(links::doc(cx, "server"))>"Telmoni server"</a>
             " manages workspaces, people and access in a browser console. Signing in leaves your terminal threads on your computer. Thread sync and sharing are planned."
+            if links::hosted(cx) {
+                " "
+                <a href=(links::doc(cx, "cloud"))>"Telmoni Cloud"</a>
+                " runs the server for you."
+            }
             " To run a server yourself, see "
             <a href=(links::doc(cx, "self-hosting"))>"Self-hosting"</a>
             "."
@@ -554,13 +590,15 @@ fn overview(cx: &Cx) -> BoxView<'_> {
         </p>
         <h2>"Every page"</h2>
         #[key(group.heading())]
-        for group in Group::ALL {
+        for group in Group::ALL
+            .into_iter()
+            .filter(|group| pages(cx).any(|page| page.group == *group)) {
             <h3>(group.heading())</h3>
             <ul>
                 #[key(page.slug)]
-                for page in PAGES
-                    .iter()
-                    .filter(|page| !page.slug.is_empty() && page.group == group) {
+                for page in pages(cx).filter(
+                    |page| !page.slug.is_empty() && page.group == group,
+                ) {
                     <li>
                         <a href=(links::doc(cx, page.slug))>(page.title)</a>
                         ": "

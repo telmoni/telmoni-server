@@ -37,12 +37,14 @@ pub fn router(assets: AssetBundle, settings: Settings) -> Router {
         .with(links::Console {
             base: settings.console,
             sign_up: true,
+            hosted: true,
         })
         .build()
 }
 
 /// Render the assistant's export at the canonical site origin during the
 /// server build. The text endpoint needs neither a listener nor bundled assets.
+/// Every server bundles this text, so it leaves the hosted guide out.
 pub async fn bundled_docs() -> std::io::Result<Bytes> {
     let settings =
         Settings::new(DEFAULT_SITE_URL, DEFAULT_CONSOLE_URL).map_err(std::io::Error::other)?;
@@ -51,6 +53,7 @@ pub async fn bundled_docs() -> std::io::Result<Bytes> {
         .with(links::Console {
             base: settings.console,
             sign_up: true,
+            hosted: false,
         })
         .build();
     export::fetch(&site, "/llms-full.txt", topcoat::router::StatusCode::OK).await

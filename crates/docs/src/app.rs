@@ -105,7 +105,7 @@ async fn robots(cx: &Cx) -> Result<String> {
 pub(crate) async fn sitemap(cx: &Cx) -> Result<Sitemap> {
     Ok(Sitemap::new()
         .url(links::home(cx))
-        .urls(docs::PAGES.iter().map(|page| links::doc(cx, page.slug))))
+        .urls(docs::pages(cx).map(|page| links::doc(cx, page.slug))))
 }
 
 /// For language models: what Telmoni is, and where its docs are.
@@ -113,7 +113,7 @@ pub(crate) async fn sitemap(cx: &Cx) -> Result<Sitemap> {
 async fn llms(cx: &Cx) -> Result<String> {
     use std::fmt::Write;
     let mut text = format!("# Telmoni\n\n> {DESCRIPTION}\n\n## Docs\n\n");
-    for page in docs::PAGES {
+    for page in docs::pages(cx) {
         writeln!(
             text,
             "- [{}]({}): {}",

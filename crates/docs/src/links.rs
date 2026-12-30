@@ -21,6 +21,8 @@ pub struct Console {
     pub base: BaseUrl,
     /// Whether people can sign themselves up there: the published site's can.
     pub sign_up: bool,
+    /// Include the hosted service's guides on the standalone site only.
+    pub hosted: bool,
 }
 
 /// A public page of the deployment's own, linked in the footer of every
@@ -77,12 +79,12 @@ pub fn docs(cx: &Cx) -> String {
     href!(docs::index).resolve(cx)
 }
 
-/// A page of the docs by its slug in `docs::PAGES`; the empty slug is the
-/// index.
+/// A page of the docs this site lists (`docs::pages`), by its slug; the
+/// empty slug is the index.
 pub fn doc(cx: &Cx, slug: &str) -> String {
     // A slug is not a handler, so the tests that render the docs check it.
     debug_assert!(
-        docs::PAGES.iter().any(|page| page.slug == slug),
+        docs::pages(cx).any(|page| page.slug == slug),
         "no docs page {slug:?}"
     );
     if slug.is_empty() {
@@ -153,6 +155,11 @@ pub fn sitemap_absolute(cx: &Cx) -> String {
 
 fn console(cx: &Cx) -> &BaseUrl {
     &context::<Console>(cx).base
+}
+
+/// Whether this site lists the hosted service's guides.
+pub fn hosted(cx: &Cx) -> bool {
+    context::<Console>(cx).hosted
 }
 
 pub fn console_home(cx: &Cx) -> String {

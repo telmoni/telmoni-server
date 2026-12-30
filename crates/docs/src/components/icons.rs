@@ -4,6 +4,7 @@ pub use super::shared_icons::*;
 use topcoat::icon::{IconData, iconify::iconify_icon};
 
 pub const CLAUDE: IconData = iconify_icon!("simple-icons:claude");
+pub const CLOUD: IconData = iconify_icon!("lucide:cloud");
 pub const EXTERNAL_LINK: IconData = iconify_icon!("lucide:external-link");
 pub const FILE_CODE: IconData = iconify_icon!("lucide:file-code");
 pub const FILE_TEXT: IconData = iconify_icon!("lucide:file-text");

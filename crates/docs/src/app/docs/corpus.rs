@@ -8,13 +8,13 @@ use topcoat::{
     view::{ViewExt, view},
 };
 
-use super::{DocPage, Format, PAGES};
+use super::{DocPage, Format, pages};
 use crate::links;
 
 /// The assistant reads `llms-full.txt` as a sequence of titled, sourced articles.
 pub(crate) async fn full_text(cx: &Cx) -> Result<String> {
     let mut text = String::new();
-    for page in PAGES {
+    for page in pages(cx) {
         if !text.is_empty() {
             text.push('\n');
         }

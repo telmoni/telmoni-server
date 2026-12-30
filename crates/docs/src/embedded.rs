@@ -80,6 +80,7 @@ pub fn mount_docs(
         .with(Console {
             base: base.clone(),
             sign_up,
+            hosted: false,
         })
         .with(mount)
         .build();
