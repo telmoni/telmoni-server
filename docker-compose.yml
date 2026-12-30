@@ -1,0 +1,60 @@
+# The local services. Driven by `cargo xtask db` / `db stop`.
+name: telmoni
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17
+    container_name: telmoni-postgres
+    environment:
+      POSTGRES_USER: telmoni
+      POSTGRES_PASSWORD: telmoni_dev
+      POSTGRES_DB: telmoni
+    command: ["postgres", "-c", "max_connections=300"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telmoni -d telmoni"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # An OpenID Connect provider to sign in through (dev/dex.yaml): the issuer is
+  # http://127.0.0.1:5556/dex, and Ada and Grace sign in with `password`.
+  dex:
+    image: ghcr.io/dexidp/dex:v2.46.1
+    container_name: telmoni-dex
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    ports:
+      - "127.0.0.1:5556:5556"
+    volumes:
+      - ./dev/dex.yaml:/etc/dex/config.yaml:ro
+      - ./dev/dex-theme:/srv/dex/web/themes/telmoni:ro
+      # Dex's own header and footer, plus the console sign-in page's footer
+      # and the script that follows the app's switches.
+      - ./dev/dex-templates/header.html:/srv/dex/web/templates/header.html:ro
+      - ./dev/dex-templates/footer.html:/srv/dex/web/templates/footer.html:ro
+      # The app's own tab icons, so its tab looks like every other page's.
+      - ./crates/docs/assets/brand/favicon.ico:/srv/dex/web/static/favicon.ico:ro
+      - ./crates/docs/assets/brand/icon.svg:/srv/dex/web/static/icon.svg:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5556/dex/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Catches the mail the app sends (invitations): SMTP on 1025, a web inbox
+  # on http://127.0.0.1:8025.
+  mailpit:
+    image: axllent/mailpit:v1.27.11
+    container_name: telmoni-mailpit
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
+volumes:
+  postgres_data:
+    name: telmoni-postgres-data
