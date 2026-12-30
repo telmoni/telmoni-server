@@ -242,6 +242,9 @@ fn the_assistant_export_loads_as_a_local_file() {
     assert!(BUNDLED_DOCS.contains("AGENT_DOCS_FILE | Optional path to a local file"));
     assert!(!BUNDLED_DOCS.contains("Required when AGENT_MODEL_PROVIDER is set."));
     assert!(!BUNDLED_DOCS.contains("<h2>"));
+    // The assistant of a server somebody runs knows no guide to the hosted one.
+    assert_eq!(pages.source("/docs/cloud"), None);
+    assert!(!BUNDLED_DOCS.contains("Telmoni Cloud"));
 }
 
 #[test]

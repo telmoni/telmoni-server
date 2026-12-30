@@ -605,6 +605,193 @@ async fn the_docs_state_defaults_for_every_server() {
     }
 }
 
+/// The terminal app is what people use and the server is optional, so its
+/// guides come last in the index, the sidebar and the overview. Having the
+/// server run for you comes between the two.
+#[tokio::test]
+async fn the_terminal_guides_come_before_the_servers() {
+    let site = site();
+    let index = get(&site, "/llms.txt").await.body;
+    let place = |path: &&str| {
+        index
+            .find(&format!("]({SITE}{path})"))
+            .unwrap_or_else(|| panic!("{path}"))
+    };
+    let (terminal, optional) = GUIDES.split_at(11);
+    let (cloud, server) = optional.split_at(1);
+    assert_eq!(terminal.last(), Some(&"/docs/local-data"));
+    assert_eq!(cloud, ["/docs/cloud"]);
+    assert_eq!(server.first(), Some(&"/docs/server"));
+    let last_terminal = terminal.iter().map(place).max().unwrap();
+    let first_server = server.iter().map(place).min().unwrap();
+    assert!(last_terminal < place(&cloud[0]), "{index}");
+    assert!(place(&cloud[0]) < first_server, "{index}");
+
+    let page = get(&site, "/docs").await.body;
+    let mut rest = between(&page, r#"aria-label="Docs""#, "</nav>");
+    let sitemap = get(&site, "/sitemap.xml").await.body;
+    let full = get(&site, "/llms-full.txt").await.body;
+    let markdown = get(&site, "/docs/export/index.md").await.body;
+    let (_, contents) = markdown.split_once("## Every page").unwrap();
+    for (text, prefix, suffix, expected) in [
+        (rest, r#"href=""#, "\"", GUIDES),
+        (index.as_str(), "](https://site.test", ")", GUIDES),
+        (full.as_str(), "\nSource: https://site.test", "\n", GUIDES),
+        (sitemap.as_str(), "<loc>https://site.test", "</loc>", GUIDES),
+        (contents, "](https://site.test", ")", &GUIDES[1..]),
+    ] {
+        let paths: Vec<_> = text
+            .split(prefix)
+            .skip(1)
+            .map(|entry| entry.split_once(suffix).unwrap().0)
+            .filter(|path| path.starts_with("/docs"))
+            .collect();
+        assert_eq!(paths, expected, "{prefix}");
+    }
+    for (heading, first) in [
+        ("Get started", "/docs"),
+        ("In a thread", "/docs/permissions"),
+        ("Reference", "/docs/reference"),
+        ("Telmoni Cloud", "/docs/cloud"),
+        ("Telmoni Server", "/docs/server"),
+    ] {
+        let (_, group) = rest
+            .split_once(&format!(">{heading}</p>"))
+            .unwrap_or_else(|| panic!("{heading}"));
+        let link = between(group, "<a ", ">");
+        assert!(link.contains(&format!(r#"href="{first}""#)), "{heading}");
+        rest = group;
+    }
+    assert!(!rest.contains("docs-group"), "the server's guides are last");
+    for path in server {
+        assert!(rest.contains(&format!(r#"href="{path}""#)), "{path}");
+    }
+
+    let overview = get(&site, "/docs/export/index.txt").await.body;
+    let mut rest = overview.as_str();
+    for step in [
+        "you need no Telmoni account or server",
+        "Start in your terminal",
+        "Start your first thread",
+        "Work in a thread",
+        "The server is optional",
+        "Everything above works without one",
+        "Every page",
+        "Get started",
+        "In a thread",
+        "Reference",
+        "Telmoni Cloud",
+        "Telmoni Server",
+    ] {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("{step}")).1;
+    }
+    // The console's first steps are in the server's own guide.
+    assert!(!overview.contains("Manage → Members"));
+}
+
+/// Only the published site includes the hosted guide.
+#[tokio::test]
+async fn the_hosted_guide_is_published_and_left_out_of_the_bundled_text() {
+    let site = site();
+    let guide = get(&site, "/docs/export/cloud.md").await;
+    assert_eq!(guide.status, StatusCode::OK);
+    let mut rest = guide.body.as_str();
+    for step in [
+        "# Start on Telmoni Cloud",
+        "the Telmoni server, run for you",
+        &format!("[Sign up]({CONSOLE}/auth/sign-up)"),
+        &format!("[sign in]({CONSOLE}/auth/sign-in)"),
+        "Manage → Members",
+        "```\ntelmoni login\ntelmoni whoami\ntelmoni workspace list\n```",
+        "`telmoni login --device`",
+        "`https://cloud.telmoni.com`",
+        "| What | Telmoni Cloud | A server you run |",
+        "Settings → Billing",
+        "workspace owner’s daily allowance",
+        "It resets at midnight UTC.",
+        "Signing in does not upload your threads or file snapshots.",
+        "Settings → Privacy",
+    ] {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("{step}")).1;
+    }
+
+    let index = get(&site, "/llms.txt").await.body;
+    assert!(index.contains(&format!("- [Start on Telmoni Cloud]({SITE}/docs/cloud): ")));
+    let sitemap = get(&site, "/sitemap.xml").await.body;
+    assert!(sitemap.contains(&format!("<loc>{SITE}/docs/cloud</loc>")));
+    let overview = get(&site, "/docs/export/index.md").await.body;
+    assert!(overview.contains(&format!(
+        "[Telmoni Cloud]({SITE}/docs/cloud) runs the server for you. To run a server yourself"
+    )));
+    let server = get(&site, "/docs/export/server.md").await.body;
+    assert!(server.contains(&format!(
+        "For [Telmoni Cloud]({SITE}/docs/cloud), leave the address out."
+    )));
+
+    let bundled = telmoni_docs::bundled_docs().await.unwrap();
+    let bundled = std::str::from_utf8(&bundled).unwrap();
+    for absent in ["Telmoni Cloud", "cloud.telmoni.com", "/docs/cloud"] {
+        assert!(!bundled.contains(absent), "{absent}");
+    }
+    // Every other guide is there, each with the address it is published at.
+    assert_eq!(bundled.matches("\nSource: ").count(), GUIDES.len() - 1);
+    for path in GUIDES.iter().filter(|path| **path != "/docs/cloud") {
+        let source = format!("\nSource: https://telmoni.com{path}\n");
+        assert!(bundled.contains(&source), "{path}");
+    }
+    assert!(bundled.contains("Thread sync and sharing are planned. To run a server yourself"));
+    assert!(bundled.contains("Replace the example hostname with yours.\n"));
+}
+
+/// One task runs through the thread guides: planned by one agent, built by
+/// another, inspected, reviewed by a third and brought back to the first with
+/// nothing pasted. The index lists those guides as the task meets them.
+#[tokio::test]
+async fn the_thread_guides_follow_one_task_to_its_review_and_back() {
+    let site = site();
+    let guide = get(&site, "/docs/export/hand-offs.txt").await.body;
+    let full = get(&site, "/llms-full.txt").await.body;
+    for text in [guide.as_str(), between(&full, "/docs/hand-offs\n", "\n# ")] {
+        let mut rest = text;
+        for step in [
+            "/codex Implement",
+            "Returning agents get what they missed",
+            "/antigravity Review",
+        ] {
+            rest = rest.split_once(step).unwrap_or_else(|| panic!("{step}")).1;
+        }
+    }
+    let mut rest = guide.as_str();
+    for step in [
+        "Plan a CSV export. Keep the usual output unchanged.\nUse account_id, name and email in that order.",
+        "@codex Implement the agreed plan.",
+        "@agy",
+        "/changes\n@antigravity Review the diff against the plan.",
+        "It receives the findings without you quoting them.",
+        "@codex Address the review findings",
+        "@claude Which findings still need work?",
+        "You paste nothing in.",
+    ] {
+        rest = rest.split_once(step).unwrap_or_else(|| panic!("{step}")).1;
+    }
+    let notes = get(&site, "/docs/export/notes.txt").await.body;
+    assert!(notes.contains("/note decision: The columns are account_id, name and email"));
+
+    let index = get(&site, "/llms.txt").await.body;
+    let mut rest = index.as_str();
+    for path in [
+        "/docs/permissions",
+        "/docs/hand-offs",
+        "/docs/notes",
+        "/docs/changes",
+        "/docs/reviewers",
+        "/docs/threads",
+    ] {
+        let link = format!("]({SITE}{path})");
+        rest = rest.split_once(&link).unwrap_or_else(|| panic!("{path}")).1;
+    }
+}
+
 #[tokio::test]
 async fn the_terminal_guides_distinguish_local_threads_from_the_server() {
     let site = site();
@@ -1124,6 +1311,114 @@ async fn the_docs_sidebar_replaces_the_public_header_on_every_guide() {
         assert!(appearance.contains("Appearance") && appearance.contains("docs-row"));
         assert!(start_tag(rail, r#"id="appearance-menu""#).contains(r#"popover="auto""#));
     }
+}
+
+/// The rail's Search opens a list of every guide under it, as the console's
+/// opens its pages. The script's field narrows the list by title, then by the
+/// guides' text, which it reads from the file language models get.
+#[tokio::test]
+async fn the_docs_rail_searches_the_guides() {
+    let site = site();
+    let page = get(&site, "/docs/members").await.body;
+    let body = between(&page, "<body>", "</body>");
+    let rail = between(body, "<aside", "</aside>");
+    let button = start_tag(rail, r#"popovertarget="docs-search""#);
+    for part in [
+        r#"aria-label="Search""#,
+        r#"aria-keyshortcuts="Meta+K Control+K""#,
+        r#"title="Search""#,
+        "docs-row",
+        "h-control",
+        "bg-sidebar-accent",
+    ] {
+        assert!(button.contains(part), "{part} in {button}");
+    }
+    // Under the brand and above the guides, a rail gap from their divider.
+    let brand = rail.find(r#"aria-label="Telmoni""#).unwrap();
+    let search = rail.find(r#"popovertarget="docs-search""#).unwrap();
+    let divider = rail.find("<hr").unwrap();
+    let guides = rail.find(r#"aria-label="Docs""#).unwrap();
+    assert!(brand < search && search < divider && divider < guides);
+    assert!(between(rail, "<hr", ">").contains("mt-(--rail-gutter)"));
+
+    // Outside the drawer, so the shortcut opens it while the drawer is closed.
+    assert!(!rail.contains(r#"id="docs-search""#));
+    let panel = start_tag(body, r#"id="docs-search""#);
+    for part in [
+        r#"popover="auto""#,
+        r#"role="dialog""#,
+        r#"aria-label="Search""#,
+        r#"data-index="/llms-full.txt""#,
+        "docs-menu",
+        "w-sidebar",
+        "backdrop:bg-black/20",
+    ] {
+        assert!(panel.contains(part), "{part} in {panel}");
+    }
+    let input = start_tag(body, r#"id="docs-search-input""#);
+    assert!(input.contains(r#"type="search""#) && input.contains(r#"autofocus="""#));
+    assert!(input.contains(r#"aria-controls="docs-search-results""#));
+    assert!(start_tag(body, r#"id="docs-search-status""#).contains(r#"role="status""#));
+    let results = between(
+        body,
+        r#"id="docs-search-results""#,
+        r#"id="docs-search-none""#,
+    );
+    assert_eq!(results.matches("<a ").count(), GUIDES.len());
+    let full = get(&site, "/llms-full.txt").await.body;
+    let mut articles = full.split("\n# ");
+    let mut remaining = results;
+    for path in GUIDES {
+        let article = articles.next().unwrap().trim_start_matches("# ");
+        let (title, text) = article.split_once('\n').unwrap();
+        let header = format!("Source: {SITE}{path}\n\n");
+        let text = text
+            .strip_prefix(&header)
+            .unwrap_or_else(|| panic!("{path}"));
+        let (heading, content) = text.split_once('\n').unwrap();
+        assert_eq!(
+            heading,
+            if *path == "/docs" {
+                "Telmoni docs"
+            } else {
+                title
+            }
+        );
+        assert!(!content.trim().is_empty());
+        let href = format!(r#"href="{path}""#);
+        let (_, entry) = remaining
+            .split_once(&href)
+            .unwrap_or_else(|| panic!("{path}"));
+        let (shown, tail) = entry.split_once("</a>").unwrap();
+        assert!(shown.contains(&format!(">{title}</span>")), "{path}");
+        assert!(shown.contains("data-snippet="), "{path}");
+        remaining = tail;
+        let row = start_tag(results, &format!(r#"href="{path}""#));
+        assert!(
+            row.contains("docs-row") && row.contains("data-search="),
+            "{row}"
+        );
+    }
+    assert!(articles.next().is_none());
+    // A row is found by its title, its section and its summary.
+    let row = start_tag(results, r#"href="/docs/changes""#);
+    assert!(
+        row.contains(r#"data-search="changes and undo in a thread "#),
+        "{row}"
+    );
+    let shown = between(results, r#"href="/docs/changes""#, "</a>");
+    assert!(shown.contains(">Changes and undo</span>") && shown.contains(">In a thread</span>"));
+    assert!(start_tag(shown, "data-snippet=").contains(r#"hidden="""#));
+    assert!(start_tag(body, r#"id="docs-search-none""#).contains(r#"hidden="""#));
+    assert!(between(body, r#"id="docs-search-none""#, "</p>").ends_with("Nothing matches."));
+
+    let script = include_str!("../src/docs.js");
+    assert!(script.contains(r#"getElementById("docs-search")"#));
+    assert!(page.contains("if (search) setupSearch(search);"));
+    let overview = get(&site, "/docs/export/index.txt").await.body;
+    assert!(overview.contains(
+        "Search, at the top of the sidebar, finds guides by their titles and by words in their text. ⌘K (Ctrl K) opens it."
+    ));
 }
 
 /// The desktop sidebar doubles as the phone's native drawer, including without a script.

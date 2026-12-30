@@ -3632,6 +3632,7 @@ async fn the_site_preview_shares_the_console_origin_without_moving_console_route
         assert_eq!(reply.status, StatusCode::OK);
         assert!(reply.body.contains(&format!("{BASE}/docs/mcp")));
     }
+    assert_local_guide_index(&app).await;
     let discovery = app
         .get("/.well-known/oauth-authorization-server", None)
         .await;
@@ -5127,6 +5128,11 @@ async fn self_hosted_guides_are_local_and_independent_of_sign_in(pool: PgPool) {
         assert_eq!(guide.status, StatusCode::OK);
         assert!(guide.body.contains("MCP clients"));
         assert!(guide.body.contains(r#"href="/docs/export/mcp.md""#));
+        // Search reads this server's own guides.
+        assert!(
+            start_tag(&guide.body, r#"id="docs-search""#)
+                .contains(r#"data-index="/llms-full.txt""#)
+        );
         let menu = between(&guide.body, r#"id="docs-links""#, "</aside>");
         for (path, for_signed_in) in [("/auth/sign-in", false), ("/auth", true)] {
             let link = start_tag(menu, &format!(r#"href="{BASE}{path}""#));
@@ -5167,6 +5173,7 @@ async fn self_hosted_guides_are_local_and_independent_of_sign_in(pool: PgPool) {
     let markdown = app.get("/docs/export/index.md", None).await;
     assert_eq!(markdown.status, StatusCode::OK);
     assert!(markdown.body.contains(&format!("{BASE}/docs/members")));
+    assert_local_guide_index(&app).await;
     let discovery = app
         .get("/.well-known/oauth-authorization-server", None)
         .await;
@@ -5175,6 +5182,58 @@ async fn self_hosted_guides_are_local_and_independent_of_sign_in(pool: PgPool) {
         format!("{BASE}/docs/mcp")
     );
     for path in ["/docs/export/unknown.txt", "/website", "/settings/billing"] {
+        assert_eq!(
+            app.get(path, None).await.status,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+}
+
+async fn assert_local_guide_index(app: &App) {
+    let overview = app.get("/docs", None).await;
+    let panel = start_tag(&overview.body, r#"id="docs-search""#);
+    let index = between(panel, r#"data-index=""#, "\"");
+    assert_eq!(index, "/llms-full.txt");
+    let results = between(
+        &overview.body,
+        r#"id="docs-search-results""#,
+        r#"id="docs-search-none""#,
+    );
+    let rows: Vec<_> = results
+        .split(r#"href=""#)
+        .skip(1)
+        .map(|row| row.split_once('"').unwrap().0)
+        .collect();
+    let full = app.get(index, None).await;
+    let sources: Vec<_> = full
+        .body
+        .lines()
+        .filter_map(|line| line.strip_prefix("Source: "))
+        .map(|url| url.strip_prefix(BASE).unwrap())
+        .collect();
+    assert_eq!(rows, sources);
+    assert!(rows.contains(&"/docs/reference"));
+    for path in [
+        "/docs",
+        "/docs/server",
+        "/docs/export/index.md",
+        "/docs/export/server.txt",
+        "/llms.txt",
+        "/llms-full.txt",
+        "/sitemap.xml",
+    ] {
+        let reply = app.get(path, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        for absent in ["Telmoni Cloud", "cloud.telmoni.com", "/docs/cloud"] {
+            assert!(!reply.body.contains(absent), "{absent} in {path}");
+        }
+    }
+    for path in [
+        "/docs/cloud",
+        "/docs/export/cloud.md",
+        "/docs/export/cloud.txt",
+    ] {
         assert_eq!(
             app.get(path, None).await.status,
             StatusCode::NOT_FOUND,
