@@ -1,0 +1,729 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Telmoni",
+    "version": "1.0.0",
+    "description": "Use HTTPS outside loopback. JSON objects are UTF-8. Keep bearer credentials private. UUIDs must be lowercase and hyphenated. Successful writes are atomic. Human-approved sessions and workspace API keys are distinct."
+  },
+  "tags": [
+    {"name":"Sessions"},
+    {"name":"Workspaces"},
+    {"name":"ApiKeys"}
+  ],
+  "paths": {
+    "/v1/auth/browser-sign-ins": {
+      "post": {
+        "tags": ["Sessions"],
+        "operationId": "startBrowserSignIn",
+        "summary": "Start a sign-in approved in the browser on the client's own computer. Listen on 127.0.0.1 first.",
+        "parameters": [
+          {
+            "name": "User-Agent",
+            "in": "header",
+            "schema": {"type":"string"},
+            "description": "Names the client on the approval page. Send telmoni-python/1.2.0, telmoni-typescript/1.2.0, telmoni-rust/1.2.0 or telmoni-go/1.2.0 with your version in numbers and dots, up to 16 characters, and nothing after it. The CLI sends telmoni-cli/1.2.0 (linux; x86_64). Anything else shows as an unknown client."
+          }
+        ],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "description": "Send port, the S256 code_challenge of a fresh code_verifier and a fresh state.",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/NewBrowserSignIn"},
+              "example": {
+                "port": 49152,
+                "code_challenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "state": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Open authorization_uri in a browser. The answer arrives at http://127.0.0.1:{port}/callback with state and either code or error=access_denied. Check state first. Redeem code once within two minutes. A wrong verifier spends it. Ending any browser session of the approver voids outstanding codes.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/BrowserSignIn"},
+                "example": {
+                  "authorization_uri": "https://example.org/device/browser?port=49152&code_challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&state=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                }
+              }
+            }
+          },
+          "422": {"$ref":"#/components/responses/Status422"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      }
+    },
+    "/v1/auth/device-codes": {
+      "post": {
+        "tags": ["Sessions"],
+        "operationId": "startDeviceSignIn",
+        "summary": "Start a ten-minute approval. Claim within two minutes of approval.",
+        "parameters": [
+          {
+            "name": "User-Agent",
+            "in": "header",
+            "schema": {"type":"string"},
+            "description": "Names the client on the approval page. Send telmoni-python/1.2.0, telmoni-typescript/1.2.0, telmoni-rust/1.2.0 or telmoni-go/1.2.0 with your version in numbers and dots, up to 16 characters, and nothing after it. The CLI sends telmoni-cli/1.2.0 (linux; x86_64). Anything else shows as an unknown client."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Device"},
+                "example": {
+                  "device_code": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                  "user_code": "BCDF-GHJK",
+                  "verification_uri": "https://example.org/device",
+                  "verification_uri_complete": "https://example.org/device?code=BCDF-GHJK",
+                  "expires_in": 600,
+                  "interval": 5
+                }
+              }
+            }
+          },
+          "429": {"$ref":"#/components/responses/Status429"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      }
+    },
+    "/v1/auth/token": {
+      "post": {
+        "tags": ["Sessions"],
+        "operationId": "exchangeToken",
+        "summary": "Trade an approved sign-in for a session, once. Send code with code_verifier, or poll with device_code once per interval. On slow_down add five seconds up to 60. Stop on denial, expiry or invalid grant.",
+        "parameters": [],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "description": "Send device_code from the device response, or the code your browser sign-in received with its code_verifier. Send at most 1024 bytes on the wire.",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/TokenRequest"},
+              "example": {"device_code":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Token"},
+                "example": {"access_token":"tmc_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","token_type":"Bearer","expires_in":7776000}
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/Status400"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      }
+    },
+    "/v1/auth/session": {
+      "get": {
+        "tags": ["Sessions"],
+        "operationId": "getSession",
+        "summary": "Read the signed-in identity and remaining seconds",
+        "parameters": [],
+        "security": [{"Session":[]}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Me"},
+                "example": {
+                  "id": "01943911-1b00-7001-8000-000000000001",
+                  "name": "Ada",
+                  "display_name": null,
+                  "email": null,
+                  "expires_in": 7775900
+                }
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Status401"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      },
+      "delete": {
+        "tags": ["Sessions"],
+        "operationId": "endSession",
+        "summary": "End only this session",
+        "parameters": [],
+        "security": [{},{"Session":[]}],
+        "responses": {"204":{"description":"Session ended or absent"},"500":{"$ref":"#/components/responses/Status500"}}
+      }
+    },
+    "/v1/workspaces": {
+      "get": {
+        "tags": ["Workspaces"],
+        "operationId": "listWorkspaces",
+        "summary": "Oldest membership first. Refresh on membership changes.",
+        "description": "Pass the opaque membership UUID returned as next to after. A workspace ID is not a cursor. If the anchor membership ends, even after readmission, restart on 409 feed_changed.",
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {"$ref":"#/components/schemas/Id"},
+            "description": "Use the previous page’s next value. Omit on the first page."
+          }
+        ],
+        "security": [{"Session":[]}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Workspaces"},
+                "example": {"workspaces":[{"id":"01943911-1b00-7001-8000-000000000001","name":"Lab","default":true}]}
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Status401"},
+          "409": {"$ref":"#/components/responses/Status409"},
+          "422": {"$ref":"#/components/responses/Status422"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      },
+      "post": {
+        "tags": ["Workspaces"],
+        "operationId": "createWorkspace",
+        "summary": "Create a workspace and become its owner",
+        "description": "Generate one request UUID for each workspace. Repeating it returns the workspace already created, so retry an ambiguous failure with the same one.",
+        "parameters": [],
+        "security": [{"Session":[]}],
+        "requestBody": {
+          "required": true,
+          "description": "JSON object of at most 65536 bytes on the wire.",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/NewWorkspace"},
+              "example": {"request":"01943911-1b00-7001-8000-000000000003","name":"Lab"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Workspace"},
+                "example": {"id":"01943911-1b00-7001-8000-000000000001","name":"Lab","default":false}
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Status401"},
+          "403": {"$ref":"#/components/responses/Status403"},
+          "409": {"$ref":"#/components/responses/Status409"},
+          "422": {"$ref":"#/components/responses/Status422"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      }
+    },
+    "/v1/workspaces/{workspace}": {
+      "get": {
+        "tags": ["Workspaces"],
+        "operationId": "getWorkspace",
+        "summary": "Read the workspace a workspace API key opens",
+        "parameters": [
+          {"name":"workspace","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "security": [{"WorkspaceKey":[]}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/KeyWorkspace"},
+                "example": {"id":"01943911-1b00-7001-8000-000000000001","name":"Lab"}
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Status401"},
+          "404": {"$ref":"#/components/responses/Status404"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      },
+      "delete": {
+        "tags": ["Workspaces"],
+        "operationId": "deleteWorkspace",
+        "summary": "Delete a workspace and everything in it as its owner",
+        "description": "Permanent, and allowed while writes are restricted. Confirm with the person first. The default workspace returns 422 because it ends with the account. A workspace already deleted returns 404.",
+        "parameters": [
+          {"name":"workspace","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "security": [{"Session":[]}],
+        "responses": {
+          "204": {"description":"Workspace deleted"},
+          "401": {"$ref":"#/components/responses/Status401"},
+          "403": {"$ref":"#/components/responses/Status403"},
+          "404": {"$ref":"#/components/responses/Status404"},
+          "422": {"$ref":"#/components/responses/Status422"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      }
+    },
+    "/v1/workspaces/{workspace}/api-keys": {
+      "get": {
+        "tags": ["ApiKeys"],
+        "operationId": "listApiKeys",
+        "summary": "List active workspace API key IDs in ascending order as an owner or admin",
+        "parameters": [
+          {"name":"workspace","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {"$ref":"#/components/schemas/Id"},
+            "description": "Use the previous page’s next value. Omit on the first page."
+          }
+        ],
+        "security": [{"Session":[]}],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Credentials"},
+                "example": {"items":[{"id":"01943911-1b00-7001-8000-000000000002"}]}
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Status401"},
+          "403": {"$ref":"#/components/responses/Status403"},
+          "404": {"$ref":"#/components/responses/Status404"},
+          "422": {"$ref":"#/components/responses/Status422"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        },
+        "description": "Up to 100 records. Pass next as after. Concurrent insertions before the anchor appear on a fresh listing."
+      },
+      "post": {
+        "tags": ["ApiKeys"],
+        "operationId": "issueApiKey",
+        "summary": "Issue a workspace API key once as an owner or admin. Revoke a lost key before replacing it.",
+        "parameters": [
+          {"name":"workspace","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "security": [{"Session":[]}],
+        "requestBody": {
+          "required": true,
+          "description": "JSON object of at most 65536 bytes on the wire.",
+          "content": {
+            "application/json": {
+              "schema": {"$ref":"#/components/schemas/Credential"},
+              "example": {"id":"01943911-1b00-7001-8000-000000000002"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {"$ref":"#/components/schemas/Issued"},
+                "example": {"id":"01943911-1b00-7001-8000-000000000002","secret":"tmp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+              }
+            }
+          },
+          "401": {"$ref":"#/components/responses/Status401"},
+          "403": {"$ref":"#/components/responses/Status403"},
+          "404": {"$ref":"#/components/responses/Status404"},
+          "409": {"$ref":"#/components/responses/Status409"},
+          "422": {"$ref":"#/components/responses/Status422"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        }
+      }
+    },
+    "/v1/workspaces/{workspace}/api-keys/{key}": {
+      "delete": {
+        "tags": ["ApiKeys"],
+        "operationId": "revokeApiKey",
+        "summary": "Revoke an API key even while writes are restricted",
+        "parameters": [
+          {"name":"workspace","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}},
+          {"name":"key","in":"path","required":true,"schema":{"$ref":"#/components/schemas/Id"}}
+        ],
+        "security": [{"Session":[]}],
+        "responses": {
+          "200": {"description":"Success","content":{"application/json":{"schema":{"type":"boolean"},"example":true}}},
+          "401": {"$ref":"#/components/responses/Status401"},
+          "403": {"$ref":"#/components/responses/Status403"},
+          "404": {"$ref":"#/components/responses/Status404"},
+          "500": {"$ref":"#/components/responses/Status500"}
+        },
+        "description": "Reserve even an unseen key ID against a delayed issue request. Revoking again succeeds."
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "Session": {"type":"http","scheme":"bearer","description":"Device-approved 90-day session."},
+      "WorkspaceKey": {"type":"http","scheme":"bearer","description":"Secret scoped to one workspace. Only server-side callers."}
+    },
+    "schemas": {
+      "Id": {
+        "type": "string",
+        "format": "uuid",
+        "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      },
+      "Error": {
+        "type": "object",
+        "description": "Use code for control flow. For feed_changed restart the list. Refresh state before retrying a conflict.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": [
+              "unauthenticated",
+              "forbidden",
+              "workspace_restricted",
+              "not_found",
+              "resource_not_found",
+              "invalid",
+              "conflict",
+              "internal",
+              "rate_limited",
+              "feed_changed"
+            ]
+          },
+          "error": {"type":"string"}
+        },
+        "required": ["code","error"],
+        "additionalProperties": false
+      },
+      "Device": {
+        "type": "object",
+        "properties": {
+          "device_code": {"type":"string"},
+          "user_code": {"type":"string"},
+          "verification_uri": {"type":"string","format":"uri"},
+          "verification_uri_complete": {"type":"string","format":"uri"},
+          "expires_in": {"type":"integer","minimum":1,"maximum":600},
+          "interval": {"type":"integer","minimum":1,"maximum":60}
+        },
+        "required": ["device_code","user_code","verification_uri","verification_uri_complete","expires_in","interval"],
+        "additionalProperties": false
+      },
+      "NewBrowserSignIn": {
+        "type": "object",
+        "properties": {
+          "port": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535,
+            "description": "The port the client listens on at 127.0.0.1."
+          },
+          "code_challenge": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 43,
+            "description": "The SHA-256 of code_verifier in canonical unpadded base64url (RFC 7636, S256)."
+          },
+          "state": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 43,
+            "description": "32 random bytes in base64url, fresh for each sign-in."
+          }
+        },
+        "required": ["port", "code_challenge", "state"],
+        "additionalProperties": true
+      },
+      "BrowserSignIn": {
+        "type": "object",
+        "properties": {
+          "authorization_uri": {
+            "type": "string",
+            "format": "uri"
+          }
+        },
+        "required": ["authorization_uri"],
+        "additionalProperties": false
+      },
+      "TokenRequest": {
+        "oneOf": [
+          {"$ref":"#/components/schemas/Poll"},
+          {"$ref":"#/components/schemas/Redemption"}
+        ]
+      },
+      "Redemption": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 43,
+            "description": "The code the browser brought to the client's port."
+          },
+          "code_verifier": {
+            "type": "string",
+            "minLength": 43,
+            "maxLength": 128,
+            "description": "What code_challenge was made from."
+          }
+        },
+        "required": ["code", "code_verifier"],
+        "additionalProperties": true
+      },
+      "Poll": {
+        "type": "object",
+        "properties": {
+          "device_code": {"type":"string","description":"Opaque device code returned at the start of this sign-in."}
+        },
+        "required": ["device_code"],
+        "additionalProperties": true
+      },
+      "PollError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string",
+            "enum": ["authorization_pending","slow_down","expired_token","access_denied","invalid_grant"]
+          }
+        },
+        "required": ["error"],
+        "additionalProperties": false
+      },
+      "Token": {
+        "type": "object",
+        "properties": {
+          "access_token": {"type":"string","pattern":"^tmc_[A-Za-z0-9_-]{43}$"},
+          "token_type": {"type":"string","enum":["Bearer"]},
+          "expires_in": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64",
+            "description": "Decode as a lossless signed 64-bit integer, including in JavaScript."
+          }
+        },
+        "required": ["access_token","token_type","expires_in"],
+        "additionalProperties": false
+      },
+      "Me": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref":"#/components/schemas/Id"},
+          "email": {"oneOf":[{"type":"string"},{"type":"null"}]},
+          "name": {"oneOf":[{"type":"string"},{"type":"null"}]},
+          "display_name": {"oneOf":[{"type":"string"},{"type":"null"}]},
+          "expires_in": {
+            "type": "integer",
+            "minimum": 0,
+            "format": "int64",
+            "description": "Decode as a lossless signed 64-bit integer, including in JavaScript."
+          }
+        },
+        "required": ["id","email","name","display_name","expires_in"],
+        "additionalProperties": false
+      },
+      "Workspace": {
+        "type": "object",
+        "properties": {"id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"},"default":{"type":"boolean"}},
+        "required": ["id","name","default"],
+        "additionalProperties": false
+      },
+      "NewWorkspace": {
+        "type": "object",
+        "properties": {"request":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"}},
+        "required": ["request","name"],
+        "additionalProperties": false
+      },
+      "KeyWorkspace": {
+        "type": "object",
+        "properties": {"id":{"$ref":"#/components/schemas/Id"},"name":{"type":"string"}},
+        "required": ["id","name"],
+        "additionalProperties": false
+      },
+      "Workspaces": {
+        "type": "object",
+        "properties": {
+          "workspaces": {"type":"array","items":{"$ref":"#/components/schemas/Workspace"},"minItems":0,"maxItems":100},
+          "next": {"$ref":"#/components/schemas/Id"}
+        },
+        "required": ["workspaces"],
+        "additionalProperties": false
+      },
+      "Credential": {
+        "type": "object",
+        "properties": {"id":{"$ref":"#/components/schemas/Id"}},
+        "required": ["id"],
+        "additionalProperties": false
+      },
+      "Issued": {
+        "type": "object",
+        "properties": {
+          "id": {"$ref":"#/components/schemas/Id"},
+          "secret": {
+            "type": "string",
+            "pattern": "^tmp_[A-Za-z0-9_-]{43}$",
+            "description": "Returned once. Do not log or distribute to browsers."
+          }
+        },
+        "required": ["id","secret"],
+        "additionalProperties": false
+      },
+      "Credentials": {
+        "type": "object",
+        "properties": {
+          "items": {"type":"array","items":{"$ref":"#/components/schemas/Credential"},"minItems":0,"maxItems":100},
+          "next": {"$ref":"#/components/schemas/Id"}
+        },
+        "required": ["items"],
+        "additionalProperties": false
+      }
+    },
+    "responses": {
+      "Status400": {
+        "description": "Device polling state or invalid grant",
+        "content": {
+          "application/json": {"schema":{"$ref":"#/components/schemas/PollError"},"example":{"error":"authorization_pending"}}
+        }
+      },
+      "Status401": {
+        "description": "Supply a live credential for this operation",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {"code":{"type":"string","enum":["unauthenticated"]}}
+                }
+              ]
+            },
+            "example": {"code":"unauthenticated","error":"A valid access token is required."}
+          }
+        },
+        "headers": {"WWW-Authenticate":{"required":true,"schema":{"type":"string","enum":["Bearer"]}}}
+      },
+      "Status403": {
+        "description": "Access refused or restricted",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {"code":{"type":"string","enum":["forbidden","workspace_restricted"]}}
+                }
+              ]
+            },
+            "example": {"code":"forbidden","error":"You cannot manage API keys in this workspace."}
+          }
+        }
+      },
+      "Status404": {
+        "description": "Resource absent or inaccessible",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {"code":{"type":"string","enum":["not_found","resource_not_found"]}}
+                }
+              ]
+            },
+            "example": {"code":"not_found","error":"No such workspace, or you are not a member of it."}
+          }
+        }
+      },
+      "Status409": {
+        "description": "Resolve the conflict using code",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "enum": [
+                        "conflict",
+                        "feed_changed"
+                      ]
+                    }
+                  }
+                }
+              ]
+            },
+            "example": {"code":"conflict","error":"Credential ID already used. If you lost the secret, revoke this ID and issue a new key with a fresh ID."}
+          }
+        }
+      },
+      "Status422": {
+        "description": "Invalid payload, size or cursor",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {"code":{"type":"string","enum":["invalid"]}}
+                }
+              ]
+            },
+            "example": {"code":"invalid","error":"Pass the value returned as next."}
+          }
+        }
+      },
+      "Status429": {
+        "description": "Sign-in rate limited",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {"code":{"type":"string","enum":["rate_limited"]}}
+                }
+              ]
+            },
+            "example": {"code":"rate_limited","error":"Too many sign-ins from this network. Try again in a minute."}
+          }
+        },
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds when the network threshold was exceeded.",
+            "schema": {"type":"integer","minimum":0,"maximum":2147483647}
+          }
+        }
+      },
+      "Status500": {
+        "description": "Server failure. An ambiguous write may already have committed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {"$ref":"#/components/schemas/Error"},
+                {
+                  "type": "object",
+                  "required": ["code"],
+                  "properties": {"code":{"type":"string","enum":["internal"]}}
+                }
+              ]
+            },
+            "example": {"code":"internal","error":"The request could not be completed."}
+          }
+        }
+      }
+    }
+  }
+}
