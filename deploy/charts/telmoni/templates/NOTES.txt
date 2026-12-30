@@ -1,0 +1,15 @@
+Telmoni is installed as {{ include "telmoni.fullname" . }}-server, serving {{ .Values.config.publicUrl }}.
+
+{{- if .Values.migrator.enabled }}
+The schema was applied by the {{ include "telmoni.fullname" . }}-migrate job before the server started.
+{{- else }}
+The migration job is off: run `telmoni-server migrate` yourself before each new version starts.
+{{- end }}
+
+Watch the server come up:
+  kubectl --namespace {{ .Release.Namespace }} rollout status deployment/{{ include "telmoni.fullname" . }}-server
+
+{{- if not .Values.gateway.enabled }}
+
+No Gateway was made. Point your own at the Service {{ include "telmoni.fullname" . }}-server, port {{ .Values.server.service.port }}.
+{{- end }}

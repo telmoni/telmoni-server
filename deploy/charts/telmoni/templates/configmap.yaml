@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "telmoni.fullname" . }}-server
+  labels:
+    {{- include "telmoni.labels" (dict "root" . "component" "server") | nindent 4 }}
+data:
+  PUBLIC_URL: {{ required "config.publicUrl: the HTTPS address people visit" .Values.config.publicUrl | quote }}
+  TELMONI_LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  TELMONI_LOG_FORMAT: json
+  TRUSTED_PROXY_HOPS: {{ .Values.config.trustedProxyHops | quote }}
+  DISABLE_WEBSITE: {{ .Values.config.disableWebsite | quote }}
+  {{- range $name, $value := .Values.server.env }}
+  {{- if has $name (list "PUBLIC_URL" "TELMONI_LOG_LEVEL" "TELMONI_LOG_FORMAT" "TRUSTED_PROXY_HOPS" "DISABLE_WEBSITE" "HOST" "PORT") }}
+  {{- fail (printf "server.env.%s: the chart sets this one, from config or by itself" $name) }}
+  {{- end }}
+  {{- if eq $name "DATABASE_URL" }}
+  {{- fail "server.env.DATABASE_URL: the owner's login belongs to the migrator's Secret alone" }}
+  {{- end }}
+  {{- if or (has $name (list "APP_DATABASE_URL" "OIDC_CLIENT_SECRET" "SMTP_URL")) (hasSuffix "_API_KEY" $name) }}
+  {{- fail (printf "server.env.%s: a secret belongs in the Secret server.existingSecret names, not in this ConfigMap" $name) }}
+  {{- end }}
+  {{ $name }}: {{ $value | toString | quote }}
+  {{- end }}

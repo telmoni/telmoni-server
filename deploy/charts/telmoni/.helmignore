@@ -1,0 +1,11 @@
+.DS_Store
+.git/
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.idea/
+.vscode/
+# What the checks render the chart with: not part of the package.
+ci/

@@ -1,0 +1,50 @@
+{{- if .Values.migrator.enabled }}
+# The server's image, run once as the database's owner, before each install
+# and upgrade: a release whose schema cannot be applied never starts.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "telmoni.fullname" . }}-migrate
+  labels:
+    {{- include "telmoni.labels" (dict "root" . "component" "migrator") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ .Values.migrator.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "telmoni.labels" (dict "root" . "component" "migrator") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "telmoni.migratorServiceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "telmoni.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "telmoni.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          # Its settings inline: the release's ConfigMap does not exist yet.
+          env:
+            - name: TELMONI_LOG_LEVEL
+              value: {{ .Values.config.logLevel | quote }}
+            - name: TELMONI_LOG_FORMAT
+              value: json
+          envFrom:
+            - secretRef:
+                name: {{ required "migrator.existingSecret: the Secret holding DATABASE_URL" .Values.migrator.existingSecret }}
+          resources:
+            {{- toYaml .Values.migrator.resources | nindent 12 }}
+          securityContext:
+            {{- include "telmoni.containerSecurityContext" . | nindent 12 }}
+{{- end }}
