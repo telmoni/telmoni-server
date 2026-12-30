@@ -1,0 +1,36 @@
+[package]
+name = "telmoni-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dotenvy.workspace = true
+telmoni-agent.workspace = true
+telmoni-api.workspace = true
+telmoni-console.workspace = true
+telmoni-log.workspace = true
+telmoni-mcp.workspace = true
+tokio.workspace = true
+topcoat.workspace = true
+url = "2"
+sqlx.workspace = true
+telmoni-auth.workspace = true
+telmoni-mail.workspace = true
+telmoni-oidc.workspace = true
+telmoni-auth-provider.workspace = true
+telmoni-types.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+telmoni-docs.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+telmoni-log = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true
