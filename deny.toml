@@ -10,10 +10,6 @@
 # An entry that stops matching any crate is a warning cargo-deny prints — read
 # it as the removal condition having been met.
 ignore = [
-    # OpenID Connect 4.1 requires rsa 0.9. Telmoni uses provider public keys
-    # to verify ID tokens. The timing advisory affects private-key operations.
-    # Revisit before using a private RSA key; remove when sign-in uses rsa >=0.10.
-    "RUSTSEC-2023-0071",
     # oauth2 and openidconnect expose types from the unmaintained chrono crate.
     # Remove this exception when the sign-in dependencies drop chrono.
     "RUSTSEC-2026-0543",

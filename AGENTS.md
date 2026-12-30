@@ -79,3 +79,4 @@ One line per correction, newest last; one that hardens into a rule moves up.
 - Every tab shows the site's icon (`icon.svg`, `favicon.ico`), the sign-in provider's page included, never the padded app icon.
 - Signed in, public pages show Console in place of Sign in, and Sign out in place of Sign up: one button where Sign up isn't offered, two where it is.
 - Keep the route table in `crates/api/src/v1.rs` and group handler functions with their payload types by OpenAPI resource in `crates/api/src/handlers/`.
+- `SECURITY.md`, `CONTRIBUTING.md`, the code of conduct and the issue and pull request templates come from the organisation's `.github` repository, linked from the README: add none here, and check what GitHub resolves before calling one missing.
