@@ -1,0 +1,78 @@
+# Publishes the site to GitHub Pages, only when started by hand: the tests,
+# then an export in release, deployed as the Pages site.
+name: Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time; a second waits rather than cutting the first.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny@0.19.4
+
+      - name: Install topcoat-cli
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --format-version 1 | jq -er '.packages[] | select(.name == "topcoat") | .version')
+          if [[ "$(topcoat --version 2>/dev/null || true)" != "topcoat $version" ]]; then
+            cargo install topcoat-cli --version "=$version" --locked
+          fi
+
+      - name: Run the gate
+        run: cargo xtask docs check
+
+      - name: Export
+        env:
+          SITE_URL: ${{ vars.SITE_URL }}
+          CONSOLE_URL: ${{ vars.CONSOLE_URL }}
+          FOOTER_LINKS: ${{ vars.FOOTER_LINKS }}
+        run: |
+          # GitHub returns an empty string for missing variables. Leave defaults to the site.
+          [[ -n "$SITE_URL" ]] || unset SITE_URL
+          [[ -n "$CONSOLE_URL" ]] || unset CONSOLE_URL
+          cargo xtask docs build
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist
+
+  deploy:
+    name: deploy
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
