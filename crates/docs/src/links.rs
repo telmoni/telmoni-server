@@ -148,6 +148,11 @@ pub fn guide_chats(cx: &Cx, slug: &str) -> (String, Option<String>) {
     (chatgpt, claude)
 }
 
+/// Every guide as text, which search reads to find words inside them.
+pub fn guides_text(cx: &Cx) -> String {
+    href!(crate::app::llms_full).resolve(cx)
+}
+
 /// The sitemap as a full URL, for robots.txt.
 pub fn sitemap_absolute(cx: &Cx) -> String {
     href!(crate::app::sitemap).absolute().resolve(cx)

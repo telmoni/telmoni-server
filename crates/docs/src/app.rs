@@ -125,9 +125,10 @@ async fn llms(cx: &Cx) -> Result<String> {
     Ok(text)
 }
 
-/// Every guide as text, including source URLs for the assistant.
+/// Every guide as text, including source URLs for the assistant. The docs'
+/// search reads it too.
 #[route(GET "./llms-full.txt")]
-async fn llms_full(cx: &Cx) -> Result<String> {
+pub(crate) async fn llms_full(cx: &Cx) -> Result<String> {
     docs::full_text(cx).await
 }
 

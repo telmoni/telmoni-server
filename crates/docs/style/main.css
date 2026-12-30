@@ -202,6 +202,7 @@ button:focus-visible .docs-mark {
   > :nth-child(2) { display: block; }
 }
 #docs-sidebar :focus-visible,
+#docs-search :focus-visible,
 #docs-main .docs-menu :focus-visible,
 #docs-main .doc-split :focus-visible {
   outline-offset: -2px;
@@ -254,7 +255,8 @@ button:focus-visible .docs-mark {
   overscroll-behavior: contain;
   padding: var(--spacing-gutter);
 }
-.menu-scroll .docs-row {
+.menu-scroll .docs-row,
+#docs-search-results .docs-row {
   @apply whitespace-nowrap focus-visible:bg-nav-hover;
 }
 .menu-scroll,
@@ -288,6 +290,44 @@ button:focus-visible .docs-mark {
     left: var(--spacing-gutter);
     bottom: calc(var(--menu-bottom) + var(--links-room));
     max-height: calc(var(--menu-room) - var(--links-room));
+  }
+}
+/* Search hangs under its rail button with the menus' width and rows, as the
+   console's does. The field stays, and the guides scroll under it. */
+#docs-search {
+  --menu-top: calc(var(--top-row) + var(--control-size) + 0.25rem);
+  top: var(--menu-top);
+  max-height: min(32rem, 100svh - var(--menu-top) - var(--spacing-gutter));
+  padding: var(--spacing-gutter);
+  &:popover-open {
+    display: flex;
+    flex-direction: column;
+    gap: var(--rail-gutter);
+  }
+}
+#docs-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  .docs-row {
+    border-radius: var(--radius-compact);
+  }
+}
+/* Outside clicks dismiss search without also activating the control beneath it. */
+.docs-shell:has(#docs-search:popover-open) {
+  cursor: default;
+  > :not(#docs-search) {
+    interactivity: inert;
+    pointer-events: none;
+  }
+}
+/* The search icon changes on focus. Keep the native outline in forced colors. */
+@media (forced-colors: none) {
+  #docs-search-input:focus-visible {
+    outline: none;
   }
 }
 #docs-copy {

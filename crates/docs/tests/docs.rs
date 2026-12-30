@@ -434,6 +434,10 @@ async fn what_needs_the_script_is_hidden_without_it() {
     }
     assert!(!start_tag(body, r#"aria-label="Copy page""#).contains("hidden"));
     assert!(!start_tag(body, r#"popovertarget="docs-copy""#).contains("hidden"));
+    // Search still lists the guides. Only its field waits for the script.
+    assert!(!start_tag(body, r#"popovertarget="docs-search""#).contains("hidden"));
+    let field = between(body, r#"id="docs-search""#, r#"id="docs-search-input""#);
+    assert!(field.contains(r#"hidden="""#), "{field}");
     let head = between(&docs, "<head>", "</head>");
     assert_eq!(head.matches("<script").count(), 1, "docs.js alone");
     assert!(!docs.contains("data-topcoat"), "no runtime");

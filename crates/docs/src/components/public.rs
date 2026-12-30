@@ -17,7 +17,7 @@ use super::{
     header::{HeaderLinks, SPLASH_FRAME, site_header},
     icons::{
         CHEVRON_DOWN, CHEVRON_RIGHT, GITHUB, LAYOUT_DASHBOARD, LIST_INDENT_DECREASE,
-        LIST_INDENT_INCREASE, LOG_IN, LOG_OUT, SUN, USER, USER_PLUS,
+        LIST_INDENT_INCREASE, LOG_IN, LOG_OUT, SEARCH, SUN, USER, USER_PLUS,
     },
     preferences::{appearance_choices, appearance_switches},
 };
@@ -139,10 +139,12 @@ async fn navigation_mark(cx: &Cx, #[default] opens: bool) -> Result<impl View> {
     })
 }
 
+/// `results` are the rows search lists, one for each guide.
 #[component]
 pub async fn docs_shell(
     cx: &Cx,
     #[into] navigation: Child<'_>,
+    #[into] results: Child<'_>,
     child: Child<'_>,
 ) -> Result<impl View> {
     Ok(view! {
@@ -190,6 +192,26 @@ pub async fn docs_shell(
                     >
                         wordmark()
                     </a>
+                </div>
+                // As in the console's rail. ⌘K or Ctrl K opens it too (docs.js).
+                <div class="mx-gutter mt-head shrink-0">
+                    <button
+                        type="button"
+                        popovertarget="docs-search"
+                        aria-label="Search"
+                        aria-keyshortcuts="Meta+K Control+K"
+                        title="Search"
+                        class=(class!(
+                            DOCS_ROW,
+                            "bg-sidebar-accent dark:text-muted-foreground dark:hover:text-foreground",
+                        ))
+                    >
+                        icon(
+                            data: SEARCH,
+                            attrs: attributes! { class="size-icon shrink-0" }
+                        )
+                        <span class="truncate">"Search"</span>
+                    </button>
                 </div>
                 (navigation)
                 <div
@@ -241,6 +263,54 @@ pub async fn docs_shell(
                         (child)
                     </main>
                     site_footer(docs: true)
+                </div>
+            </div>
+            // Outside the drawer, so the shortcut opens it while the drawer is
+            // closed. The field needs the script: without it this lists the guides.
+            <div
+                id="docs-search"
+                popover="auto"
+                role="dialog"
+                aria-label="Search"
+                data-index=(links::guides_text(cx))
+                class=(class!(
+                    DOCS_MENU,
+                    "backdrop:bg-black/20 dark:backdrop:bg-black/50",
+                ))
+            >
+                <div
+                    hidden=""
+                    class="flex shrink-0 items-center gap-4 px-2 text-muted-foreground focus-within:text-foreground"
+                >
+                    icon(
+                        data: SEARCH,
+                        attrs: attributes! { class="size-icon shrink-0" }
+                    )
+                    <input
+                        id="docs-search-input"
+                        autofocus=""
+                        type="search"
+                        autocomplete="off"
+                        placeholder="Search the guides"
+                        aria-label="Search"
+                        aria-controls="docs-search-results"
+                        class="h-control min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground"
+                    >
+                </div>
+                <div id="docs-search-results" class="scroll-fade">
+                    <p
+                        id="docs-search-status"
+                        role="status"
+                        class="px-2 text-xs text-muted-foreground empty:hidden"
+                    ></p>
+                    (results)
+                    <p
+                        id="docs-search-none"
+                        hidden=""
+                        class="flex h-control shrink-0 items-center px-2 text-sm text-muted-foreground"
+                    >
+                        "Nothing matches."
+                    </p>
                 </div>
             </div>
         </div>

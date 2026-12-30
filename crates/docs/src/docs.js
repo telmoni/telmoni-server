@@ -206,6 +206,139 @@
   window.addEventListener("resize", scheduleScrollEdges);
   document.fonts?.ready.then(scheduleScrollEdges);
 
+  // ── search ──────────────────────────────────────────────────────────────
+  // The rail's Search lists the guides and narrows them as one types: by
+  // their titles and summaries at once, and by their text once the file
+  // holding all of it has loaded. Enter opens the first guide left showing.
+  const setupSearch = (panel) => {
+    const button = document.querySelector('[popovertarget="docs-search"]');
+    const input = panel.querySelector("input");
+    const none = document.getElementById("docs-search-none");
+    const status = document.getElementById("docs-search-status");
+    const results = document.getElementById("docs-search-results");
+    const path = (url) => new URL(url, location.href).pathname.replace(/\/$/, "");
+    const rows = [...results.querySelectorAll("a")].map((row, order) => ({
+      row,
+      order,
+      path: path(row.href),
+      own: row.dataset.search,
+      title: row.querySelector("span").textContent.toLowerCase(),
+      snippet: row.querySelector("[data-snippet]"),
+    }));
+
+    // Each guide's text by its path, without its title.
+    let guides;
+    let loading;
+    const load = () => {
+      if (guides || loading) return;
+      status.textContent = "Loading guide text…";
+      loading = fetch(panel.dataset.index)
+        .then((response) => {
+          if (!response.ok) throw new Error("Could not load the guides");
+          return response.text();
+        })
+        .then((all) => {
+          // corpus.rs writes a title, source, blank line and the page heading.
+          const parts = all.split(/^# .+\nSource: (\S+)\n\n.+\n/m);
+          const index = new Map();
+          for (let i = 1; i < parts.length; i += 2) {
+            const text = parts[i + 1];
+            index.set(path(parts[i]), { text, lower: text.toLowerCase() });
+          }
+          if (rows.some((entry) => !index.has(entry.path))) throw new Error("Incomplete guide text");
+          guides = index;
+          narrow();
+        })
+        .catch(() => {
+          status.textContent = "Guide text unavailable. Searching titles, sections and summaries only. Reopen to retry.";
+          loading = undefined;
+        });
+    };
+
+    // Where the words are: the section's heading, then the line holding the
+    // most of them, from a few words before the first. The row shows two lines.
+    const passage = (text, words) => {
+      let section = "";
+      let best;
+      for (const raw of text.split("\n")) {
+        const heading = /^#{2,3} (.+)/.exec(raw)?.[1];
+        if (heading) section = heading;
+        const line = raw.replace(/^- /, "");
+        const lower = line.toLowerCase();
+        const count = words.filter((word) => lower.includes(word)).length;
+        if (count > (best?.count ?? 0)) best = { count, line: heading ? "" : line, lower, section };
+        if (count === words.length) break;
+      }
+      if (!best?.line) return best?.section ?? "";
+      const first = words.reduce((at, word) => {
+        const found = best.lower.indexOf(word);
+        return found < 0 ? at : Math.min(at, found);
+      }, best.line.length);
+      const start = first > 24 ? Math.max(first - 24, best.line.lastIndexOf(" ", first - 12) + 1) : 0;
+      // A table's row is its cells with dividers between. Never open on one.
+      const quote = (start ? "…" : "") + best.line.slice(start, start + 160).replace(/^\| /, "");
+      return best.section ? best.section + ": " + quote : quote;
+    };
+
+    const narrow = () => {
+      const words = [...new Set(input.value.toLowerCase().split(/\s+/).filter(Boolean))];
+      const focused = document.activeElement;
+      for (const entry of rows) {
+        const guide = guides?.get(entry.path);
+        // Quote the words that the title, section and summary didn't match.
+        const missing = words.filter((word) => !entry.own.includes(word));
+        entry.row.hidden = !missing.every((word) => guide?.lower.includes(word));
+        const quote = !entry.row.hidden && missing.length ? passage(guide.text, missing) : "";
+        entry.snippet.textContent = quote;
+        entry.snippet.hidden = !quote;
+        entry.rank = missing.length ? 2 : words.every((word) => entry.title.includes(word)) ? 0 : 1;
+      }
+      // Guides named for the words come first. The rest keep the rail's order.
+      rows.sort((a, b) => a.rank - b.rank || a.order - b.order);
+      none.before(...rows.map((entry) => entry.row));
+      // Moving links detaches them, even if someone has tabbed to one during the fetch.
+      if (results.contains(focused)) focused.focus();
+      else results.scrollTop = 0;
+      const count = rows.filter((entry) => !entry.row.hidden).length;
+      none.hidden = count > 0 || !guides;
+      if (guides) {
+        status.classList.add("sr-only");
+        status.textContent = count === 1 ? "1 guide" : count + " guides";
+      }
+      scheduleScrollEdges();
+    };
+
+    input.addEventListener("input", narrow);
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      const first = rows.find((entry) => !entry.row.hidden);
+      if (first) {
+        event.preventDefault();
+        first.row.click();
+      }
+    });
+    panel.addEventListener("toggle", (event) => {
+      if (event.newState !== "open") {
+        // A nested popover can close with focus still in the hidden panel.
+        if (panel.contains(document.activeElement) || document.activeElement === document.body) {
+          const opener = button.getClientRects().length ? button : document.querySelector('#docs-main [popovertarget="docs-sidebar"]');
+          opener.focus();
+        }
+        return;
+      }
+      load();
+      input.focus();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.key?.toLowerCase() !== "k" || !(event.metaKey || event.ctrlKey) ||
+          event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (event.repeat) return;
+      panel.togglePopover({ source: button });
+    });
+    input.parentElement.hidden = false;
+  };
+
   const setupDocsSidebar = (sidebar) => {
     // As in the console, a mouse can move from Appearance into its submenu.
     // Touch and keyboard use the native popover button.
@@ -270,6 +403,8 @@
     }
     const sidebar = document.getElementById("docs-sidebar");
     if (sidebar) setupDocsSidebar(sidebar);
+    const search = document.getElementById("docs-search");
+    if (search) setupSearch(search);
     const copy = document.getElementById("docs-copy");
     if (copy) setupGuideChats(copy);
     scheduleScrollEdges();

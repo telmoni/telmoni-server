@@ -17,7 +17,6 @@ pub const MAXIMIZE: IconData = iconify_icon!("lucide:maximize-2");
 pub const MINIMIZE: IconData = iconify_icon!("lucide:minimize-2");
 pub const MINUS: IconData = iconify_icon!("lucide:minus");
 pub const PLUS: IconData = iconify_icon!("lucide:plus");
-pub const SEARCH: IconData = iconify_icon!("lucide:search");
 pub const SETTINGS: IconData = iconify_icon!("lucide:settings");
 pub const SHIELD: IconData = iconify_icon!("lucide:shield-check");
 pub const SLIDERS: IconData = iconify_icon!("lucide:sliders-horizontal");

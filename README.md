@@ -19,7 +19,7 @@ At [127.0.0.1:3000](http://127.0.0.1:3000/), Sign in opens the identity provider
 
 ## Website and guides
 
-The [docs crate](crates/docs) builds the home page and guides for [telmoni.com](https://telmoni.com). The guides cover the terminal app first and the optional server last. The standalone site also lists the hosted service guide. A server's own site, its preview mount and the assistant text bundled with every server omit that guide. Edit a shared [article](crates/docs/src/app/docs/article.rs) once to update all three on the next build. Publishing the public site is independent of releasing the server.
+The [docs crate](crates/docs) builds the home page and guides for [telmoni.com](https://telmoni.com). The guides cover the terminal app first and the optional server last. Search in the docs rail lists that site's guides and searches their text with JavaScript. The standalone site also lists the hosted service guide. A server's own site, its preview mount and the assistant text bundled with every server omit that guide. Edit a shared [article](crates/docs/src/app/docs/article.rs) once to update all three on the next build. Publishing the public site is independent of releasing the server.
 
 - For website work alone, run `cargo xtask docs dev` in place of `cargo xtask dev`. It serves the site at [127.0.0.1:3000](http://127.0.0.1:3000) without Docker or Postgres.
 - `cargo xtask docs check` checks the site and tests a static export.

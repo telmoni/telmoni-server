@@ -128,6 +128,13 @@ impl DocPage {
             self.title
         }
     }
+
+    /// What search matches before it has the guides' text: the title, the
+    /// section and the summary.
+    fn search_words(&self) -> String {
+        let section = self.group.heading();
+        format!("{} {section} {}", self.title, self.summary).to_lowercase()
+    }
 }
 
 const OVERVIEW: DocPage = DocPage {
@@ -333,7 +340,7 @@ async fn navigation(cx: &Cx) -> Result<impl View> {
         })
         .collect();
     Ok(view! {
-        <hr class="mx-gutter mt-head shrink-0 border-sidebar-border">
+        <hr class="mx-gutter mt-(--rail-gutter) shrink-0 border-sidebar-border">
         <nav
             aria-label="Docs"
             class="scroll-fade min-h-[calc(var(--control-size)+2*var(--rail-gutter))] flex-1 overflow-y-auto px-gutter py-(--rail-gutter)"
@@ -370,6 +377,40 @@ async fn navigation(cx: &Cx) -> Result<impl View> {
                 }
             </ul>
         </nav>
+    })
+}
+
+/// What search lists: each guide here, beside its section. The script narrows
+/// these by their words, then by the guides' text, and quotes where it found
+/// them.
+#[component]
+async fn search_results(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        #[key(page.slug)]
+        for page in pages(cx) {
+            <a
+                href=(links::doc(cx, page.slug))
+                data-search=(page.search_words())
+                class=(class!(
+                    DOCS_ROW,
+                    DOCS_IDLE,
+                    "h-auto! min-h-control flex-wrap gap-y-0 py-1",
+                ))
+            >
+                <span class="min-w-0 flex-1 whitespace-normal wrap-anywhere">
+                    (page.title)
+                </span>
+                <span class="shrink-0 text-xs text-muted-foreground">
+                    (page.group.heading())
+                </span>
+                // The passage the script found, on the row's own second line.
+                <span
+                    data-snippet=""
+                    hidden=""
+                    class="line-clamp-2 min-w-0 basis-full text-xs whitespace-normal wrap-anywhere text-muted-foreground"
+                ></span>
+            </a>
+        }
     })
 }
 
@@ -484,6 +525,7 @@ async fn docs(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     Ok(view! {
         docs_shell(
             navigation: view! { navigation() },
+            results: view! { search_results() },
             if let Some(page) = pages(cx).find(|page| links::is_doc(cx, page.slug)) {
                 <div
                     data-doc-tools=""
@@ -584,7 +626,7 @@ fn overview(cx: &Cx) -> BoxView<'_> {
         </p>
         <h2>"Using these guides"</h2>
         <p>
-            "Copy page copies Markdown. Use its menu for plain text or to open a chat. ChatGPT receives a prompt with the published Markdown link. Claude uses a link when the guides have a public HTTPS address. For Gemini, or for Claude on a local or self-hosted guide, paste the copied question and guide. In the console, ask the "
+            "Without JavaScript, Search lists the guides. With JavaScript, Search, at the top of the sidebar, finds guides by their titles and by words in their text. ⌘K (Ctrl K) opens it. Copy page copies Markdown. Use its menu for plain text or to open a chat. ChatGPT receives a prompt with the published Markdown link. Claude uses a link when the guides have a public HTTPS address. For Gemini, or for Claude on a local or self-hosted guide, paste the copied question and guide. In the console, ask the "
             <a href=(links::doc(cx, "assistant"))>"Assistant"</a>
             " about the guides bundled with that server."
         </p>

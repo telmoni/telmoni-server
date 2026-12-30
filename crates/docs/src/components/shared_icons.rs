@@ -18,6 +18,7 @@ pub const LOG_OUT: IconData = iconify_icon!("lucide:log-out");
 pub const MESSAGE_SQUARE: IconData = iconify_icon!("lucide:message-square");
 pub const MONITOR: IconData = iconify_icon!("lucide:monitor");
 pub const MOON: IconData = iconify_icon!("lucide:moon");
+pub const SEARCH: IconData = iconify_icon!("lucide:search");
 pub const SQUARE: IconData = iconify_icon!("lucide:square");
 pub const SQUARE_ROUND_CORNER: IconData = iconify_icon!("lucide:square-round-corner");
 pub const SUN: IconData = iconify_icon!("lucide:sun");
