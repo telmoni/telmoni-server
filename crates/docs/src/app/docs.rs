@@ -20,8 +20,9 @@ use crate::{
     components::{
         ARROW_RIGHT_LEFT, BOOK, BOT, BUILDING, CHECK, CHEVRON_DOWN, CLAUDE, CLOUD, COPY, DOCS_IDLE,
         DOCS_MENU, DOCS_ROW, EXTERNAL_LINK, EYE, FILE_CODE, FILE_DIFF, FILE_TEXT, FOLDER_CLOCK,
-        GEMINI, HARD_DRIVE, HISTORY, LINK, LOG_IN, MONITOR, OPENAI, PACKAGE_PLUS, PLUG, SERVER,
-        SHIELD_CHECK, SQUARE_TERMINAL, STICKY_NOTE, TERMINAL, USER, USERS, docs_shell,
+        GEMINI, HARD_DRIVE, HISTORY, LINK, LOG_IN, MESSAGE_SQUARE, MONITOR, OPENAI, PACKAGE_PLUS,
+        PLUG, SERVER, SHIELD_CHECK, SQUARE_TERMINAL, STICKY_NOTE, TERMINAL, USER, USERS,
+        docs_shell,
     },
     links,
 };
@@ -175,6 +176,14 @@ const PAGES: &[DocPage] = &[
         summary: "What a turn shows, answering permission questions, destructive commands, stopping a turn and work left running.",
     },
     DocPage {
+        slug: "screen",
+        render: article::screen,
+        icon: MESSAGE_SQUARE,
+        group: Group::Thread,
+        title: "Interactive screen",
+        summary: "Start chat with --screen, compare replies, inspect tool calls and hand-offs, and copy a message or diff.",
+    },
+    DocPage {
         slug: "hand-offs",
         render: article::hand_offs,
         icon: ARROW_RIGHT_LEFT,
@@ -188,7 +197,7 @@ const PAGES: &[DocPage] = &[
         icon: STICKY_NOTE,
         group: Group::Thread,
         title: "Notes and context",
-        summary: "Keep decisions for the next agent, pin a message and keep one from an agent.",
+        summary: "Keep decisions, track tasks and open questions, pin a message and exclude one from a hand-off.",
     },
     DocPage {
         slug: "changes",
@@ -586,6 +595,11 @@ fn overview(cx: &Cx) -> BoxView<'_> {
                     "Answer permission questions"
                 </a>
                 ", stop a turn and deal with work an agent leaves running."
+            </li>
+            <li>
+                "Use the "
+                <a href=(links::doc(cx, "screen"))>"interactive screen"</a>
+                " to compare replies and inspect commands and file changes."
             </li>
             <li>
                 <a href=(links::doc(cx, "notes"))>"Keep notes"</a>

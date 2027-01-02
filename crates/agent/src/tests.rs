@@ -768,7 +768,28 @@ async fn deleting_history_does_not_reset_usage_and_retention_runs_disabled(pool:
         .execute(&pool)
         .await
         .unwrap();
-    disabled.0.store.prune().await.unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE agent_usage IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let capture = Capture::start();
+    let pending = cleanup(&disabled.0.store, 1, Duration::from_millis(10));
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pending)
+            .await
+            .is_err()
+    );
+    assert!(capture.text().contains("assistant.prune_slow"));
+    held.rollback().await.unwrap();
+    pending.await.unwrap();
+    assert!(
+        capture
+            .text()
+            .lines()
+            .any(|line| line.contains("level=INFO") && line.contains("assistant.pruned"))
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM agent_usage")
         .fetch_one(&pool)
         .await

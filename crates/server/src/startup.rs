@@ -240,6 +240,7 @@ async fn serve(
     let auth = crate::assemble(server, parts, build).await?;
     let assistant = telmoni_agent::Agent::configured(auth.clone(), assistant)?;
     let history = telmoni_agent::expire_history(auth.clone());
+    let diagnostics = crate::health::monitor(auth.clone());
     let router = build_router(auth, assets, base, mail, assistant.clone(), proxies, pages);
     let listener = tokio::net::TcpListener::bind(addresses.as_slice())
         .await
@@ -259,6 +260,7 @@ async fn serve(
     let served = tokio::select! {
         result = topcoat::router::internal_serve(listener, router.into(), shutdown()) => result,
         never = history => never,
+        never = diagnostics => never,
     };
     // Answers outlive their requests; end them before the runtime drops them.
     assistant.shutdown().await;

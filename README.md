@@ -54,6 +54,14 @@ Page workspaces with the opaque membership cursor in `next`. Restart on `feed_ch
 
 The [workspace assistant](ARCHITECTURE.md#workspace-assistant) is off until you set its provider. The embeddings provider receives questions and the guide passages it indexes. The chat provider receives the question, recent completed messages, relevant passages, the workspace name and the asker’s role.
 
+### Check server health
+
+Helm checks the TCP listener for liveness and `/robots.txt` for readiness so the public site stays available during database outages. For deployments where every request needs the database, set `server.readinessPath` to `/readyz`. A shared outage can then remove every pod from service. Restrict this unauthenticated path at the ingress.
+
+`GET /readyz` returns an empty 204 when the app completes a database transaction with read-only mode off within one second, or an empty 503 otherwise. Each server shares the result for one second. Only requests to `/readyz` trigger readiness logs. Look for `server.not_ready` on a timeout or read-only database and `server.ready` on recovery. Database errors appear as `database.failed`.
+
+At INFO, each server logs `server.health` about once a minute with the database size when available and reserved assistant slots across the installation. Check `assistant.pruned` for successful cleanup, `assistant.prune_slow` for a round still running after a minute and `assistant.prune_failed` for failures. The self-hosting guide at `/docs/self-hosting` shows how to extract diagnostics from JSON logs without conversation text or credentials.
+
 ## Contributing
 
 Read the [architecture](ARCHITECTURE.md), run `cargo xtask check` and [sign off](https://developercertificate.org/) with `git commit -s`. Contributions use the project’s [Apache 2.0 license](LICENSE) unless you specify otherwise.

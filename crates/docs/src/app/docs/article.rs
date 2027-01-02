@@ -79,6 +79,13 @@ pub(super) fn quickstart(cx: &Cx) -> BoxView<'_> {
         </p>
         <pre><code>"telmoni chat"</code></pre>
         <p>
+            "This opens a line-by-line chat. On a Unix terminal, try "
+            <code>"telmoni chat --screen"</code>
+            " for an "
+            <a href=(links::doc(cx, "screen"))>"interactive screen"</a>
+            " where you can watch replies arrive, inspect commands and compare answers."
+        </p>
+        <p>
             "The first agent you added gets your message. To choose a different one, start with "
             <code>"telmoni chat --agent codex-acp"</code>
             ", substituting its ID. Try asking a question about your code."
@@ -129,7 +136,9 @@ pub(super) fn add_agents(cx: &Cx) -> BoxView<'_> {
         <h2>"Use an agent you already have"</h2>
         <pre><code>"telmoni agent scan\ntelmoni agent add codex-acp"</code></pre>
         <p>
-            "The scan works offline and starts no agents. It checks Telmoni's own installs, the programs on your PATH and ACP editors that keep agents in their application data folder. Add an agent by the ID the scan printed."
+            "The scan works offline and starts no agents. It checks Telmoni's own installs, the programs on your PATH and ACP editors that keep agents in their application data folder. Add an agent by the ID the scan printed. Run "
+            <code>"telmoni agent registry"</code>
+            " to refresh the list of commands the scan recognizes. Installing a new agent also refreshes it."
         </p>
         <p>
             "A matching name alone cannot confirm that a program speaks ACP. "
@@ -189,7 +198,7 @@ pub(super) fn add_agents(cx: &Cx) -> BoxView<'_> {
         <h2>"Remove an agent"</h2>
         <p>
             <code>"telmoni agent remove ID"</code>
-            " takes the agent off your list and leaves its files in place. You can add it again offline."
+            " takes the agent off your list and clears its custom command, protocol preference and review mode. Its files stay in place. You can add it again offline."
         </p>
         <p>
             "Next, "
@@ -209,15 +218,17 @@ pub(super) fn permissions(cx: &Cx) -> BoxView<'_> {
         </p>
         <h2>"What a turn shows"</h2>
         <p>
-            "You see the agent's replies, the commands it reports with the first 40 lines of output, and reported file changes. Files an agent only reads are not shown, and neither are its thinking and plans."
+            "In line-by-line chat you see the agent's replies, the commands it reports with the first 40 lines of output, and reported file changes. Files an agent only reads are not shown, and neither are its thinking and plans."
         </p>
         <p>
-            "A message you type during a turn waits until the turn ends. To avoid sending truncated text, Telmoni rejects typed lines of 4,095 bytes or more on Linux and 1,023 or more on macOS, before the newline. Put long text in a file and ask the agent to read it."
+            "A message you type during a turn waits until the turn ends. To avoid sending truncated text, line-by-line chat rejects typed lines of 4,095 bytes or more on Linux and 1,023 or more on macOS, before the newline. Put long text in a file and ask the agent to read it."
         </p>
         <p>
-            "Telmoni's own questions and notes are bold, and so is the line that names a command or tool. An agent's words never are, so they cannot pass for Telmoni's. With "
+            "In line-by-line chat, bold text marks Telmoni's questions, notes and tool headings. A nonempty "
             <code>"NO_COLOR"</code>
-            " set to a nonempty value, nothing is bold."
+            " turns bold off. On the "
+            <a href=(links::doc(cx, "screen"))>"interactive screen"</a>
+            ", a bar beside the agent's words and tool calls identifies them even when the agent uses bold text."
         </p>
         <h2>"Answer a permission question"</h2>
         <p>
@@ -228,7 +239,7 @@ pub(super) fn permissions(cx: &Cx) -> BoxView<'_> {
             "."
         </p>
         <p>
-            "If the agent changes what it is asking for before you answer, you are asked again. If it stops waiting, your answer is sent to no one. While a question waits, whatever else arrives is held back and shown after your answer."
+            "If the agent changes what it is asking for before you answer, you are asked again. If it stops waiting, your answer is sent to no one. Line-by-line chat holds other output until you answer. On the interactive screen, Tab switches between pending questions. Read the selected question to the end with Page Down before answering."
         </p>
         <h2>"Commands that can destroy work"</h2>
         <p>
@@ -247,7 +258,7 @@ pub(super) fn permissions(cx: &Cx) -> BoxView<'_> {
             ". Telmoni hides lasting approval when the agent offers a one-time option. Check the warning carefully. If lasting approval is the only option, yes allows future uses too. Deleting a file with an agent's own tool counts too."
         </p>
         <p>
-            "An agent decides for itself what it asks about. A destructive command that ran without a question is marked below the command. Telmoni knows the common ones, not all of them."
+            "Agents decide when to ask. Telmoni flags destructive commands it recognizes that ran without your approval, even after a refusal or an approval for a different command. Look below the command or at the end of the turn. A second run or a change of folder or deletion target needs its own approval."
         </p>
         <h2>"Stop a turn"</h2>
         <p>
@@ -286,10 +297,96 @@ pub(super) fn permissions(cx: &Cx) -> BoxView<'_> {
             " lists the working agent's modes, and "
             <code>"/mode 2"</code>
             " picks the second. "
+            <code>"/mode next"</code>
+            " moves to the next mode. "
             <code>"/usage"</code>
             " shows reported token use since the thread started or reopened, remaining context and any reported usage limits and reset times. The "
             <a href=(links::doc(cx, "reference"))>"command reference"</a>
             " lists the rest."
+        </p>
+    }
+    .boxed()
+}
+
+pub(super) fn screen(cx: &Cx) -> BoxView<'_> {
+    view! {
+        <p>
+            "Use the interactive screen to read a reply as it arrives, check what an agent ran or compare two answers without losing your draft. Start a new thread in your project folder with "
+            <code>"telmoni chat --screen"</code>
+            ". To return to a "
+            <a href=(links::doc(cx, "threads"))>"saved thread"</a>
+            ", run "
+            <code>"telmoni resume ID --screen"</code>
+            " in its original folder."
+        </p>
+        <p>
+            "Use a Unix terminal at least 32 columns wide and 8 rows tall. Pipes, redirected standard output and simple terminals use line-by-line chat. Both interfaces have the same "
+            <a href=(links::doc(cx, "reference"))>"thread commands"</a>
+            "."
+        </p>
+        <h2>"See who works next"</h2>
+        <p>
+            "At the top, "
+            <code>"›"</code>
+            " marks who gets your next message. "
+            <code>"✎ can edit"</code>
+            " marks who can change files. These can differ while one agent finishes a turn and another waits for a retry. The edit mark disappears while another thread holds the folder."
+        </p>
+        <p>
+            "Press "
+            <kbd>"Shift+Tab"</kbd>
+            " to cycle through the next recipient's modes. Below the input, "
+            <code>"Ask → Plan"</code>
+            " means the change is pending. Check that the agent confirms it. Only the provider can enforce a "
+            <a href=(links::doc(cx, "reviewers"))>"read-only review mode"</a>
+            "."
+        </p>
+        <p>
+            "Scroll with Up, Down, Page Up or Page Down. The screen keeps your place as output arrives. Scroll to the end to follow it again. When "
+            <code>"Answer ›"</code>
+            " appears, your draft waits while you "
+            <a href=(links::doc(cx, "permissions"))>"answer the question"</a>
+            "."
+        </p>
+        <h2>"Compare two replies"</h2>
+        <ol>
+            <li>
+                "Press "
+                <kbd>"Ctrl-G"</kbd>
+                " to open the newest reply with a "
+                <code>"/thread"</code>
+                " number. You can read the full text even if a reopened thread shows only an extract."
+            </li>
+            <li>
+                "Use Tab to filter by author and Left or Right to find a reply. Press Space to mark it as A. Find another reply and press Space again to compare them."
+            </li>
+            <li>
+                "Use Left or Right to move the * between A and B. Scroll each answer independently. Space removes the selected answer and keeps the other marked."
+            </li>
+            <li>
+                "Press Ctrl-G to return to your draft and clear the selection. If a question interrupts you, answer it, then press Ctrl-G to resume the comparison."
+            </li>
+        </ol>
+        <h2>"Inspect a command, diff or hand-off"</h2>
+        <p>
+            "Press "
+            <kbd>"Ctrl-O"</kbd>
+            " to select the last item in view. Move between items with Left and Right. Space opens or closes a folded row. In an open tool call, Tab moves between the command and each file diff. Press Ctrl-O again to return to chat."
+        </p>
+        <p>
+            "Open a "
+            <a href=(links::doc(cx, "hand-offs"))>"hand-off"</a>
+            " to check the recipient, delivery status and exactly what you sent, including edits. You can inspect recorded hand-offs after reopening the thread. Tool output is available only in the live chat."
+        </p>
+        <h2>"Copy what you selected"</h2>
+        <p>
+            "Press "
+            <kbd>"Ctrl-Y"</kbd>
+            " in the details view to copy a message, command or diff. For a whole answer split by tool calls, use Ctrl-Y in the reply reader. A copied diff includes the path and change signs and may need editing before you can apply it as a patch."
+        </p>
+        <p>
+            <code>"Copy requested"</code>
+            " means Telmoni sent an OSC 52 clipboard request. Some terminals and multiplexers ignore it. Telmoni never reads the clipboard and sends nothing if the selection exceeds 64 KiB."
         </p>
     }
     .boxed()
@@ -356,7 +453,20 @@ pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
             <code>"edit"</code>
             " to change the catch-up. Save the file Telmoni names and answer yes to preview the changes, then confirm to send them. Editing does not change the thread copy the agent can read. Use "
             <a href=(links::doc(cx, "notes"))>"/exclude"</a>
-            " to omit a message from both. Returning agents get what they missed in a catch-up that can include the following."
+            " to omit a message from both."
+        </p>
+        <p>
+            "At the question you can also use "
+            <code>"/exclude"</code>
+            ", "
+            <code>"/include"</code>
+            ", "
+            <code>"/note"</code>
+            ", "
+            <code>"/pin"</code>
+            " or "
+            <code>"/unpin"</code>
+            " and check the updated preview. Returning agents get what they missed in a catch-up that can include the following."
         </p>
         <ul>
             <li>
@@ -416,7 +526,7 @@ pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
         </p>
         <h2>"When an agent reaches its limit"</h2>
         <p>
-            "If Telmoni recognizes that a usage limit blocked an ordinary message in an interactive thread and another agent is available, it offers to hand the message over. Nothing moves until you pick one."
+            "If an agent reaches a usage limit in an interactive thread, Telmoni offers to hand the message to another available agent. For a review, only agents with a configured review mode qualify. Nothing moves until you pick one."
         </p>
         <h2>"Check a hand-off"</h2>
         <p>
@@ -424,7 +534,9 @@ pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
             <code>"/handoff"</code>
             " to see the last hand-off and whether it was received. If a hand-off was interrupted and delivery is uncertain, "
             <code>"/retry"</code>
-            " shows the message again and sends it once you say yes. Check the files first if the agent might already have started."
+            " shows the message again. Telmoni rebuilds the catch-up without your earlier manual edits. Check the files if the agent might already have started, then review the new preview before saying yes. If you excluded the message itself from the recipient, Telmoni holds it back on a retry or transfer until you use "
+            <code>"/include"</code>
+            "."
         </p>
         <p>
             "An agent can lose its session, for example when a program it runs on crashes. Telmoni then opens another session with it, on the model and mode it starts with, and says so. Send your message again: you see what the agent would be sent to catch up first."
@@ -436,7 +548,7 @@ pub(super) fn hand_offs(cx: &Cx) -> BoxView<'_> {
 pub(super) fn notes(cx: &Cx) -> BoxView<'_> {
     view! {
         <p>
-            "A long thread settles things along the way. A note keeps what was decided for whoever works next, a pin tells every agent a message in full, and an exclusion keeps a message from an agent. All three name messages by number."
+            "Use notes to keep decisions and unfinished work for the next agent. Pin a message to preserve its wording, or exclude it to keep it out of an agent's hand-off."
         </p>
         <h2>"Find a message by its number"</h2>
         <p>
@@ -463,20 +575,44 @@ pub(super) fn notes(cx: &Cx) -> BoxView<'_> {
             <code>"question"</code>
             " and "
             <code>"todo"</code>
-            " work the same way. Put the reason in the same line, and it is kept too. "
+            " work the same way. Add a reason in parentheses, as in "
+            <code>
+                "/note constraint: Use the standard library (reason: offline builds)"
+            </code>
+            ". Only you can set the objective. "
             <code>"/note"</code>
-            " alone lists what the thread keeps."
+            " lists current notes and the ten most recent changes to their history. Use "
+            <code>"/note all"</code>
+            " for the full history."
         </p>
         <p>
             "Each note has a number. "
             <code>"/note 3: TEXT"</code>
-            " corrects the third, and "
-            <code>"/note 3 done"</code>
-            " or "
+            " corrects note 3 and "
             <code>"/note 3 drop"</code>
-            " marks it. Telmoni can link the note to the latest exchange unless it was excluded. You can also name a source message at the end, as in "
+            " retires it. Telmoni can link the note to the latest exchange unless it was excluded. You can also name a source message at the end, as in "
             <code>"(#2)"</code>
             ". Agents are told what stands, which message it came from and what a correction replaced, so an old decision does not come back."
+        </p>
+        <h2>"Track work and questions"</h2>
+        <pre>
+            <code>
+                "/note question: Which encoding does the importer expect?\n/note todo: Test the CSV export\n/note done: Read the schema\n/note"
+            </code>
+        </pre>
+        <p>
+            "Check the numbers in the list. If the question is note 2 and the task is note 3, use "
+            <code>"/note 2 answered"</code>
+            " and "
+            <code>"/note 3 done"</code>
+            " to close them. To link the work to message 5, use "
+            <code>"/note 3 done (#5)"</code>
+            ". If you undo those changes, the note and the next hand-off flag the work for another check."
+        </p>
+        <p>
+            "A Markdown checklist works in a message too. "
+            <code>"- [ ] Test the CSV export"</code>
+            " opens a task. A checked box with the same wording reports it done."
         </p>
         <h2>"What agents propose"</h2>
         <p>
@@ -490,25 +626,33 @@ pub(super) fn notes(cx: &Cx) -> BoxView<'_> {
             <code>"To do:"</code>
             " or "
             <code>"Done:"</code>
-            ", Telmoni keeps that as the agent's word, up to 12 proposals of up to 500 characters each from one message, and tells the other agents it is only proposed. "
+            ", Telmoni keeps up to 12 labelled items per message. For an agent note longer than 500 characters, the hand-off shows the beginning and end. The agent's copy of the thread keeps the full text. "
             <code>"/note 3 keep"</code>
-            " makes it yours, and so does saying the same yourself. An agent cannot change or drop what you keep. If one says that your to-do is done, the others are told so, and the to-do stands until you mark it yourself."
+            " accepts a proposal, and so does saying the same yourself. If an agent reports your task done or your question answered, it stays open until you confirm."
         </p>
         <h2>"Pin a message"</h2>
         <p>
             <code>"/pin 4"</code>
-            " tells every agent message 4 in full, up to 16,000 characters, where a hand-off would otherwise shorten it. "
+            " puts up to the first 16,000 characters of message 4 in the hand-off. The rest is in the agent's copy of the thread. "
             <code>"/pin TEXT"</code>
-            " pins an instruction of your own. "
+            " pins an instruction of your own. Each pin has a note number."
+        </p>
+        <p>
+            <code>"/unpin #4"</code>
+            " removes the pin on message 4. "
             <code>"/unpin 4"</code>
-            " takes a pin off."
+            " tries that first, then looks for a pinned instruction with note number 4. Use "
+            <code>"/note 4 drop"</code>
+            " to remove a pin by note number."
         </p>
         <h2>"Keep a message from an agent"</h2>
         <pre><code>"/exclude 4 @codex"</code></pre>
         <p>
-            "This omits message 4 and its notes from that agent's catch-up and copy of the thread, including after a retry or reopen. Without a name, it applies to every agent. Check the message itself before approving a retry. Telmoni resends it as shown. "
+            "This removes message 4 and its notes from Codex's catch-up and saved copy, even after you reopen the thread. Use "
+            <code>"/exclude 3 5-7 @codex"</code>
+            " for several messages. Without a name, the exclusion applies to every agent. It also blocks retrying an excluded message with that agent. "
             <code>"/include 4 @codex"</code>
-            " lets the agent have it again."
+            " lets Codex receive it again. If the exchange with another agent was never shared with Codex, you still approve it first."
         </p>
         <p>
             "Telmoni warns you if an agent already has the message in its session, since that cannot be taken back. That agent gets a new session the next time it starts. If the thread's record is damaged where an exclusion may have been, Telmoni says so and keeps everything before that from every agent until you include it."
@@ -539,7 +683,9 @@ pub(super) fn reviewers(cx: &Cx) -> BoxView<'_> {
             <code>"/reviewer @antigravity Review the change against the plan."</code>
         </pre>
         <p>
-            "Telmoni sends nothing if the agent does not offer or confirm the configured mode. While an agent reviews, Telmoni declines its permission requests and asks it to stop if it leaves the mode. The requirement follows the reviewer across messages and reopened threads."
+            "Telmoni sends nothing if the agent does not offer or confirm the configured mode. While an agent reviews, Telmoni declines its permission requests and asks it to stop if it leaves the mode. The requirement follows the reviewer across messages and reopened threads. If "
+            <code>"/stop"</code>
+            " restarts a reviewer during the mode check, address your message to the reviewer again so Telmoni can check the new session."
         </p>
         <p>
             "A review waits for work an agent left running, since that could still change files. With "
@@ -582,9 +728,14 @@ pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
         <p>
             "Type "
             <code>"/changes"</code>
-            " in the thread to list files that changed during the last turn. Use a path from the list to see one diff."
+            " to see what the agent reported changing during the last turn, what else changed during it and what changed afterwards. Use a path from the list to see one diff."
         </p>
         <pre><code>"/changes src/main.rs"</code></pre>
+        <p>
+            "On the "
+            <a href=(links::doc(cx, "screen"))>"interactive screen"</a>
+            ", press Ctrl-O to inspect the turn's diff and later edits separately."
+        </p>
         <h2>"Undo a turn"</h2>
         <ul>
             <li>
@@ -593,7 +744,7 @@ pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
             </li>
             <li>
                 <code>"/undo all"</code>
-                " also includes changes the agent did not report. A command, another thread or your own editor may have made them."
+                " also offers to restore changes the agent did not report. A command, another thread or your own editor may have made them. During a reviewer turn, even this command leaves unreported changes alone."
             </li>
             <li>
                 <code>"/redo"</code>
@@ -601,7 +752,7 @@ pub(super) fn changes(cx: &Cx) -> BoxView<'_> {
             </li>
         </ul>
         <p>
-            "Telmoni leaves later edits alone and reports conflicts. A file you changed since the turn stays as it is, and so does anything in a Git repository inside the folder. Your Git index, branches and commits stay intact. Undo only restores files. It cannot reverse a command's effects on a database or a remote service."
+            "Telmoni leaves later edits alone and reports conflicts. It also skips files with hard links, older files moved into the folder during the turn and anything in a nested Git repository. Your Git index, branches and commits stay intact. Undo only restores files. It cannot reverse a command's effects on a database or a remote service."
         </p>
         <p>
             "An undo waits for "
@@ -643,6 +794,13 @@ pub(super) fn threads(cx: &Cx) -> BoxView<'_> {
             " from the same folder to list its saved threads, newest first. Replace ID with the one you want."
         </p>
         <pre><code>"telmoni resume ID"</code></pre>
+        <p>
+            "Use "
+            <code>"telmoni resume ID --screen"</code>
+            " to open the "
+            <a href=(links::doc(cx, "screen"))>"interactive screen"</a>
+            " and browse complete replies with Ctrl-G."
+        </p>
         <p>
             "Your recent messages appear and undo is still available. An agent that can reopen its own session goes on in it and is sent only what it missed. Another starts a fresh session with the model and mode it starts with, so your next message shows what it would be sent to catch up. Add "
             <code>"--agent"</code>
@@ -687,6 +845,17 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
             " in a thread."
         </p>
         <h2>"Threads"</h2>
+        <p>
+            "Add "
+            <code>"--screen"</code>
+            " to "
+            <code>"telmoni chat"</code>
+            " or "
+            <code>"telmoni resume ID"</code>
+            " for the "
+            <a href=(links::doc(cx, "screen"))>"interactive screen"</a>
+            ". Use Ctrl-G to compare replies, Ctrl-O to inspect details, Ctrl-Y to request a copy and Shift+Tab to change modes."
+        </p>
         <table>
             <thead>
                 <tr>
@@ -842,8 +1011,12 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                         <code>"/mode"</code>
                         ", "
                         <code>"/mode NUMBER"</code>
+                        ", "
+                        <code>"/mode next"</code>
                     </td>
-                    <td>"List the working agent's modes, or pick one."</td>
+                    <td>
+                        "List the working agent's modes, pick one or cycle to the next."
+                    </td>
                 </tr>
                 <tr>
                     <td>
@@ -861,10 +1034,12 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                     <td>
                         <code>"/note"</code>
                         ", "
+                        <code>"/note all"</code>
+                        ", "
                         <code>"/note decision: TEXT"</code>
                     </td>
                     <td>
-                        "List what the thread keeps for whoever works next, or keep a decision. Also "
+                        "List current notes and recent history, include all history or keep a decision. Other labels include "
                         <code>"objective"</code>
                         ", "
                         <code>"constraint"</code>
@@ -872,8 +1047,10 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                         <code>"rejected"</code>
                         ", "
                         <code>"question"</code>
-                        " and "
+                        ", "
                         <code>"todo"</code>
+                        " and "
+                        <code>"done"</code>
                         "."
                     </td>
                 </tr>
@@ -882,15 +1059,17 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                         <code>"/note NUMBER: TEXT"</code>
                         ", "
                         <code>"/note NUMBER done"</code>
+                        ", "
+                        <code>"/note NUMBER answered"</code>
                     </td>
                     <td>
-                        "Correct a note, or mark it "
-                        <code>"done"</code>
-                        ", "
+                        "Correct a note, complete a task or objective, or close a question. Append "
+                        <code>"(#5)"</code>
+                        " to link message 5. Use "
                         <code>"drop"</code>
-                        " or "
+                        " to retire a note or "
                         <code>"keep"</code>
-                        "."
+                        " to accept a proposal."
                     </td>
                 </tr>
                 <tr>
@@ -902,7 +1081,7 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                         <code>"/unpin NUMBER"</code>
                     </td>
                     <td>
-                        "Tell every agent that message in full, pin an instruction, or take a pin off."
+                        "Pin a message or instruction, or remove a pin. Use /unpin #4 to specify message 4."
                     </td>
                 </tr>
                 <tr>
@@ -917,12 +1096,14 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                 </tr>
                 <tr>
                     <td>
+                        <code>"/reviewer"</code>
+                        ", "
                         <code>"/reviewer @NAME MESSAGE"</code>
                         ", "
                         <code>"/reviewer off @NAME"</code>
                     </td>
                     <td>
-                        "Ask for a review in the agent's configured review mode, or end that requirement."
+                        "List reviewers, require the configured review mode for a review or end that requirement."
                     </td>
                 </tr>
                 <tr>
@@ -942,7 +1123,7 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                         <code>"/redo"</code>
                     </td>
                     <td>
-                        "Put back the files the last turn's agent said it changed, or every file that changed, or take the last undo back. Each asks first."
+                        "Restore reported edits, include unreported changes outside reviews, or reverse the last undo. Each asks first."
                     </td>
                 </tr>
                 <tr>
@@ -978,6 +1159,12 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                     <td>"On Unix, stop the turn. Press it again to end the thread."</td>
                 </tr>
                 <tr>
+                    <td><kbd>"Ctrl-\\"</kbd></td>
+                    <td>
+                        "On Unix, end the thread even during a turn. Press again if it does not end."
+                    </td>
+                </tr>
+                <tr>
                     <td><kbd>"Ctrl-D"</kbd></td>
                     <td>
                         "Close input on an empty line. A turn that is going can finish."
@@ -998,7 +1185,7 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
         </p>
         <h2>"In scripts"</h2>
         <p>
-            "Results go to standard output. Prompts and errors go to standard error. The exit code is 0 on success, 2 for a mistyped command line rejected by the argument parser, 4 when you are signed out of a server or the session has ended, and 1 for anything else."
+            "Results go to standard output. Prompts and errors go to standard error. When typing at a terminal, keep standard error visible there or pipe it together with standard output so you see the questions. The exit code is 0 on success, 2 for a mistyped command line rejected by the argument parser, 4 when you are signed out of a server or the session has ended, and 1 for anything else."
         </p>
         <p>
             <code>"telmoni chat"</code>
@@ -1045,7 +1232,9 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                 </tr>
                 <tr>
                     <td><code>"NO_COLOR"</code></td>
-                    <td>"A nonempty value turns off bold text in a thread."</td>
+                    <td>
+                        "A nonempty value turns off bold in line-by-line chat and colour on the interactive screen."
+                    </td>
                 </tr>
                 <tr>
                     <td><code>"TELMONI_HOST"</code></td>
@@ -1122,7 +1311,7 @@ pub(super) fn reference(cx: &Cx) -> BoxView<'_> {
                         <code>"telmoni api-key revoke ID"</code>
                     </td>
                     <td>
-                        "List, issue or revoke the selected workspace's API keys. A new key's secret is printed once."
+                        "List, issue or revoke the selected workspace's API keys. Only the new key's secret goes to standard output, once. Its ID goes to standard error."
                     </td>
                 </tr>
             </tbody>
@@ -1170,7 +1359,7 @@ pub(super) fn local_data(cx: &Cx) -> BoxView<'_> {
                 </tr>
                 <tr>
                     <td><code>"chats/"</code></td>
-                    <td>"Each thread's messages and snapshots."</td>
+                    <td>"Each thread's messages, recorded hand-offs and snapshots."</td>
                 </tr>
                 <tr>
                     <td><code>"shared/"</code></td>
@@ -1199,7 +1388,10 @@ pub(super) fn local_data(cx: &Cx) -> BoxView<'_> {
         <p>
             "An agent receives the messages you send it and the "
             <a href=(links::doc(cx, "hand-offs"))>"catch-up you approve"</a>
-            " when the thread moves to it: the notes the thread keeps, what was said since its last turn, what changed in the files and where it can read the thread. Telmoni can prepare the readable copy before you approve sending a message. Agents may send messages and code to their providers."
+            " when the thread moves to it. Telmoni can prepare a copy for the agent before you approve. New exchanges with other agents and the notes and pins drawn from them stay out of that copy until you approve sharing them. Agents may send messages and code to their providers."
+        </p>
+        <p>
+            "Excluding a message removes it from the affected agents' copies. Your local history still shows what you sent, including edits you made to a hand-off. Exclusion cannot retract material an agent has already received."
         </p>
         <p>
             "An agent runs as you, in the folder where you started the thread, so it can read any file you can. Telmoni's own part is narrower. It leaves "
@@ -1421,7 +1613,14 @@ pub(super) fn server(cx: &Cx) -> BoxView<'_> {
         <p>
             "Check the account and client in your browser, then choose Sign in this device. For a remote terminal, use "
             <code>"telmoni login --device telmoni.example.com"</code>
-            " and enter the displayed code in a browser. This signs Telmoni in to the server. Each coding agent still handles its own sign-in."
+            " and enter the displayed code in a browser. Telmoni also offers a code when it cannot use a local browser or open a local port. Each coding agent still handles its own sign-in."
+        </p>
+        <p>
+            "You can stay signed in to several servers. Commands use the last one you signed in to unless you specify "
+            <code>"--host"</code>
+            " or set "
+            <code>"TELMONI_HOST"</code>
+            "."
         </p>
         <h2>"Choose a workspace"</h2>
         <p>
@@ -1433,9 +1632,21 @@ pub(super) fn server(cx: &Cx) -> BoxView<'_> {
             </code>
         </pre>
         <p>
+            "The star marks the selection, initially your default workspace if you have one. You can select by name, but use the ID if names look alike or a name looks like a UUID. If you lose access to your selection, choose another workspace before managing keys."
+        </p>
+        <p>
             "Owners and admins can manage "
             <a href=(links::doc(cx, "connect"))>"API keys"</a>
-            " for applications from the terminal too. Run "
+            " for applications. "
+            <code>"telmoni api-key create"</code>
+            " writes the secret once to standard output. If Telmoni loses the response or cannot write the secret, it tries to revoke the key. If it cannot confirm revocation, check "
+            <code>"telmoni api-key list"</code>
+            " for the ID in the error. If present, run "
+            <code>"telmoni api-key revoke ID"</code>
+            " before issuing a replacement."
+        </p>
+        <p>
+            "Run "
             <code>"telmoni logout"</code>
             " to end the session on this computer. The "
             <a href=(links::doc(cx, "reference"))>"command reference"</a>
@@ -2152,6 +2363,73 @@ pub(super) fn self_hosting(cx: &Cx) -> BoxView<'_> {
         <p>
             "Invitation URLs contain a bearer token. Keep invitation paths, authentication callback queries, and cookie and authorization headers out of proxy logs. At the HTTPS proxy, set Cache-Control to no-store, Referrer-Policy to no-referrer, and Content-Security-Policy to frame-ancestors 'none' on every /invite/ response, including errors returned before the application handles the request."
         </p>
+        <h2>"Check server health"</h2>
+        <p>
+            "The Helm chart checks the TCP listener for liveness and "
+            <code>"/robots.txt"</code>
+            " for readiness so public pages stay available during a database outage. If all traffic requires a writable database, set "
+            <code>"server.readinessPath"</code>
+            " to "
+            <code>"/readyz"</code>
+            ". A shared outage or exhausted connection pools can then take every pod out of service. Restrict the path at your ingress."
+        </p>
+        <p>
+            <code>"GET /readyz"</code>
+            " needs no sign-in. The server shares one check among concurrent probes and reuses the result for one second. The HTTP response has no body and forbids caching. A 204 means the app completed a database transaction with read-only mode off within one second. A 503 means the check failed. Neither probe checks external providers."
+        </p>
+        <p>
+            "Readiness events appear only when something calls "
+            <code>"/readyz"</code>
+            ". On a transition to a timeout or read-only database, "
+            <code>"server.not_ready"</code>
+            " gives the reason. Check pool capacity, connectivity and whether the server is connected to a replica. Database errors appear as "
+            <code>"database.failed"</code>
+            ". A successful probe after a failure logs "
+            <code>"server.ready"</code>
+            "."
+        </p>
+        <p>
+            "At INFO, look for these events on each server about once a minute. For a diagnostic report, collect their timestamps and counts. Leave out request bodies, connection strings and credentials."
+        </p>
+        <ul>
+            <li>
+                <code>"server.health"</code>
+                " reports "
+                <code>"database_bytes"</code>
+                " for the whole PostgreSQL database. If "
+                <code>"size_available"</code>
+                " is false, check whether telmoni_app has CONNECT on that database. Check free disk space on the database host separately. A "
+                <code>"server.health_timeout"</code>
+                " warning means PostgreSQL cancelled the sampling query or the two-second check timed out. Check for "
+                <code>"database.failed"</code>
+                " if samples stop."
+            </li>
+            <li>
+                "Compare "
+                <code>"assistant_slots_in_use"</code>
+                " with "
+                <code>"assistant_slots_limit"</code>
+                " in the same event. These counts cover all servers sharing the database. A lost worker can still hold a reservation until its deadline."
+            </li>
+            <li>
+                <code>"assistant.pruned"</code>
+                " reports the cleanup round and duration in milliseconds, even when the assistant is disabled. "
+                <code>"assistant.prune_slow"</code>
+                " means the same round is still running after a minute. After "
+                <code>"assistant.prune_failed"</code>
+                ", cleanup retries in a minute. Look for the next successful round."
+            </li>
+        </ul>
+        <p>
+            "With "
+            <code>"TELMONI_LOG_FORMAT=json"</code>
+            ", run this on one server's saved log. The report includes health events and the times of database failures across the server. Share the filtered output and keep the original log private."
+        </p>
+        <pre>
+            <code>
+                "jq -c '\n  {timestamp, event} + (\n    if .event == \"server.health\" then\n      {database_bytes, size_available, assistant_slots_in_use, assistant_slots_limit}\n    elif .event == \"server.not_ready\" then {reason}\n    elif .event == \"assistant.pruned\" then {round, duration_ms}\n    elif .event == \"assistant.prune_slow\" or .event == \"assistant.prune_failed\" then {round}\n    elif .event == \"server.ready\" or .event == \"server.health_timeout\"\n      or .event == \"database.failed\" then {}\n    else empty end\n  ) | with_entries(select(.value != null))\n' server.jsonl"
+            </code>
+        </pre>
         <h2>"Logs"</h2>
         <p>
             "Telmoni logs to standard output, one event per line: INFO and above, as text, unless told otherwise. The host collects and stores the output. Three settings are read at start-up; a change takes a restart."

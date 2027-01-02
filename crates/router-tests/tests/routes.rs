@@ -3703,6 +3703,81 @@ async fn a_public_page_provisions_nothing(pool: PgPool) {
     assert_eq!(workspaces, 0);
 }
 
+/// Probes neither use a session nor disclose the reason a server is unavailable.
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn readiness_tracks_the_app_pool(pool: PgPool) {
+    let app = app(pool.clone());
+    let log = Capture::start();
+    let probe = async |expected| {
+        let reply =
+            tokio::time::timeout(std::time::Duration::from_secs(3), app.get("/readyz", None))
+                .await
+                .expect("readiness must answer within the probe timeout");
+        assert_eq!(reply.status, expected);
+        assert!(reply.body.is_empty());
+        assert_eq!(reply.cache_control(), Some(NO_STORE));
+        assert!(reply.cookies().next().is_none());
+    };
+    probe(StatusCode::NO_CONTENT).await;
+    assert!(
+        log.text()
+            .lines()
+            .any(|line| line.contains("http.request.completed")
+                && line.contains("status=204")
+                && line.contains("level=DEBUG"))
+    );
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        held.push(pool.acquire().await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::join!(
+        probe(StatusCode::SERVICE_UNAVAILABLE),
+        probe(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let failed = log.text();
+    assert!(
+        failed
+            .lines()
+            .any(|line| line.contains("http.request.completed")
+                && line.contains("status=503")
+                && line.contains("level=ERROR"))
+    );
+    assert_eq!(failed.matches("reason=\"timeout\"").count(), 1);
+    drop(held);
+    // A failure is shared too, even when the pool has recovered.
+    probe(StatusCode::SERVICE_UNAVAILABLE).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    probe(StatusCode::NO_CONTENT).await;
+    assert!(log.text().contains("event=\"server.ready\""));
+    pool.close().await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    probe(StatusCode::SERVICE_UNAVAILABLE).await;
+}
+
+#[sqlx::test(migrations = "../auth/migrations")]
+async fn readiness_reports_read_only_once_per_transition(pool: PgPool) {
+    let options = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("default_transaction_read_only", "on")]);
+    let replica = app(PgPool::connect_with(options).await.unwrap());
+    let primary = app(pool);
+    let log = Capture::start();
+    for _ in 0..2 {
+        let reply = replica.get("/readyz", None).await;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reply.body.is_empty());
+        assert_eq!(
+            primary.get("/readyz", None).await.status,
+            StatusCode::NO_CONTENT
+        );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+    assert_eq!(log.text().matches("reason=\"read_only\"").count(), 1);
+}
+
 /// A visitor can still read a public page, and find the way home to sign
 /// in, when their session cannot be checked, or not soon.
 #[sqlx::test(migrations = "../auth/migrations")]

@@ -18,6 +18,7 @@ const GUIDES: &[&str] = &[
     "/docs/quickstart",
     "/docs/add-agents",
     "/docs/permissions",
+    "/docs/screen",
     "/docs/hand-offs",
     "/docs/notes",
     "/docs/changes",
@@ -617,7 +618,7 @@ async fn the_terminal_guides_come_before_the_servers() {
             .find(&format!("]({SITE}{path})"))
             .unwrap_or_else(|| panic!("{path}"))
     };
-    let (terminal, optional) = GUIDES.split_at(11);
+    let (terminal, optional) = GUIDES.split_at(12);
     let (cloud, server) = optional.split_at(1);
     assert_eq!(terminal.last(), Some(&"/docs/local-data"));
     assert_eq!(cloud, ["/docs/cloud"]);
@@ -771,16 +772,24 @@ async fn the_thread_guides_follow_one_task_to_its_review_and_back() {
         "@codex Address the review findings",
         "@claude Which findings still need work?",
         "You paste nothing in.",
+        "/retry",
+        "without your earlier manual edits",
+        "holds it back on a retry or transfer until you use /include",
     ] {
         rest = rest.split_once(step).unwrap_or_else(|| panic!("{step}")).1;
     }
     let notes = get(&site, "/docs/export/notes.txt").await.body;
     assert!(notes.contains("/note decision: The columns are account_id, name and email"));
+    assert!(notes.contains("/note all"));
+    assert!(notes.contains("/note 2 answered"));
+    assert!(notes.contains("/note 3 done (#5)"));
+    assert!(notes.contains("blocks retrying an excluded message"));
 
     let index = get(&site, "/llms.txt").await.body;
     let mut rest = index.as_str();
     for path in [
         "/docs/permissions",
+        "/docs/screen",
         "/docs/hand-offs",
         "/docs/notes",
         "/docs/changes",
@@ -828,6 +837,17 @@ async fn the_terminal_guides_distinguish_local_threads_from_the_server() {
                 "typed in full",
                 "/stop",
                 "/keep",
+            ],
+        ),
+        (
+            "screen",
+            [
+                "telmoni chat --screen",
+                "telmoni resume ID --screen",
+                "Shift+Tab",
+                "Ctrl-G",
+                "Ctrl-O",
+                "Ctrl-Y",
             ],
         ),
         (
@@ -1063,6 +1083,30 @@ async fn the_docs_are_public_and_an_unknown_page_is_not_found() {
     let markdown = get(&site, "/docs/export/index.md").await.body;
     assert!(markdown.contains(&format!("[Signing in]({SITE}/docs/sign-in)")));
     let hosting = get(&site, "/docs/export/self-hosting.md").await.body;
+    let filter = hosting
+        .split_once("```\njq -c '\n")
+        .and_then(|(_, rest)| rest.split_once("\n' server.jsonl\n```"))
+        .expect("the self-hosting guide exports a complete diagnostic filter")
+        .0;
+    assert!(filter.contains("{timestamp, event}"));
+    assert!(hosting.contains("`GET /readyz`"));
+    for field in [
+        "server.not_ready",
+        "server.ready",
+        "server.health",
+        "server.health_timeout",
+        "database.failed",
+        "database_bytes",
+        "size_available",
+        "assistant_slots_in_use",
+        "assistant_slots_limit",
+        "assistant.pruned",
+        "assistant.prune_slow",
+        "assistant.prune_failed",
+    ] {
+        assert!(hosting.contains(&format!("`{field}`")), "{field}");
+        assert!(filter.contains(field), "{field}");
+    }
     let install = get(&site, "/docs/export/quickstart.md").await.body;
     assert!(install.contains("[Telmoni repository](https://github.com/telmoni/telmoni)"));
     assert!(install.contains("```\ncargo install --path . --locked\ntelmoni --help\n```"));

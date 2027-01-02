@@ -58,6 +58,7 @@ const CONSOLE: &[&str] = &[
     "GET /manifest.webmanifest",
     "GET /new",
     "GET /oauth/authorize",
+    "GET /readyz",
     "GET /robots.txt",
     "GET /settings",
     "GET /settings/account",

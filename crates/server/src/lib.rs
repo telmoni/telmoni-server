@@ -2,6 +2,7 @@
 //! owner and exits; [`router`] combines browser, CLI and MCP routes. Each
 //! deployment supplies its own [`Parts`].
 
+mod health;
 mod request_log;
 mod router;
 mod startup;

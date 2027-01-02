@@ -629,23 +629,41 @@ pub async fn expire_history(auth: Auth) -> ! {
     let mut round: u64 = 0;
     loop {
         round += 1;
-        let started = Instant::now();
-        match store.prune().await {
-            Ok(()) => tracing::trace!(
-                event = "assistant.pruned",
-                round,
-                duration_ms = telmoni_types::millis(started.elapsed()),
-                "assistant cleanup ran"
-            ),
-            Err(error) => tracing::warn!(
-                event = "assistant.prune_failed",
-                round,
-                kind = error.kind(),
-                "assistant cleanup failed; it runs again in a minute"
-            ),
-        }
+        let _ = cleanup(&store, round, Duration::from_secs(60)).await;
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+}
+
+async fn cleanup(store: &Store, round: u64, alert_after: Duration) -> Result<(), Error> {
+    let started = Instant::now();
+    // Report a stalled round without cancelling a large deletion or starting a second one.
+    let mut prune = std::pin::pin!(store.prune());
+    let result = match tokio::time::timeout(alert_after, &mut prune).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                event = "assistant.prune_slow",
+                round,
+                "assistant cleanup is still running"
+            );
+            prune.await
+        }
+    };
+    match &result {
+        Ok(()) => tracing::info!(
+            event = "assistant.pruned",
+            round,
+            duration_ms = telmoni_types::millis(started.elapsed()),
+            "assistant cleanup ran"
+        ),
+        Err(error) => tracing::warn!(
+            event = "assistant.prune_failed",
+            round,
+            kind = error.kind(),
+            "assistant cleanup failed; it runs again in a minute"
+        ),
+    }
+    result
 }
 
 /// The system prompt (instructions, the workspace's context, then the passages

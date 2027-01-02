@@ -63,6 +63,7 @@ pub(crate) fn build_router(
     telmoni_mcp::install(router, &authority(&base), consent)
         .assets(assets)
         .with(base)
+        .with(crate::health::Probe::default())
         .with(auth)
         .with(assistant)
         .build()

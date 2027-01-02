@@ -50,9 +50,9 @@ impl Layer for RequestLog {
                 Some(pattern) if pattern.is_empty() => "/".to_owned(),
                 Some(pattern) => pattern,
             };
-            // Stylesheets, fonts and scripts, and a page's live regions
-            // connecting: each one a page, and rarely of interest.
-            let quiet = route.starts_with("/_topcoat/") || connected_untracked(cx);
+            // Routine probes, assets and live regions only need attention on failure.
+            let quiet =
+                route == "/readyz" || route.starts_with("/_topcoat/") || connected_untracked(cx);
             let span = tracing::info_span!(
                 "request",
                 request_id = %tag.id,

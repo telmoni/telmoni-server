@@ -83,6 +83,8 @@ By default the chart creates a ServiceAccount for each workload. Add an egress r
 
 ## How a pod runs
 
+- Startup and liveness check the TCP listener. Readiness defaults to `/robots.txt` so public pages can still serve during a database outage.
+- Set `server.readinessPath: /readyz` only if traffic requires a writable database. Three consecutive failed probes, five seconds apart, take a pod out of service. A shared database failure or pool saturation can take **all** pods out of service, including the public site. Restrict `/readyz` at the ingress to keep database status internal. Kubernetes probes the pod directly.
 - As a user without privileges, with a read-only filesystem, no added capabilities and no Kubernetes API token.
 - A new pod is ready before an old one is stopped, and a stopping pod serves for a few seconds more while the load balancer lets go of it.
 - Helm rolls the server pods when the ConfigMap generated from `config` and `server.env` changes.
